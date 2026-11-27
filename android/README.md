@@ -10,29 +10,28 @@ the drive itself:
 - `app/` is the Kotlin app. A `DocumentsProvider` presents each volume as a
   storage root, and a foreground service keeps the drive mounted.
 
-Android 8 (API 26) or later and an arm64 device with USB host (OTG) support
-are required.
+The app needs Android 8 (API 26) or later on an arm64 device with USB host
+(OTG) support.
 
 ## Limits
 
 - Only apps that use the system file picker or the Files app see the files.
-  There is no file system path, and the media library doesn't index the
+  There is no filesystem path, and the media library doesn't index the
   drive.
 - Symbolic links are not shown. Hard links show as separate files.
-- Eject from the app or its notification before unplugging. The app publishes
+- Eject from the app or its notification before unplugging. The app commits
   changes about once a second, when an app syncs a file, and on eject.
-  Changes not yet published are lost when the drive is removed. Published
-  data stays intact.
-- If the drive also has a FAT or exFAT partition, Android mounts it. Eject it
-  in the Files app before mounting the drive in CarryFS and before unplugging.
-  Android mounts it again within seconds after CarryFS ejects the drive.
-  Pulling the drive while Android has it mounted makes some phones warn about
-  an unsafe removal.
+  Unplugging loses changes the app hasn't committed yet. Committed data stays
+  intact.
+- Android mounts any FAT or exFAT partition on the drive. Eject it in the Files
+  app before mounting the drive in CarryFS and before unplugging. Android
+  mounts it again a few seconds after CarryFS ejects the drive. Some phones
+  warn about an unsafe removal if you unplug while Android has it mounted.
 - Android can't read CarryFS, so it may show "Issue with USB drive. Tap to
   fix". Swipe the notification away. Its fix formats the drive, which erases
   the CarryFS volume.
-- Drives that support only UAS, and card readers with the card on a LUN
-  other than 0, are not supported.
+- The app can't use drives that support only UAS, or card readers that put
+  the card on a LUN other than 0.
 - The app doesn't format, check, or repair volumes yet. Use a desktop.
 - Document grants last for the current mount. After reconnecting a drive or
   restarting the app process, select the file again in the system picker.
@@ -66,8 +65,8 @@ cargo test -p carryfs-android
 ```
 
 The instrumented tests run the documents provider on an emulator or device.
-They use a desktop-made image at the app's `files/test.img` with a regular file
-and a directory containing two hard links to the same file:
+They read an image made on a desktop and copied to the app's `files/test.img`.
+It holds a regular file and a directory with two hard links to one file:
 
 ```sh
 printf 'hello from a desktop\n' > hello.txt

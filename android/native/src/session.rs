@@ -76,12 +76,11 @@ impl Mounted {
 
 struct Open {
     handle: Handle,
-    written: bool,
     writable: bool,
 }
 
-/// Every mounted volume. Checkpoints are deferred: changes publish when a
-/// written file closes, on fsync, on eject, and on the maintenance tick.
+/// Every mounted volume. Checkpoints are deferred: changes publish on fsync,
+/// on eject, and on the maintenance tick, about once a second.
 #[derive(Default)]
 pub struct Session {
     volumes: BTreeMap<i64, Mounted>,
@@ -379,7 +378,6 @@ impl Session {
             file,
             Open {
                 handle,
-                written: truncate,
                 writable: write,
             },
         );
@@ -404,8 +402,7 @@ impl Session {
 
     pub fn write(&mut self, volume: i64, file: i64, offset: u64, data: &[u8]) -> Result<()> {
         let mounted = self.mounted_mut(volume)?;
-        let open = mounted.files.get_mut(&file).ok_or(Error::NotFound)?;
-        open.written = true;
+        let open = mounted.files.get(&file).ok_or(Error::NotFound)?;
         let mut done = 0;
         while done < data.len() {
             done += with_space(&mut mounted.volume, |v| {
@@ -425,7 +422,7 @@ impl Session {
         self.volume(volume)?.sync()
     }
 
-    /// Close a file, publishing it if it was written. Apps release files
+    /// Close a file. The maintenance tick publishes what it wrote. Apps release files
     /// asynchronously, so a close can arrive after its volume was ejected,
     /// which already closed and published it, or detached; that is no error.
     pub fn close(&mut self, volume: i64, file: i64) -> Result<()> {
@@ -434,9 +431,6 @@ impl Session {
         };
         let open = mounted.files.remove(&file).ok_or(Error::NotFound)?;
         mounted.volume.close_handle(open.handle)?;
-        if open.written {
-            mounted.volume.sync()?;
-        }
         Ok(())
     }
 
@@ -960,6 +954,27 @@ mod tests {
             session.stat(volume, sibling),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn closed_files_publish_on_the_next_tick() {
+        let names = |published: bool| {
+            let (mut session, volume, disk) = mounted();
+            let root = ROOT.get() as i64;
+            let file = session.create(volume, root, "f", false).unwrap();
+            let open = session.open(volume, file, true, false).unwrap();
+            session.write(volume, open, 0, b"hello").unwrap();
+            session.close(volume, open).unwrap();
+            if published {
+                assert!(session.maintain().is_empty());
+            }
+            session.detach(7);
+            let volume = session.mount(7, disk).unwrap()[0];
+            let (entries, _) = session.list_page(volume, root, None).unwrap();
+            entries.into_iter().map(|entry| entry.name).collect::<Vec<_>>()
+        };
+        assert!(names(false).is_empty());
+        assert_eq!(names(true), ["f"]);
     }
 
     #[test]

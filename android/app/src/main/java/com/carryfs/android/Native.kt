@@ -65,7 +65,7 @@ object Native {
     @JvmStatic external fun write(volume: Long, file: Long, offset: Long, size: Int, buffer: ByteArray)
     @JvmStatic external fun size(volume: Long, file: Long): Long
     @JvmStatic external fun sync(volume: Long)
-    /** Close a file, publishing it if it was written. */
+    /** Close a file. Its changes publish within about a second, or on [sync] or [eject]. */
     @JvmStatic external fun close(volume: Long, file: Long)
 
     fun children(volume: Long, directory: Long): List<Entry> = buildList {

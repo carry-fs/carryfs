@@ -209,7 +209,7 @@ class CarryProvider : DocumentsProvider() {
             try {
                 Native.close(volume, file)
             } catch (e: IOException) {
-                Log.e(TAG, "Publishing a closed file failed; its recent writes may be lost", e)
+                Log.e(TAG, "Closing a file failed", e)
             }
         }
 

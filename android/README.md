@@ -19,8 +19,10 @@ are required.
   There is no file system path, and the media library doesn't index the
   drive.
 - Symbolic links are not shown. Hard links show as separate files.
-- Eject from the app or its notification before unplugging. Changes not yet
-  published are lost when the drive is removed. Published data stays intact.
+- Eject from the app or its notification before unplugging. The app publishes
+  changes about once a second, when an app syncs a file, and on eject.
+  Changes not yet published are lost when the drive is removed. Published
+  data stays intact.
 - If the drive also has a FAT or exFAT partition, Android mounts it. Eject it
   in the Files app before mounting the drive in CarryFS and before unplugging.
   Android mounts it again within seconds after CarryFS ejects the drive.

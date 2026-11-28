@@ -264,6 +264,37 @@ A closed file can now be lost if the drive is pulled within about a second
 without an eject. Android's exFAT driver does not flush the drive on close
 either.
 
+### UAS
+
+CarryFS now speaks UAS to drives that offer it. It finds the UAS
+alternate setting and its pipes in the device's raw descriptors, allocates
+up to 16 bulk streams, and queues each batch of READs or WRITEs on them,
+one stream per command. Drives without UAS, or where setting it up fails,
+keep Bulk-Only Transport. There is no task management yet: a transport
+error faults the volume until Eject resets the drive.
+
+Builds with Bulk-Only Transport and with UAS, both publishing on the tick,
+ran the full instrumented workload in alternating five-round batches. A
+second comparison then raised write coalescing from 1 MiB to 4 MiB, which
+puts 16 WRITEs in flight instead of 4. All batches ran in the drive's slow
+state.
+
+| Workload | Unit | Bulk-Only | UAS, 1 MiB | UAS, 1 MiB, second run | UAS, 4 MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Write 512 MiB and sync | MiB/s | 89.2 (−1.4/+13.2) | 109.8 (−7.4/+10.4) | 103.2 (−3.2/+11.1) | 113.6 (−3.3/+8.5) |
+| Read 512 MiB, wall time | MiB/s | 216.0 (−2.3/+1.6) | 218.6 (−122.2/+2.0) | 219.1 (−5.7/+2.3) | 219.2 (−4.4/+1.3) |
+| Create and write 1,000 files | files/s | 416.1 (−7.8/+4.1) | 413.9 (−13.9/+3.8) | 395.7 (−13.8/+6.5) | 399.0 (−14.9/+11.4) |
+
+UAS wrote 23% faster than Bulk-Only Transport, and 4 MiB coalescing added
+another 10%. It also lost the slow read round that most Bulk-Only batches
+showed. exFAT, through the kernel's UAS driver, still writes at about
+210 MiB/s in the slow state. Its page cache lets it keep far more data in
+flight than one 4 MiB run.
+
+Unplugging the drive in the middle of a UAS write failed that write with
+`ESHUTDOWN` and raised no unsafe-removal alert, since Android had nothing
+mounted from it. After replugging, CarryFS mounted it again over UAS.
+
 ### Where CarryFS loses time
 
 A profiling build timed every SCSI command and every AppFuse callback over

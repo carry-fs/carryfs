@@ -4,15 +4,25 @@
 use std::io;
 use std::os::fd::RawFd;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use crate::scsi::{Endpoint, Transport};
 
+/// linux/usbdevice_fs.h `struct usbdevfs_urb`, without isochronous packets.
 #[repr(C)]
-struct BulkTransfer {
-    endpoint: libc::c_uint,
-    len: libc::c_uint,
-    timeout_ms: libc::c_uint,
-    data: *mut libc::c_void,
+struct Urb {
+    kind: u8,
+    endpoint: u8,
+    status: libc::c_int,
+    flags: libc::c_uint,
+    buffer: *mut libc::c_void,
+    buffer_length: libc::c_int,
+    actual_length: libc::c_int,
+    start_frame: libc::c_int,
+    stream_id: libc::c_uint,
+    error_count: libc::c_int,
+    signr: libc::c_uint,
+    usercontext: *mut libc::c_void,
 }
 
 #[repr(C)]
@@ -31,7 +41,11 @@ const fn ioc(direction: u32, number: u32, size: usize) -> u32 {
     (direction << 30) | ((size as u32) << 16) | ((b'U' as u32) << 8) | number
 }
 const USBDEVFS_CONTROL: u32 = ioc(3, 0, size_of::<ControlTransfer>());
-const USBDEVFS_BULK: u32 = ioc(3, 2, size_of::<BulkTransfer>());
+const USBDEVFS_SUBMITURB: u32 = ioc(2, 10, size_of::<Urb>());
+const USBDEVFS_DISCARDURB: u32 = ioc(0, 11, 0);
+const USBDEVFS_REAPURB: u32 = ioc(1, 12, size_of::<*mut Urb>());
+const USBDEVFS_REAPURBNDELAY: u32 = ioc(1, 13, size_of::<*mut Urb>());
+const URB_TYPE_BULK: u8 = 3;
 const USBDEVFS_CLEAR_HALT: u32 = ioc(2, 21, size_of::<libc::c_uint>());
 const USBDEVFS_RESET: u32 = ioc(0, 20, 0);
 
@@ -69,21 +83,71 @@ impl Usbfs {
         }
     }
 
+    /// One bulk transfer, submitted as an asynchronous URB and awaited. Unlike
+    /// USBDEVFS_BULK, which copies through one contiguous kernel buffer, the
+    /// kernel splits a large URB into 16 KiB pieces when the host controller
+    /// takes scatter-gather lists, so large transfers survive fragmented memory.
     fn bulk(&self, endpoint: u8, data: *mut libc::c_void, len: usize) -> io::Result<usize> {
-        let mut transfer = BulkTransfer {
-            endpoint: endpoint.into(),
-            len: u32::try_from(len).map_err(io::Error::other)?,
-            timeout_ms: TIMEOUT_MS,
-            data,
+        let mut urb = Urb {
+            kind: URB_TYPE_BULK,
+            endpoint,
+            status: 0,
+            flags: 0,
+            buffer: data,
+            buffer_length: libc::c_int::try_from(len).map_err(io::Error::other)?,
+            actual_length: 0,
+            start_frame: 0,
+            stream_id: 0,
+            error_count: 0,
+            signr: 0,
+            usercontext: ptr::null_mut(),
         };
-        // SAFETY: `transfer` matches the kernel's usbdevfs_bulktransfer, and
-        // `data` points to `len` bytes that live for the call. For an OUT
-        // endpoint the kernel only reads them.
-        let moved = unsafe { libc::ioctl(self.fd, USBDEVFS_BULK as _, &mut transfer) };
-        if moved < 0 {
+        let urb_ptr: *mut Urb = &mut urb;
+        // SAFETY: `urb` and the `len` bytes at `data` stay alive and unmoved
+        // until this function reaps the URB below. For an OUT endpoint the
+        // kernel only reads the buffer.
+        if unsafe { libc::ioctl(self.fd, USBDEVFS_SUBMITURB as _, urb_ptr) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(moved as usize)
+        if let Err(error) = self.reap(urb_ptr) {
+            // SAFETY: the URB is still ours; discarding it and then blocking in
+            // REAPURB returns it before `urb` and `data` go out of scope.
+            unsafe { libc::ioctl(self.fd, USBDEVFS_DISCARDURB as _, urb_ptr) };
+            let mut reaped: *mut Urb = ptr::null_mut();
+            // SAFETY: REAPURB writes a submitted URB's address into `reaped`.
+            while unsafe { libc::ioctl(self.fd, USBDEVFS_REAPURB as _, &mut reaped) } < 0
+                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+            {}
+            return Err(error);
+        }
+        if urb.status < 0 {
+            return Err(io::Error::from_raw_os_error(-urb.status));
+        }
+        Ok(urb.actual_length as usize)
+    }
+
+    /// Wait up to `TIMEOUT_MS` for `urb`, the only URB in flight, to complete.
+    fn reap(&self, urb: *mut Urb) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(TIMEOUT_MS.into());
+        loop {
+            let mut reaped: *mut Urb = ptr::null_mut();
+            // SAFETY: REAPURBNDELAY writes a submitted URB's address into `reaped`.
+            if unsafe { libc::ioctl(self.fd, USBDEVFS_REAPURBNDELAY as _, &mut reaped) } == 0 {
+                debug_assert_eq!(reaped, urb);
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EAGAIN) {
+                return Err(error);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            }
+            let mut ready = libc::pollfd { fd: self.fd, events: libc::POLLOUT, revents: 0 };
+            // SAFETY: one valid pollfd. usbfs reports POLLOUT once a URB completes.
+            unsafe { libc::poll(&mut ready, 1, left.as_millis().max(1) as libc::c_int) };
+        }
     }
 
     fn ioctl<T>(&self, request: u32, argument: &mut T) -> io::Result<()> {

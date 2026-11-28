@@ -286,8 +286,7 @@ state.
 | Create and write 1,000 files | files/s | 416.1 (−7.8/+4.1) | 413.9 (−13.9/+3.8) | 395.7 (−13.8/+6.5) | 399.0 (−14.9/+11.4) |
 
 UAS wrote 23% faster than Bulk-Only Transport, and 4 MiB coalescing added
-another 10%. It also lost the slow read round that most Bulk-Only batches
-showed. exFAT, through the kernel's UAS driver, still writes at about
+another 10%. Reads and creation stayed the same. exFAT, through the kernel's UAS driver, still writes at about
 210 MiB/s in the slow state. Its page cache lets it keep far more data in
 flight than one 4 MiB run.
 

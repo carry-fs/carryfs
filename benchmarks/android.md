@@ -292,7 +292,11 @@ Closing it would take a UAS driver in CarryFS. usbfs offers what one
 needs: the bridge's alternate setting 1, bulk streams through
 `USBDEVFS_ALLOC_STREAMS`, and URBs tagged with a stream ID. That replaces
 the transport and its error recovery, and this enclosure is the only UAS
-device tested so far, so it has not been attempted. Queueing would also hide
+device tested so far, so it has not been attempted. A probe build confirmed
+the host side on the Galaxy S25 Ultra: after selecting alternate setting 1,
+`USBDEVFS_ALLOC_STREAMS` granted 2, 16 and 32 streams (32 being the bridge's
+limit) on its status, data-in and data-out endpoints, and alternate setting
+0 then mounted normally. Queueing would also hide
 the drive's slow state, which only Bulk-Only Transport exposes.
 
 **Sequential reads.** exFAT's read after write comes from Android's page

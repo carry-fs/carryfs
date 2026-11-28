@@ -206,8 +206,32 @@ next run logged the same failure in round one. CarryFS now drops to 16 KiB
 pieces for the rest of the mount, as reads already did. In the fast state
 that cost nothing: the batch that fell back wrote at 145–153 MiB/s. In the
 slow state, 16 KiB pieces wrote at about 70 MiB/s against 93 MiB/s, as in
-[Transfer size](#transfer-size). Keeping large transfers would need buffers
-mapped from the usbfs device, which the kernel allocates once.
+[Transfer size](#transfer-size).
+
+Later runs fell back within seconds of most mounts, for reads too. The
+synchronous `USBDEVFS_BULK` ioctl copies through one `kmalloc` of the whole
+transfer. CarryFS now submits each transfer as an asynchronous URB and waits
+for it. The kernel then splits a large buffer into 16 KiB scatter-gather
+pieces on xHCI controllers, so no large allocation is needed. The fallback
+stays for controllers without scatter-gather. Builds with the synchronous
+ioctl and with URBs ran the full instrumented workload in alternating
+five-round batches, all in the drive's slow state:
+
+| Workload | Unit | Synchronous ioctl | URBs |
+| --- | --- | ---: | ---: |
+| Write 512 MiB and sync | MiB/s | 81.4 (−12.4/+20.2) | 92.0 (−3.0/+3.8) |
+| Read 512 MiB, wall time | MiB/s | 217.1 (−159.2/+2.9) | 215.8 (−156.0/+2.7) |
+| Create and write 1,000 files | files/s | 69.6 (−1.7/+5.8) | 73.3 (−1.1/+1.2) |
+
+The synchronous build wrote at 89–102 MiB/s in its first batch and fell back
+in its second, which then wrote at 69–74 MiB/s. The URB build never fell
+back and wrote at 89–96 MiB/s in both batches. Each batch had one read
+round near 60 MiB/s, whatever the build.
+
+Sending each coalesced 1 MiB run as one WRITE command, in 256 KiB pieces,
+made no difference: 141 against 145 MiB/s in a fast-state pair. Every batch
+of that comparison fell back to 16 KiB pieces, so it did not get a cleaner
+rerun.
 
 ### Where CarryFS loses time
 
@@ -312,6 +336,12 @@ drive was replugged. CarryFS now resets the drive when it releases it, and
 Android remounted exFAT within 2 seconds after each of nine releases.
 
 Claiming the drive while Android has a volume mounted from it removes that
-volume without an unmount. Samsung then shows **Restart your phone**. An app
-cannot unmount another volume, so unmount it first, in Settings or with
-`adb shell sm unmount public:8,67`, to avoid the warning.
+volume without an unmount. Samsung then shows **Restart your phone**, the
+same unsafe-removal alert (`BAD_REMOVAL_USB`) it shows when the cable is
+pulled while Android has the volume mounted. Unmounting another volume takes
+a permission only system apps get, so CarryFS asks first and offers
+**Mount anyway**. Unmount the volume in the Files app (on Samsung: My Files,
+USB storage, ⋮, Unmount) or with `adb shell sm unmount public:8,67`. The
+storage settings intent opened a chooser and a page without USB volumes on
+this phone. After a CarryFS eject, Android mounts the volume again, so
+unmount it there before pulling the cable.

@@ -21,8 +21,11 @@ are required.
 - Symbolic links are not shown. Hard links show as separate files.
 - Eject from the app or its notification before unplugging. Changes not yet
   published are lost when the drive is removed. Published data stays intact.
-- When the app takes the drive, Android unmounts any FAT or exFAT partition on
-  it until the drive is plugged in again.
+- If the drive also has a FAT or exFAT partition, Android mounts it. Eject it
+  in the Files app before mounting the drive in CarryFS and before unplugging.
+  Android mounts it again within seconds after CarryFS ejects the drive.
+  Pulling the drive while Android has it mounted makes some phones warn about
+  an unsafe removal.
 - Android can't read CarryFS, so it may show "Issue with USB drive. Tap to
   fix". Swipe the notification away. Its fix formats the drive, which erases
   the CarryFS volume.

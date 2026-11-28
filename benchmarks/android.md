@@ -274,9 +274,10 @@ SYNCHRONIZE CACHE commands: after the data and tree pages, after root A and
 after root B. One round sent 3,022 for 1,000 files, at 2.0 ms each. That is
 6 ms per file, and about 8 WRITE commands add 1.3 ms. The drive alone caps
 creation near 135 files/s. Linux's exFAT driver waits for its directory
-writes but does not flush the drive's cache for them. Matching it
-needs a commit protocol with fewer barriers. That is a core change, not an
-adapter change.
+writes but does not flush the drive's cache for them. Publishing on the
+tick now shares those barriers among all files closed within a second; see
+[Publishing on the tick](#publishing-on-the-tick). Fewer barriers per publish
+would still need a core change.
 
 **Sequential writes.** Bulk-Only Transport runs one command at a time, and
 CarryFS sends each 256 KiB WRITE as 16 KiB synchronous transfers. In three

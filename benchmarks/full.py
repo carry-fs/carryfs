@@ -411,7 +411,7 @@ def build_mount(out, source):
     patch = tomllib.loads((source / "Cargo.toml").read_text())["patch"]["crates-io"]["fuser"]
     manifest = ('[package]\nname="carryfs-bench-mount"\nversion="0.1.0"\nedition="2024"\n'
                 '[workspace]\n[features]\nfault-injection=[]\n[dependencies]\ncarryfs-core={path=' + root + '}\nlibc="0.2"\n'
-                'fuser={version="0.18",default-features=false}\n[patch.crates-io]\nfuser={' +
+                'fuser={version="0.19",default-features=false}\n[patch.crates-io]\nfuser={' +
                 ",".join(f"{key}={json.dumps(value)}" for key, value in patch.items()) + '}\n')
     (crate / "Cargo.toml").write_text(manifest)
     shutil.copyfile(source / "Cargo.lock", crate / "Cargo.lock")

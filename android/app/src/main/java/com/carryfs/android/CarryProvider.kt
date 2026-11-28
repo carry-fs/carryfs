@@ -114,7 +114,7 @@ class CarryProvider : DocumentsProvider() {
             if (id == parent.id) return true
             if (id == Native.ROOT) return false
             id = try {
-                Native.entry(doc.volume, id).parent
+                Native.parent(doc.volume, id)
             } catch (e: IOException) {
                 return false
             }
@@ -137,8 +137,7 @@ class CarryProvider : DocumentsProvider() {
 
     override fun deleteDocument(documentId: String) {
         val doc = parse(documentId)
-        val parent = call { Native.entry(doc.volume, doc.id).parent }
-        call { Native.delete(doc.volume, doc.id) }
+        val parent = call { Native.delete(doc.volume, doc.id) }
         notifyChildren(documentId(doc.volume, parent))
     }
 
@@ -210,7 +209,7 @@ class CarryProvider : DocumentsProvider() {
             try {
                 Native.close(volume, file)
             } catch (e: IOException) {
-                Log.e(TAG, "Publishing a closed file failed; its recent writes may be lost", e)
+                Log.e(TAG, "Closing a file failed", e)
             }
         }
 
@@ -234,11 +233,12 @@ class CarryProvider : DocumentsProvider() {
             }
             flags = flags or if (entry.directory) Document.FLAG_DIR_SUPPORTS_CREATE else Document.FLAG_SUPPORTS_WRITE
         }
-        if (!entry.directory && mimeOf(entry.name).startsWith("image/")) flags = flags or Document.FLAG_SUPPORTS_THUMBNAIL
+        val mime = if (entry.directory) Document.MIME_TYPE_DIR else mimeOf(entry.name)
+        if (mime.startsWith("image/")) flags = flags or Document.FLAG_SUPPORTS_THUMBNAIL
         cursor.newRow()
             .add(Document.COLUMN_DOCUMENT_ID, documentId(volume, entry.id))
             .add(Document.COLUMN_DISPLAY_NAME, entry.name)
-            .add(Document.COLUMN_MIME_TYPE, if (entry.directory) Document.MIME_TYPE_DIR else mimeOf(entry.name))
+            .add(Document.COLUMN_MIME_TYPE, mime)
             .add(Document.COLUMN_SIZE, entry.size)
             .add(Document.COLUMN_LAST_MODIFIED, entry.modified)
             .add(Document.COLUMN_FLAGS, flags)

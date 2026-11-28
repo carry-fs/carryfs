@@ -28,8 +28,15 @@ object Native {
     /** The object ID of every volume's root folder. */
     const val ROOT = 1L
 
-    /** Mount the CarryFS volumes of a claimed USB mass-storage interface. */
-    @JvmStatic external fun mountUsb(drive: Long, fd: Int, iface: Int, endpointIn: Int, endpointOut: Int): LongArray
+    /**
+     * Mount the CarryFS volumes of a claimed USB mass-storage interface, over UAS when [uas] is set and
+     * [descriptors] describe its pipes, and over Bulk-Only Transport otherwise.
+     */
+    @JvmStatic external fun mountUsb(
+        drive: Long, fd: Int, iface: Int, endpointIn: Int, endpointOut: Int, uas: Boolean, descriptors: ByteArray,
+    ): LongArray
+    /** Reset a claimed USB device; the kernel re-probes it as if it were replugged. */
+    @JvmStatic external fun resetUsb(fd: Int)
     /** Mount the CarryFS volumes of a disk image, standing in for a USB drive. */
     @JvmStatic external fun mountImage(drive: Long, path: String): LongArray
     @JvmStatic external fun takeMountWarning(drive: Long): String
@@ -49,18 +56,19 @@ object Native {
 
     @JvmStatic private external fun listPage(volume: Long, directory: Long, after: String): ByteArray
     @JvmStatic private external fun stat(volume: Long, id: Long): ByteArray
+    @JvmStatic external fun parent(volume: Long, id: Long): Long
     @JvmStatic external fun create(volume: Long, parent: Long, name: String, directory: Boolean): Long
     @JvmStatic external fun rename(volume: Long, id: Long, name: String)
     @JvmStatic external fun move(volume: Long, id: Long, from: Long, to: Long)
-    /** Delete a file, or a folder and everything in it. */
-    @JvmStatic external fun delete(volume: Long, id: Long)
+    /** Delete a file or directory tree and return its parent. */
+    @JvmStatic external fun delete(volume: Long, id: Long): Long
 
     @JvmStatic external fun open(volume: Long, id: Long, write: Boolean, truncate: Boolean): Long
     @JvmStatic external fun read(volume: Long, file: Long, offset: Long, size: Int, buffer: ByteArray): Int
     @JvmStatic external fun write(volume: Long, file: Long, offset: Long, size: Int, buffer: ByteArray)
     @JvmStatic external fun size(volume: Long, file: Long): Long
     @JvmStatic external fun sync(volume: Long)
-    /** Close a file, publishing it if it was written. */
+    /** Close a file. Its changes publish within about a second, or on [sync] or [eject]. */
     @JvmStatic external fun close(volume: Long, file: Long)
 
     fun children(volume: Long, directory: Long): List<Entry> = buildList {

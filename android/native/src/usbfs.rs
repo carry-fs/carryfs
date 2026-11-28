@@ -51,7 +51,12 @@ const USBDEVFS_ALLOC_STREAMS: u32 = ioc(2, 28, 2 * size_of::<libc::c_uint>());
 
 impl Urb {
     /// A bulk URB on `stream`, 0 for an endpoint without streams.
-    pub(crate) fn bulk(endpoint: u8, buffer: *mut libc::c_void, len: usize, stream: u32) -> io::Result<Self> {
+    pub(crate) fn bulk(
+        endpoint: u8,
+        buffer: *mut libc::c_void,
+        len: usize,
+        stream: u32,
+    ) -> io::Result<Self> {
         Ok(Self {
             kind: URB_TYPE_BULK,
             endpoint,
@@ -105,7 +110,11 @@ pub(crate) fn reap(fd: RawFd, deadline: Instant) -> io::Result<*mut Urb> {
         if left.is_zero() {
             return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
         }
-        let mut ready = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        let mut ready = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
         // SAFETY: one valid pollfd. usbfs reports POLLOUT once a URB completes.
         unsafe { libc::poll(&mut ready, 1, left.as_millis().max(1) as libc::c_int) };
     }
@@ -154,7 +163,11 @@ pub(crate) fn alloc_streams(fd: RawFd, streams: u32, endpoints: [u8; 3]) -> io::
         num_eps: libc::c_uint,
         eps: [u8; 3],
     }
-    let mut request = Streams { num_streams: streams, num_eps: 3, eps: endpoints };
+    let mut request = Streams {
+        num_streams: streams,
+        num_eps: 3,
+        eps: endpoints,
+    };
     // SAFETY: usbdevfs_streams with its endpoint array inline.
     let granted = unsafe { libc::ioctl(fd, USBDEVFS_ALLOC_STREAMS as _, &mut request) };
     if granted < 0 {

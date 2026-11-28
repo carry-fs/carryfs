@@ -460,7 +460,9 @@ impl<T: Transport> Bot<T> {
                 Err(error)
                     if error.raw_os_error() == Some(libc::ENOMEM) && self.out_piece > OUT_PIECE =>
                 {
-                    crate::bridge::log("USB write could not get kernel memory; sending 16 KiB pieces");
+                    crate::bridge::log(
+                        "USB write could not get kernel memory; sending 16 KiB pieces",
+                    );
                     self.out_piece = OUT_PIECE;
                     continue;
                 }

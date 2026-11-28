@@ -971,7 +971,10 @@ mod tests {
             session.detach(7);
             let volume = session.mount(7, disk).unwrap()[0];
             let (entries, _) = session.list_page(volume, root, None).unwrap();
-            entries.into_iter().map(|entry| entry.name).collect::<Vec<_>>()
+            entries
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
         };
         assert!(names(false).is_empty());
         assert_eq!(names(true), ["f"]);

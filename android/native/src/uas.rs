@@ -112,14 +112,28 @@ impl Uas {
             iu[2..4].copy_from_slice(&tag.to_be_bytes());
             iu[16..16 + cdb.len()].copy_from_slice(cdb);
             let stream = u32::from(tag);
-            urbs.push(Urb::bulk(self.pipes.status, statuses[i].as_mut_ptr().cast(), STATUS_BYTES, stream)?);
+            urbs.push(Urb::bulk(
+                self.pipes.status,
+                statuses[i].as_mut_ptr().cast(),
+                STATUS_BYTES,
+                stream,
+            )?);
             let (endpoint, buffer, len) = match data {
                 Data::None => (0, ptr::null_mut(), 0),
                 Data::In(buffer) => (self.pipes.data_in, buffer.as_mut_ptr().cast(), buffer.len()),
-                Data::Out(buffer) => (self.pipes.data_out, buffer.as_ptr().cast_mut().cast(), buffer.len()),
+                Data::Out(buffer) => (
+                    self.pipes.data_out,
+                    buffer.as_ptr().cast_mut().cast(),
+                    buffer.len(),
+                ),
             };
             urbs.push(Urb::bulk(endpoint, buffer, len, stream)?);
-            urbs.push(Urb::bulk(self.pipes.command, iu.as_mut_ptr().cast(), iu.len(), 0)?);
+            urbs.push(Urb::bulk(
+                self.pipes.command,
+                iu.as_mut_ptr().cast(),
+                iu.len(),
+                0,
+            )?);
         }
         let base = urbs.as_mut_ptr();
         let has_data = |slot: usize| !matches!(commands[slot / 3].1, Data::None);
@@ -178,7 +192,11 @@ impl Uas {
             urbs[3 * i + 2].result()?;
             let got = urbs[3 * i].result()?;
             check_status(&statuses[i][..got], i as u16 + 1)?;
-            moved.push(if has_data(3 * i + 1) { urbs[3 * i + 1].result()? } else { 0 });
+            moved.push(if has_data(3 * i + 1) {
+                urbs[3 * i + 1].result()?
+            } else {
+                0
+            });
         }
         Ok(moved)
     }
@@ -201,7 +219,9 @@ impl Protocol for Uas {
 /// Check a status IU for command `tag`: a sense IU with GOOD status passes.
 fn check_status(iu: &[u8], tag: u16) -> Result<(), Failure> {
     match *iu {
-        [IU_SENSE, _, high, low, _, _, status, ..] if iu.len() >= 16 && u16::from_be_bytes([high, low]) == tag => {
+        [IU_SENSE, _, high, low, _, _, status, ..]
+            if iu.len() >= 16 && u16::from_be_bytes([high, low]) == tag =>
+        {
             if status == 0 {
                 return Ok(());
             }
@@ -209,23 +229,31 @@ fn check_status(iu: &[u8], tag: u16) -> Result<(), Failure> {
             let sense = &iu[16..(16 + len).min(iu.len())];
             match *sense {
                 // Descriptor format.
-                [code, key, asc, ascq, ..] if status == CHECK_CONDITION && code & 0x7e == 0x72 => Err(Failure::Sense {
-                    key: key & 0x0f,
-                    asc,
-                    ascq,
-                }),
+                [code, key, asc, ascq, ..] if status == CHECK_CONDITION && code & 0x7e == 0x72 => {
+                    Err(Failure::Sense {
+                        key: key & 0x0f,
+                        asc,
+                        ascq,
+                    })
+                }
                 // Fixed format.
-                [_, _, key, ..] if status == CHECK_CONDITION && sense.len() >= 14 => Err(Failure::Sense {
-                    key: key & 0x0f,
-                    asc: sense[12],
-                    ascq: sense[13],
-                }),
-                _ => Err(io::Error::other(format!("USB disk returned SCSI status {status:#04x}")).into()),
+                [_, _, key, ..] if status == CHECK_CONDITION && sense.len() >= 14 => {
+                    Err(Failure::Sense {
+                        key: key & 0x0f,
+                        asc: sense[12],
+                        ascq: sense[13],
+                    })
+                }
+                _ => Err(
+                    io::Error::other(format!("USB disk returned SCSI status {status:#04x}")).into(),
+                ),
             }
         }
-        [IU_RESPONSE, ..] if iu.len() >= 8 => {
-            Err(io::Error::other(format!("USB disk rejected a UAS command: response {:#04x}", iu[7])).into())
-        }
+        [IU_RESPONSE, ..] if iu.len() >= 8 => Err(io::Error::other(format!(
+            "USB disk rejected a UAS command: response {:#04x}",
+            iu[7]
+        ))
+        .into()),
         _ => Err(io::Error::other("USB disk sent an invalid UAS status").into()),
     }
 }
@@ -238,7 +266,10 @@ mod tests {
     const VERTEX_4: &str = "09027900010100807009040000020806500007058102000400063007000000070502020004000630070000000904000104080662000705040200040006300000000004240100070583020004000630000500000424020007050202000400063007050000042404000705810200040006300705000004240300";
 
     fn bytes(hex: &str) -> Vec<u8> {
-        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]
@@ -277,7 +308,11 @@ mod tests {
         sense[28] = 0x28;
         assert!(matches!(
             check_status(&sense, 1),
-            Err(Failure::Sense { key: 6, asc: 0x28, ascq: 0 })
+            Err(Failure::Sense {
+                key: 6,
+                asc: 0x28,
+                ascq: 0
+            })
         ));
 
         let response = [IU_RESPONSE, 0, 0, 1, 0, 0, 0, 0x02];

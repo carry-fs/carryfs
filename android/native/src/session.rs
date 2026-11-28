@@ -28,6 +28,7 @@ struct Mounted {
     read_only: bool,
     volume: Volume<Partition>,
     files: HashMap<i64, Open>,
+    recent_name: Option<LinkName>,
     // Object IDs are positive. Give each hard-link name its own negative ID.
     links: HashMap<i64, LinkName>,
     link_ids: BTreeMap<(ObjectId, Vec<u8>), i64>,
@@ -64,6 +65,7 @@ impl Mounted {
             read_only,
             volume,
             files: HashMap::new(),
+            recent_name: None,
             links: HashMap::new(),
             link_ids: BTreeMap::new(),
             next_link: 0,
@@ -74,12 +76,11 @@ impl Mounted {
 
 struct Open {
     handle: Handle,
-    written: bool,
     writable: bool,
 }
 
-/// Every mounted volume. Checkpoints are deferred: changes publish when a
-/// written file closes, on fsync, on eject, and on the maintenance tick.
+/// Every mounted volume. Checkpoints are deferred: changes publish on fsync,
+/// on eject, and on the maintenance tick, about once a second.
 #[derive(Default)]
 pub struct Session {
     volumes: BTreeMap<i64, Mounted>,
@@ -291,9 +292,18 @@ impl Session {
         Ok(entry)
     }
 
+    pub fn parent(&mut self, volume: i64, id: i64) -> Result<i64> {
+        if id <= ROOT.get() as i64 {
+            return Ok(self.stat(volume, id)?.parent);
+        }
+        let link = self.mounted_mut(volume)?.document_name(id)?;
+        Ok(link.parent.get() as i64)
+    }
+
     /// Create a file or directory, adding " (n)" to the name if it is taken.
     pub fn create(&mut self, volume: i64, parent: i64, name: &str, directory: bool) -> Result<i64> {
-        let volume = self.volume(volume)?;
+        let mounted = self.mounted_mut(volume)?;
+        let volume = &mut mounted.volume;
         let parent = object(parent)?;
         for attempt in 0..100 {
             let name = Name::parse(&numbered(name, attempt))?;
@@ -306,7 +316,15 @@ impl Session {
             };
             match created {
                 Err(Error::NameCollision) => continue,
-                created => return created.map(|object| object.get() as i64),
+                created => {
+                    let object = created?;
+                    mounted.recent_name = Some(LinkName {
+                        object,
+                        parent,
+                        name,
+                    });
+                    return Ok(object.get() as i64);
+                }
             }
         }
         Err(Error::NameCollision)
@@ -328,12 +346,13 @@ impl Session {
         mounted.rename(id, &link, object(to)?, link.name.clone())
     }
 
-    /// Delete a file, or a directory and everything in it.
-    pub fn delete(&mut self, volume: i64, id: i64) -> Result<()> {
+    /// Delete a file or directory tree and return its parent for notification.
+    pub fn delete(&mut self, volume: i64, id: i64) -> Result<i64> {
         let mounted = self.mounted_mut(volume)?;
         let link = mounted.document_name(id)?;
         let kind = mounted.volume.attributes(link.object)?.kind;
-        mounted.remove_tree(link.parent, &link.name, link.object, kind)
+        mounted.remove_tree(link.parent, &link.name, link.object, kind)?;
+        Ok(link.parent.get() as i64)
     }
 
     pub fn open(&mut self, volume: i64, id: i64, write: bool, truncate: bool) -> Result<i64> {
@@ -359,7 +378,6 @@ impl Session {
             file,
             Open {
                 handle,
-                written: truncate,
                 writable: write,
             },
         );
@@ -384,8 +402,7 @@ impl Session {
 
     pub fn write(&mut self, volume: i64, file: i64, offset: u64, data: &[u8]) -> Result<()> {
         let mounted = self.mounted_mut(volume)?;
-        let open = mounted.files.get_mut(&file).ok_or(Error::NotFound)?;
-        open.written = true;
+        let open = mounted.files.get(&file).ok_or(Error::NotFound)?;
         let mut done = 0;
         while done < data.len() {
             done += with_space(&mut mounted.volume, |v| {
@@ -405,7 +422,7 @@ impl Session {
         self.volume(volume)?.sync()
     }
 
-    /// Close a file, publishing it if it was written. Apps release files
+    /// Close a file. The maintenance tick publishes what it wrote. Apps release files
     /// asynchronously, so a close can arrive after its volume was ejected,
     /// which already closed and published it, or detached; that is no error.
     pub fn close(&mut self, volume: i64, file: i64) -> Result<()> {
@@ -414,9 +431,6 @@ impl Session {
         };
         let open = mounted.files.remove(&file).ok_or(Error::NotFound)?;
         mounted.volume.close_handle(open.handle)?;
-        if open.written {
-            mounted.volume.sync()?;
-        }
         Ok(())
     }
 
@@ -466,12 +480,33 @@ impl Mounted {
         if attributes.kind != ObjectKind::Directory && attributes.links > 1 {
             return Err(Error::NotFound);
         }
-        let name = find(&mut self.volume, attributes.parent, object)?;
-        Ok(LinkName {
+        let parent = attributes.parent;
+        // SAF often checks a newly created document or deletes one just checked.
+        // Confirm the entry even on a cache hit: the inode's parent is only a hint.
+        if !self.read_only
+            && let Some(recent) = &self.recent_name
+            && recent.object == object
+            && recent.parent == parent
+        {
+            match self.volume.lookup_entry(parent, &recent.name) {
+                Ok(entry) if entry.object == object => {
+                    return Ok(LinkName {
+                        object,
+                        parent,
+                        name: entry.name,
+                    });
+                }
+                Ok(_) | Err(Error::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let link = LinkName {
             object,
-            parent: attributes.parent,
-            name,
-        })
+            parent,
+            name: find(&mut self.volume, parent, object)?,
+        };
+        self.recent_name = Some(link.clone());
+        Ok(link)
     }
 
     fn rename(&mut self, id: i64, link: &LinkName, parent: ObjectId, name: Name) -> Result<()> {
@@ -816,14 +851,29 @@ mod tests {
         let b = session.create(volume, a, "b", true).unwrap();
         let file = session.create(volume, b, "f.txt", false).unwrap();
 
+        assert_eq!(session.parent(volume, file).unwrap(), b);
         session.rename(volume, file, "g.txt").unwrap();
         session.move_to(volume, file, b, root).unwrap();
+        assert_eq!(session.parent(volume, file).unwrap(), root);
         assert_eq!(names(&mut session, volume, root), ["a", "g.txt"]);
         assert_eq!(session.stat(volume, file).unwrap().name, "g.txt");
 
-        session.delete(volume, a).unwrap();
+        assert_eq!(session.delete(volume, a).unwrap(), root);
         assert_eq!(names(&mut session, volume, root), ["g.txt"]);
         assert!(matches!(session.stat(volume, b), Err(Error::NotFound)));
+        assert!(matches!(session.parent(volume, b), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn parent_rejects_a_cached_file_after_unlink_while_open() {
+        let (mut session, volume, _) = mounted();
+        let root = ROOT.get() as i64;
+        let file = session.create(volume, root, "file", false).unwrap();
+        let open = session.open(volume, file, false, false).unwrap();
+        assert_eq!(session.parent(volume, file).unwrap(), root);
+        session.delete(volume, file).unwrap();
+        assert!(matches!(session.parent(volume, file), Err(Error::NotFound)));
+        assert_eq!(session.size(volume, open).unwrap(), 0);
     }
 
     #[test]
@@ -882,6 +932,8 @@ mod tests {
         let other = id_for(&mut session, b, "other");
         assert_ne!(original, sibling);
         assert_ne!(sibling, other);
+        assert!(matches!(session.parent(volume, file), Err(Error::NotFound)));
+        assert_eq!(session.parent(volume, other).unwrap(), b);
         assert_eq!(session.stat(volume, original).unwrap().parent, a);
         assert_eq!(session.stat(volume, other).unwrap().name, "other");
         let open = session.open(volume, sibling, true, false).unwrap();
@@ -893,8 +945,8 @@ mod tests {
         session.move_to(volume, sibling, a, b).unwrap();
         assert_eq!(session.stat(volume, sibling).unwrap().parent, b);
         assert_eq!(id_for(&mut session, b, "renamed"), sibling);
-        session.delete(volume, sibling).unwrap();
-        session.delete(volume, other).unwrap();
+        assert_eq!(session.delete(volume, sibling).unwrap(), b);
+        assert_eq!(session.delete(volume, other).unwrap(), b);
         assert_eq!(names(&mut session, volume, a), ["original"]);
         assert!(names(&mut session, volume, b).is_empty());
         assert_eq!(id_for(&mut session, a, "original"), original);
@@ -902,6 +954,30 @@ mod tests {
             session.stat(volume, sibling),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn closed_files_publish_on_the_next_tick() {
+        let names = |published: bool| {
+            let (mut session, volume, disk) = mounted();
+            let root = ROOT.get() as i64;
+            let file = session.create(volume, root, "f", false).unwrap();
+            let open = session.open(volume, file, true, false).unwrap();
+            session.write(volume, open, 0, b"hello").unwrap();
+            session.close(volume, open).unwrap();
+            if published {
+                assert!(session.maintain().is_empty());
+            }
+            session.detach(7);
+            let volume = session.mount(7, disk).unwrap()[0];
+            let (entries, _) = session.list_page(volume, root, None).unwrap();
+            entries
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+        assert!(names(false).is_empty());
+        assert_eq!(names(true), ["f"]);
     }
 
     #[test]

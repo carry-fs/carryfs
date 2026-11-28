@@ -155,6 +155,7 @@ fn read_bulk(
             Err(error)
                 if error.raw_os_error() == Some(libc::ENOMEM) && len > FALLBACK_READ_BYTES =>
             {
+                crate::bridge::log("USB read could not get kernel memory; reading 16 KiB pieces");
                 *limit = FALLBACK_READ_BYTES;
             }
             Err(error) => return Err(error),

@@ -369,8 +369,20 @@ impl<T: Transport> Disk<T> {
     /// One data-out phase sent as several bulk transfers. A short transfer ends it.
     fn send_pieces(&mut self, data: &[u8]) -> io::Result<usize> {
         let mut moved = 0;
-        for piece in data.chunks(self.out_piece) {
-            let sent = self.usb.bulk_out(piece)?;
+        while moved < data.len() {
+            let piece = &data[moved..data.len().min(moved + self.out_piece)];
+            let sent = match self.usb.bulk_out(piece) {
+                // usbfs can't allocate a large transfer when memory is fragmented. It
+                // fails before sending anything, so resend the piece in smaller ones.
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ENOMEM) && self.out_piece > OUT_PIECE =>
+                {
+                    crate::bridge::log("USB write could not get kernel memory; sending 16 KiB pieces");
+                    self.out_piece = OUT_PIECE;
+                    continue;
+                }
+                result => result?,
+            };
             moved += sent;
             if sent < piece.len() {
                 break;
@@ -419,6 +431,8 @@ pub(crate) mod fake {
         pub fail_flush: bool,
         /// Commands left to fail with UNIT ATTENTION.
         pub attentions: usize,
+        /// Data-out transfers larger than this fail with ENOMEM, as usbfs does under memory pressure.
+        pub max_out: usize,
     }
 
     pub struct FakeUsb {
@@ -441,6 +455,7 @@ pub(crate) mod fake {
                     write_cache_enabled: None,
                     fail_flush: false,
                     attentions: 1,
+                    max_out: usize::MAX,
                 })),
                 block_bytes,
                 blocks: bytes / u64::from(block_bytes),
@@ -568,6 +583,10 @@ pub(crate) mod fake {
                 Phase::DataOut(lba, left, csw) => {
                     let bs = self.block_bytes as usize;
                     let mut media = self.media.lock().unwrap();
+                    if data.len() > media.max_out {
+                        self.phase = Phase::DataOut(lba, left, csw);
+                        return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+                    }
                     for (i, sector) in data.chunks(bs).enumerate() {
                         media.sectors.insert(lba + i as u64, sector.to_vec());
                     }
@@ -657,6 +676,21 @@ mod tests {
             reads.push(media.lock().unwrap().reads - before);
         }
         assert_eq!(reads, [(1 << 20) / MAX_READ, (1 << 20) / MAX_WRITE]);
+    }
+
+    #[test]
+    fn large_writes_fall_back_to_small_pieces_without_memory() {
+        let usb = FakeUsb::new(512, 16 << 20);
+        let media = usb.media.clone();
+        let mut disk = Disk::open(usb).unwrap();
+        disk.allow_large_transfers();
+        media.lock().unwrap().max_out = OUT_PIECE;
+        let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+        disk.write_at(0, &data).unwrap();
+        let mut back = vec![0; data.len()];
+        disk.read_at(0, &mut back).unwrap();
+        assert!(back == data);
+        assert_eq!(disk.out_piece, OUT_PIECE);
     }
 
     #[test]

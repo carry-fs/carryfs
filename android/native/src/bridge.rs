@@ -216,7 +216,7 @@ fn encode(entries: &[Entry]) -> Vec<u8> {
 }
 
 #[cfg(target_os = "android")]
-fn log(message: &str) {
+pub(crate) fn log(message: &str) {
     use std::ffi::{CString, c_char, c_int};
     #[link(name = "log")]
     unsafe extern "C" {
@@ -229,7 +229,7 @@ fn log(message: &str) {
 }
 
 #[cfg(not(target_os = "android"))]
-fn log(message: &str) {
+pub(crate) fn log(message: &str) {
     eprintln!("carryfs: {message}");
 }
 

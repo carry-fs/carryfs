@@ -157,19 +157,57 @@ ran about an hour later. See the [per-round data](android-2026-11-28.tsv).
 | List 1,000 files | ms | 48.0 (−18.3/+38.8) | 26.6 (−9.3/+11.6) | 18.1 (−2.4/+2.3) | 17.7 (−2.1/+1.0) |
 | Remove 1,000 files | ms | 757.9 (−9.1/+23.1) | 691.7 (−6.3/+30.7) | 1,760.3 (−71.6/+345.1) | 1,789.7 (−60.5/+180.9) |
 
-The SSD's state moved CarryFS's results more than any code change did. In
+The drive's state moved CarryFS's results more than any code change did. In
 the read-ahead comparison below, the same build wrote at 139–152 MiB/s in
 its first batch and at 69–95 MiB/s fifteen rounds later, after about 8 GiB of
 writes. Small-file creation fell from 97 to 68–76 files/s over the same
-batches. The drive recovers after sitting idle. The first CarryFS run, and
-the November 28 runs of `d5802bd` at 69 MiB/s, caught it in the slow state.
-The write path is unchanged since November 24, when it reached 145.6 MiB/s.
-Compare builds only within alternating batches.
+batches. The first CarryFS run, and the November 28 runs of `d5802bd` at
+69 MiB/s, caught it in the slow state. The slow state reaches CarryFS only:
+in the [current-build runs](#current-build), exFAT wrote at 208–212 MiB/s
+in the minutes right after a CarryFS batch at 67–75 MiB/s. The drive likely
+answers each command more slowly while it is busy inside. Android's UAS
+driver hides that by queueing commands, and Bulk-Only Transport, which
+sends one command at a time, cannot. Compare builds only within alternating
+batches.
 
 The workload originally timed only `readFully`. With read-ahead the provider
 keeps reading while the client checks each chunk, so that figure can exceed
 the link. The wall time includes the checks and is the figure to compare.
 The checks also bound exFAT's wall time.
+
+### Current build
+
+The build with read-ahead, 256 KiB transfers and the transfer-memory
+fallback below ran later on November 28. The order was exFAT ten rounds,
+CarryFS ten, CarryFS five, exFAT five, then CarryFS five. The middle CarryFS
+batch caught the slow state from round one, so its rounds are listed apart.
+The phone was on battery at 29–35 °C.
+
+| Workload | Unit | CarryFS, 15 rounds | CarryFS, slow batch | exFAT, 15 rounds |
+| --- | --- | ---: | ---: | ---: |
+| Write 512 MiB and sync | MiB/s | 148.6 (−4.7/+56.9) | 68.9 (−1.8/+6.5) | 210.9 (−4.1/+2.7) |
+| Read 512 MiB, wall time | MiB/s | 209.2 (−113.7/+25.3) | 94.7 (−28.0/+111.4) | 712.5 (−295.1/+176.2) |
+| Create and write 1,000 files | files/s | 79.7 (−4.2/+11.8) | 54.7 (−1.3/+9.9) | 306.5 (−78.0/+44.2) |
+| List 1,000 files | ms | 34.0 (−14.5/+13.5) | 42.7 (−20.1/+31.3) | 17.7 (−1.6/+5.7) |
+| Remove 1,000 files | ms | 748.6 (−56.3/+91.1) | 765.1 (−30.5/+46.9) | 1,868.7 (−192.2/+566.0) |
+
+Against the read-ahead run earlier that day, CarryFS matched on writes and
+reads in its fast state. It created files 13% more slowly and listed 28% more
+slowly. exFAT also created files 10% more slowly and read 14% more slowly
+than in its earlier run, so the phone, which warmed during these runs, likely
+accounts for part of that. Writes still reach about 70% of exFAT, and removal
+still takes 40% of exFAT's time.
+
+**Transfer memory.** The first run of the 256 KiB build failed in its first
+round: usbfs returned `ENOMEM` for a 256 KiB bulk OUT transfer, and the
+volume faulted. The kernel allocates each usbfs transfer as one contiguous
+buffer, and a 64-page allocation can fail once memory is fragmented. The
+next run logged the same failure in round one. CarryFS now drops to 16 KiB
+pieces for the rest of the mount, as reads already did. In the fast state
+that cost nothing: the batch that fell back wrote at 145–153 MiB/s. In the
+slow state, 16 KiB pieces wrote at about 70 MiB/s against 93 MiB/s, as in
+[Transfer size](#transfer-size). Keeping large transfers would need buffers
+mapped from the usbfs device, which the kernel allocates once.
 
 ### Where CarryFS loses time
 
@@ -190,8 +228,9 @@ CarryFS sends each 256 KiB WRITE as 16 KiB synchronous transfers. In three
 rounds per size in the same drive state, 16 KiB pieces wrote at 71 MiB/s,
 64 KiB pieces at 90–93 and 256 KiB pieces at 93–95. The 16 KiB limit protects
 a Lexar stick that dropped off the bus with larger transfers. Drives that also
-offer UAS, such as this enclosure, now use 256 KiB pieces and 256 KiB READs;
-see [Transfer size](#transfer-size). The remaining gap is Bulk-Only Transport
+offer UAS, such as this enclosure, now use 256 KiB pieces and 256 KiB READs
+until the kernel runs short of transfer memory; see
+[Transfer size](#transfer-size) and [Current build](#current-build). The remaining gap is Bulk-Only Transport
 itself: the kernel's UAS driver, which exFAT uses, queues several commands.
 
 **Sequential reads.** exFAT's read after write comes from Android's page

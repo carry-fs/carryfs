@@ -233,6 +233,37 @@ made no difference: 141 against 145 MiB/s in a fast-state pair. Every batch
 of that comparison fell back to 16 KiB pieces, so it did not get a cleaner
 rerun.
 
+### Publishing on the tick
+
+Closing a written file published it at once, with three SYNCHRONIZE CACHE
+commands. Creates, renames and deletes already waited for the maintenance
+tick, which publishes about once a second. Closed files now wait for it
+too, and fsync and eject still publish at once. In alternating five-round
+batches of the instrumented small-file workload, creation rose from 61–77 to
+401–419 files/s, and listing 1,000 files fell from 31–60 ms to 8–14 ms.
+
+The benchmark app then ran this build with URB transfers against exFAT,
+exFAT first and last.
+
+| Workload | Unit | CarryFS | exFAT |
+| --- | --- | ---: | ---: |
+| Write 512 MiB and sync | MiB/s | 118.9 (−33.7/+85.2) | 212.0 (−5.1/+1.2) |
+| Read 512 MiB, wall time | MiB/s | 203.5 (−133.1/+16.3) | 797.5 (−354.2/+96.3) |
+| Create and write 1,000 files | files/s | 290.7 (−12.2/+32.9) | 316.9 (−87.3/+48.0) |
+| List 1,000 files | ms | 13.0 (−2.0/+15.3) | 18.8 (−2.6/+6.9) |
+| Remove 1,000 files | ms | 793.5 (−85.6/+40.9) | 1,951.6 (−271.4/+309.5) |
+
+CarryFS now lists and removes faster than exFAT and creates files within
+exFAT's spread. Its first batch wrote at 200–204 MiB/s in four of five
+rounds, close to exFAT's 207–213, with 256 KiB transfers that no longer fall
+back. The second batch caught the drive's slow state and wrote at
+85–92 MiB/s. Reads remain bound by AppFuse on CarryFS's side and by the page
+cache on exFAT's.
+
+A closed file can now be lost if the drive is pulled within about a second
+without an eject. Android's exFAT driver does not flush the drive on close
+either.
+
 ### Where CarryFS loses time
 
 A profiling build timed every SCSI command and every AppFuse callback over

@@ -28,9 +28,12 @@ object Native {
     /** The object ID of every volume's root folder. */
     const val ROOT = 1L
 
-    /** Mount the CarryFS volumes of a claimed USB mass-storage interface. */
+    /**
+     * Mount the CarryFS volumes of a claimed USB mass-storage interface, over UAS when [uas] is set and
+     * [descriptors] describe its pipes, and over Bulk-Only Transport otherwise.
+     */
     @JvmStatic external fun mountUsb(
-        drive: Long, fd: Int, iface: Int, endpointIn: Int, endpointOut: Int, largeTransfers: Boolean,
+        drive: Long, fd: Int, iface: Int, endpointIn: Int, endpointOut: Int, uas: Boolean, descriptors: ByteArray,
     ): LongArray
     /** Reset a claimed USB device; the kernel re-probes it as if it were replugged. */
     @JvmStatic external fun resetUsb(fd: Int)

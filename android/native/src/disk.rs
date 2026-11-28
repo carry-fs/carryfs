@@ -8,7 +8,7 @@ use std::thread;
 
 use carryfs_core::{BlockDevice, Error, Geometry, MountMode, Result, has_root_magic};
 
-use crate::scsi::{Disk, Transport};
+use crate::scsi::{Disk, Protocol};
 
 /// A whole disk addressed in bytes, in whole sectors.
 pub trait Sectors: Send {
@@ -20,7 +20,7 @@ pub trait Sectors: Send {
     fn flush(&mut self) -> io::Result<()>;
 }
 
-impl<T: Transport> Sectors for Disk<T> {
+impl<P: Protocol> Sectors for Disk<P> {
     fn block_bytes(&self) -> u32 {
         Disk::block_bytes(self)
     }
@@ -79,8 +79,9 @@ pub type SharedDisk = Arc<Mutex<dyn Sectors>>;
 
 /// The most bytes held back to go out as one write. The core writes file data
 /// a 4 KiB page at a time, and each USB command costs a round trip, so sending
-/// pages one by one caps writes near 2 MB/s.
-const COALESCE_BYTES: usize = 1 << 20;
+/// pages one by one caps writes near 2 MB/s. Over UAS, 4 MiB keeps 16 WRITEs
+/// in flight.
+const COALESCE_BYTES: usize = 4 << 20;
 
 /// Recent reads kept for exact repeats: apps often read one file through two handles.
 const RECENT_READS: usize = 8;

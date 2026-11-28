@@ -36,13 +36,32 @@ const NOT_READY: u8 = 0x2;
 const ILLEGAL_REQUEST: u8 = 0x5;
 const UNIT_ATTENTION: u8 = 0x6;
 
-enum Data<'a> {
+pub enum Data<'a> {
     None,
     In(&'a mut [u8]),
     Out(&'a [u8]),
 }
 
-enum Failure {
+impl Data<'_> {
+    /// The same buffer, borrowed again.
+    pub fn reborrow(&mut self) -> Data<'_> {
+        match self {
+            Data::None => Data::None,
+            Data::In(buffer) => Data::In(buffer),
+            Data::Out(buffer) => Data::Out(buffer),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Data::None => 0,
+            Data::In(buffer) => buffer.len(),
+            Data::Out(buffer) => buffer.len(),
+        }
+    }
+}
+
+pub enum Failure {
     Io(io::Error),
     Sense { key: u8, asc: u8, ascq: u8 },
 }
@@ -64,34 +83,60 @@ impl From<Failure> for io::Error {
     }
 }
 
+/// How SCSI commands reach the device: Bulk-Only Transport or UAS.
+pub trait Protocol: Send {
+    /// One command. A CHECK CONDITION comes back as `Failure::Sense`.
+    fn command(&mut self, cdb: &[u8], data: &mut Data<'_>) -> Result<usize, Failure>;
+
+    /// Several commands with no ordering between them, queued where the
+    /// protocol allows. Returns the bytes each one moved, or the first failure.
+    fn commands(&mut self, batch: &mut [(&[u8], Data<'_>)]) -> Result<Vec<usize>, Failure> {
+        batch
+            .iter_mut()
+            .map(|(cdb, data)| self.command(cdb, data))
+            .collect()
+    }
+
+    /// Take transfers of up to `MAX_WRITE` bytes.
+    fn allow_large_transfers(&mut self) {}
+}
+
 /// LUN 0 of a USB mass-storage device.
-pub struct Disk<T> {
-    usb: T,
-    tag: u32,
+pub struct Disk<P> {
+    protocol: P,
     block_bytes: u32,
     blocks: u64,
     write_protected: bool,
     max_read: usize,
-    out_piece: usize,
 }
 
-impl<T: Transport> Disk<T> {
+impl<T: Transport> Disk<Bot<T>> {
+    /// Open a disk over Bulk-Only Transport.
+    pub fn open(usb: T) -> io::Result<Self> {
+        Self::start(Bot {
+            usb,
+            tag: 0,
+            out_piece: OUT_PIECE,
+        })
+    }
+}
+
+impl<P: Protocol> Disk<P> {
     /// Read and send up to `MAX_WRITE` bytes per transfer. UAS bridges, built for
     /// large queued transfers, take them; some flash sticks drop off the bus.
     pub fn allow_large_transfers(&mut self) {
-        (self.max_read, self.out_piece) = (MAX_WRITE, MAX_WRITE);
+        self.max_read = MAX_WRITE;
+        self.protocol.allow_large_transfers();
     }
 
     /// Identify the device, wait for its medium, and read its capacity.
-    pub fn open(usb: T) -> io::Result<Self> {
+    pub fn start(protocol: P) -> io::Result<Self> {
         let mut disk = Self {
-            usb,
-            tag: 0,
+            protocol,
             block_bytes: 0,
             blocks: 0,
             write_protected: false,
             max_read: MAX_READ,
-            out_piece: OUT_PIECE,
         };
         let mut inquiry = [0; 36];
         disk.run(&[0x12, 0, 0, 0, 36, 0], Data::In(&mut inquiry))?;
@@ -123,26 +168,42 @@ impl<T: Transport> Disk<T> {
     pub fn read_at(&mut self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         self.check(offset, out.len())?;
         let max_read = self.max_read;
-        for (i, chunk) in out.chunks_mut(max_read).enumerate() {
-            let (cdb, len) = self.rw_cdb(false, offset + (i * max_read) as u64, chunk.len());
-            let wanted = chunk.len();
-            if self.run(&cdb[..len], Data::In(chunk))? != wanted {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "USB read was short",
-                ));
-            }
+        let cdbs: Vec<_> = (0..out.len().div_ceil(max_read))
+            .map(|i| {
+                let len = (out.len() - i * max_read).min(max_read);
+                self.rw_cdb(false, offset + (i * max_read) as u64, len)
+            })
+            .collect();
+        let mut batch: Vec<_> = cdbs
+            .iter()
+            .zip(out.chunks_mut(max_read))
+            .map(|((cdb, len), chunk)| (&cdb[..*len], Data::In(chunk)))
+            .collect();
+        let wanted: Vec<_> = batch.iter().map(|(_, data)| data.len()).collect();
+        if self.run_batch(&mut batch)? != wanted {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "USB read was short",
+            ));
         }
         Ok(())
     }
 
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.check(offset, data.len())?;
-        for (i, chunk) in data.chunks(MAX_WRITE).enumerate() {
-            let (cdb, len) = self.rw_cdb(true, offset + (i * MAX_WRITE) as u64, chunk.len());
-            if self.run(&cdb[..len], Data::Out(chunk))? != chunk.len() {
-                return Err(io::Error::new(ErrorKind::WriteZero, "USB write was short"));
-            }
+        let cdbs: Vec<_> = data
+            .chunks(MAX_WRITE)
+            .enumerate()
+            .map(|(i, chunk)| self.rw_cdb(true, offset + (i * MAX_WRITE) as u64, chunk.len()))
+            .collect();
+        let mut batch: Vec<_> = cdbs
+            .iter()
+            .zip(data.chunks(MAX_WRITE))
+            .map(|((cdb, len), chunk)| (&cdb[..*len], Data::Out(chunk)))
+            .collect();
+        let wanted: Vec<_> = batch.iter().map(|(_, data)| data.len()).collect();
+        if self.run_batch(&mut batch)? != wanted {
+            return Err(io::Error::new(ErrorKind::WriteZero, "USB write was short"));
         }
         Ok(())
     }
@@ -218,7 +279,7 @@ impl<T: Transport> Disk<T> {
     fn wait_ready(&mut self) -> io::Result<()> {
         // Spin-up and card detection take a few seconds at most.
         for _ in 0..20 {
-            match self.command(&[0; 6], &mut Data::None) {
+            match self.protocol.command(&[0; 6], &mut Data::None) {
                 Ok(_) => return Ok(()),
                 Err(Failure::Sense {
                     key: NOT_READY | UNIT_ATTENTION,
@@ -275,10 +336,17 @@ impl<T: Transport> Disk<T> {
 
     /// Run a command, retrying the unit attentions a device reports after
     /// reset or medium change.
-    fn run(&mut self, cdb: &[u8], mut data: Data<'_>) -> Result<usize, Failure> {
+    fn run(&mut self, cdb: &[u8], data: Data<'_>) -> Result<usize, Failure> {
+        let mut batch = [(cdb, data)];
+        Ok(self.run_batch(&mut batch)?[0])
+    }
+
+    /// `run` for several commands. They are idempotent reads and writes, so a
+    /// unit attention repeats the whole batch.
+    fn run_batch(&mut self, batch: &mut [(&[u8], Data<'_>)]) -> Result<Vec<usize>, Failure> {
         let mut attempts = 0;
         loop {
-            match self.command(cdb, &mut data) {
+            match self.protocol.commands(batch) {
                 Err(Failure::Sense {
                     key: UNIT_ATTENTION,
                     ..
@@ -286,6 +354,19 @@ impl<T: Transport> Disk<T> {
                 result => return result,
             }
         }
+    }
+}
+
+/// Bulk-Only Transport: one command at a time, in three phases.
+pub struct Bot<T> {
+    usb: T,
+    tag: u32,
+    out_piece: usize,
+}
+
+impl<T: Transport> Protocol for Bot<T> {
+    fn allow_large_transfers(&mut self) {
+        self.out_piece = MAX_WRITE;
     }
 
     /// One command and, if it failed, its sense data.
@@ -305,7 +386,9 @@ impl<T: Transport> Disk<T> {
             ascq: sense[13],
         })
     }
+}
 
+impl<T: Transport> Bot<T> {
     /// The three BOT phases: command block, data, status. Returns the bytes
     /// moved and the CSW status.
     fn transfer(&mut self, cdb: &[u8], data: &mut Data<'_>) -> io::Result<(usize, u8)> {
@@ -690,7 +773,7 @@ mod tests {
         let mut back = vec![0; data.len()];
         disk.read_at(0, &mut back).unwrap();
         assert!(back == data);
-        assert_eq!(disk.out_piece, OUT_PIECE);
+        assert_eq!(disk.protocol.out_piece, OUT_PIECE);
     }
 
     #[test]

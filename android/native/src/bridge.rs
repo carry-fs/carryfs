@@ -17,6 +17,7 @@ use jni::sys::{jboolean, jbyteArray, jint, jlong, jlongArray, jstring};
 use crate::disk::{ImageFile, SharedDisk};
 use crate::scsi::Disk;
 use crate::session::{Entry, Session};
+use crate::uas::{self, Uas};
 use crate::usbfs::{self, Usbfs};
 
 type Drive = Arc<Mutex<Session>>;
@@ -242,23 +243,46 @@ pub extern "system" fn Java_com_carryfs_android_Native_mountUsb<'local>(
     interface: jint,
     endpoint_in: jint,
     endpoint_out: jint,
-    large_transfers: jboolean,
+    uas: jboolean,
+    descriptors: JByteArray<'local>,
 ) -> jlongArray {
     call(&mut env, null_mut(), |env| {
-        let usb = Usbfs::new(
-            fd,
-            small(interface, "USB interface is out of range")?,
-            small(endpoint_in, "USB endpoint is out of range")?,
-            small(endpoint_out, "USB endpoint is out of range")?,
-        );
-        let mut disk = Disk::open(usb).map_err(|source| Error::Io {
+        let interface = small(interface, "USB interface is out of range")?;
+        let open_error = |source| Error::Io {
             operation: "open USB disk",
             source,
-        })?;
-        if large_transfers != 0 {
+        };
+        let pipes = if uas != 0 {
+            uas::find_pipes(&env.convert_byte_array(&descriptors)?, interface)
+        } else {
+            None
+        };
+        let queued = pipes.map(|pipes| -> std::io::Result<SharedDisk> {
+            let mut disk = Disk::start(Uas::open(fd, interface, pipes)?)?;
             disk.allow_large_transfers();
-        }
-        let volumes = mount(drive, Arc::new(Mutex::new(disk)))?;
+            Ok(Arc::new(Mutex::new(disk)))
+        });
+        let disk: SharedDisk = match queued {
+            Some(Ok(disk)) => disk,
+            other => {
+                if let Some(Err(error)) = other {
+                    log(&format!("UAS failed, using Bulk-Only Transport: {error}"));
+                    usbfs::set_interface(fd, interface, 0).map_err(open_error)?;
+                }
+                let usb = Usbfs::new(
+                    fd,
+                    u16::from(interface),
+                    small(endpoint_in, "USB endpoint is out of range")?,
+                    small(endpoint_out, "USB endpoint is out of range")?,
+                );
+                let mut disk = Disk::open(usb).map_err(open_error)?;
+                if uas != 0 {
+                    disk.allow_large_transfers();
+                }
+                Arc::new(Mutex::new(disk))
+            }
+        };
+        let volumes = mount(drive, disk)?;
         long_array(env, &volumes)
     })
 }

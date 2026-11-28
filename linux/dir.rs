@@ -8,7 +8,9 @@
 //! Listings prime dentries so later stat calls avoid catalog lookups.
 //!
 //! Complete listings stay on the inode until a change or eviction. Listings
-//! hold the inode lock shared; mutations hold it exclusively and drop the copy.
+//! hold the inode lock shared; mutations hold it exclusively and drop the copy,
+//! except creations, which insert their entry. A new directory starts with an
+//! empty listing.
 //! The inode version detects changes between calls in one listing pass.
 
 use kernel::bindings;
@@ -159,41 +161,104 @@ fn read_records(
     })
 }
 
-/// Most name bytes a kept listing holds; larger directories are listed
-/// from the catalog each time.
+/// Most key and name bytes a kept listing holds; larger directories are
+/// listed from the catalog each time.
 const LISTING_BYTES: usize = 2 << 20;
 
+/// Entries a kept listing may hold for a new entry to be inserted into it;
+/// a larger one is dropped instead, bounding the entries an insert moves.
+const INSERT_ENTRIES: usize = 4096;
+
 /// A directory's entries in catalog order, kept on its inode.
+#[derive(Default)]
 pub(crate) struct Listing {
+    /// Each entry's folded name, its catalog key after the directory's
+    /// prefix, followed by its stored name.
     names: KVec<u8>,
     entries: KVec<Kept>,
 }
 
-/// One kept entry: its name at `at` in the listing's names.
+/// One kept entry: its folded name at `at` in the listing's names, then
+/// its stored name.
 struct Kept {
     at: u32,
+    key: u16,
     len: u16,
     kind: u8,
     target: u64,
 }
 
 impl Listing {
-    fn add(&mut self, name: &[u8], kind: u8, target: u64) -> Result<bool> {
-        if self.names.len() + name.len() > LISTING_BYTES {
-            return Ok(false);
+    fn key(&self, entry: &Kept) -> &[u8] {
+        &self.names[entry.at as usize..entry.at as usize + entry.key as usize]
+    }
+
+    fn name(&self, entry: &Kept) -> &[u8] {
+        let start = entry.at as usize + entry.key as usize;
+        &self.names[start..start + entry.len as usize]
+    }
+
+    /// Store an entry's bytes; `None` when the listing would be too large.
+    fn store(&mut self, folded: &[u8], name: &[u8], kind: u8, target: u64) -> Result<Option<Kept>> {
+        if self.names.len() + folded.len() + name.len() > LISTING_BYTES {
+            return Ok(None);
         }
         let at = self.names.len() as u32;
+        tree::append(&mut self.names, folded)?;
         tree::append(&mut self.names, name)?;
-        self.entries.push(
-            Kept {
-                at,
-                len: name.len() as u16,
-                kind,
-                target,
-            },
-            GFP_KERNEL,
-        )?;
+        Ok(Some(Kept {
+            at,
+            key: folded.len() as u16,
+            len: name.len() as u16,
+            kind,
+            target,
+        }))
+    }
+
+    /// Add the entry after the last, as a pass in catalog order reads them.
+    fn add(&mut self, folded: &[u8], name: &[u8], kind: u8, target: u64) -> Result<bool> {
+        let Some(entry) = self.store(folded, name, kind, target)? else {
+            return Ok(false);
+        };
+        self.entries.push(entry, GFP_KERNEL)?;
         Ok(true)
+    }
+
+    /// Add a new entry in catalog order. Folded names compare as their
+    /// keys do: the directory's prefix is the same for every entry.
+    fn insert(&mut self, folded: &[u8], name: &[u8], kind: u8, target: u64) -> Result<bool> {
+        if self.entries.len() >= INSERT_ENTRIES {
+            return Ok(false);
+        }
+        let position = self.entries.partition_point(|entry| self.key(entry) < folded);
+        self.entries.reserve(1, GFP_KERNEL)?;
+        let Some(entry) = self.store(folded, name, kind, target)? else {
+            return Ok(false);
+        };
+        self.entries.insert_within_capacity(position, entry).map_err(|_| ENOMEM)?;
+        Ok(true)
+    }
+}
+
+/// Keep an empty listing on a new directory, so that a listing after
+/// filling it needs no catalog pass.
+pub(crate) fn start(dir: &Inode) {
+    if let Ok(listing) = KBox::new(Listing::default(), GFP_KERNEL) {
+        keep(dir, listing);
+    }
+}
+
+/// Add a new entry to `dir`'s kept listing, or drop the listing if it
+/// cannot take the entry. Callers hold the inode lock exclusively, so no
+/// listing is reading the copy.
+pub(crate) fn insert(dir: &Inode, folded: &[u8], name: &[u8], kind: u8, target: u64) {
+    // SAFETY: `keep` published it; the exclusive inode lock keeps every
+    // other user away from it.
+    let Some(listing) = (unsafe { (dir.listing() as *mut Listing).as_mut() }) else {
+        return;
+    };
+    if !matches!(listing.insert(folded, name, kind, target), Ok(true)) {
+        forget(dir);
     }
 }
 
@@ -290,8 +355,7 @@ unsafe extern "C" fn iterate(file: *mut bindings::file, ctx: *mut bindings::dir_
 fn emit_kept(listing: &Listing, context: &DirContext) {
     let first = usize::try_from(context.pos() - 2).unwrap_or(usize::MAX);
     for entry in listing.entries.iter().skip(first) {
-        let name = &listing.names[entry.at as usize..entry.at as usize + entry.len as usize];
-        if !context.emit(name, entry.target, entry.kind) {
+        if !context.emit(listing.name(entry), entry.target, entry.kind) {
             break;
         }
     }
@@ -312,13 +376,7 @@ fn list(
     let mut building = match cursor.as_deref_mut() {
         Some(cursor) if resuming => cursor.building.take(),
         _ if pos == 2 => Some((
-            KBox::new(
-                Listing {
-                    names: KVec::new(),
-                    entries: KVec::new(),
-                },
-                GFP_KERNEL,
-            )?,
+            KBox::new(Listing::default(), GFP_KERNEL)?,
             dir.version(),
         )),
         _ => None,
@@ -405,7 +463,8 @@ fn list(
             });
             prime(name, entry.target, entry.kind, known.as_ref());
             if let Some((listing, _)) = &mut building {
-                if !listing.add(name, entry.kind, entry.target)? {
+                let folded = &bytes[entry.at + prefix.len()..entry.at + entry.key];
+                if !listing.add(folded, name, entry.kind, entry.target)? {
                     building = None;
                 }
             }

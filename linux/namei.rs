@@ -323,9 +323,15 @@ fn create_object(
         Ok((object, record))
     })?;
     if dentry.is_some() {
-        changed(dir);
+        dir.bump_version();
+        crate::dir::insert(dir, &folded, &stored, kind, object);
     }
-    inode::get_new(sb, object, &record)
+    let inode = inode::get_new(sb, object, &record)?;
+    if kind == DIRECTORY {
+        // SAFETY: `get_new` returned a referenced inode.
+        crate::dir::start(unsafe { Inode::from_raw(inode) });
+    }
+    Ok(inode)
 }
 
 unsafe extern "C" fn tmpfile(

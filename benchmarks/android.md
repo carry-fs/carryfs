@@ -256,6 +256,12 @@ offer UAS, such as this enclosure, now use 256 KiB pieces and 256 KiB READs
 until the kernel runs short of transfer memory; see
 [Transfer size](#transfer-size) and [Current build](#current-build). The remaining gap is Bulk-Only Transport
 itself: the kernel's UAS driver, which exFAT uses, queues several commands.
+Closing it would take a UAS driver in CarryFS. usbfs offers what one
+needs: the bridge's alternate setting 1, bulk streams through
+`USBDEVFS_ALLOC_STREAMS`, and URBs tagged with a stream ID. That replaces
+the transport and its error recovery, and this enclosure is the only UAS
+device tested so far, so it has not been attempted. Queueing would also hide
+the drive's slow state, which only Bulk-Only Transport exposes.
 
 **Sequential reads.** exFAT's read after write comes from Android's page
 cache. On November 24 the kernel disk counters recorded under 2 MiB of USB

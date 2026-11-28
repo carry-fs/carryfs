@@ -400,7 +400,7 @@ fn list(
                 break;
             }
             let known = entry.record.map(|(at, len)| inode::Known {
-                stamp,
+                stamp: Some(stamp),
                 record: &bytes[at..at + len],
             });
             prime(name, entry.target, entry.kind, known.as_ref());

@@ -37,8 +37,15 @@ pub(crate) fn get(sb: *mut bindings::super_block, object: u64) -> Result<*mut bi
 
 /// An inode record read earlier, in the state `stamp` identifies.
 pub(crate) struct Known<'a> {
-    pub(crate) stamp: (u64, u64),
+    /// `None` for the record of an object just created, which no one else
+    /// can reach before its creator returns it: no check is needed.
+    pub(crate) stamp: Option<(u64, u64)>,
     pub(crate) record: &'a [u8],
+}
+
+/// `get` for an object just created with `record`, without the volume lock.
+pub(crate) fn get_new(sb: *mut bindings::super_block, object: u64, record: &[u8]) -> Result<*mut bindings::inode> {
+    get_known(sb, object, Some(&Known { stamp: None, record }))
 }
 
 /// `get`, filling a new inode from `known` if the catalog has not changed
@@ -122,9 +129,13 @@ unsafe fn fill(
     known: Option<&Known<'_>>,
 ) -> Result {
     let volume = volume::of(sb);
-    let record = {
+    let record = if let Some(Known { stamp: None, record: created }) = known {
+        let mut record = KVec::new();
+        tree::append(&mut record, created)?;
+        record
+    } else {
         let state = volume.lock();
-        if let Some(known) = known.filter(|known| known.stamp == state.stamp()) {
+        if let Some(known) = known.filter(|known| known.stamp == Some(state.stamp())) {
             let mut record = KVec::new();
             tree::append(&mut record, known.record)?;
             Ok(record)

@@ -8,7 +8,7 @@ use std::path::Path;
     target_os = "freebsd",
     target_os = "netbsd"
 ))]
-use std::{fs, io::Read, os::unix::ffi::OsStrExt};
+use std::{fs, os::unix::ffi::OsStrExt};
 
 #[cfg(any(
     target_os = "linux",
@@ -16,8 +16,16 @@ use std::{fs, io::Read, os::unix::ffi::OsStrExt};
     target_os = "freebsd",
     target_os = "netbsd"
 ))]
-use carryfs_core::{AttributeChange, Mode, Name, NewAttributes, ObjectId, ObjectKind, ROOT};
+use carryfs_core::{AttributeChange, Mode, NewAttributes, ObjectKind};
 use carryfs_core::{Finding, ImageDevice, MountMode, Volume};
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    windows
+))]
+use carryfs_core::{Name, ObjectId, ROOT};
 
 #[cfg(target_os = "macos")]
 mod authopen;
@@ -29,6 +37,10 @@ pub(super) mod fsck;
     target_os = "netbsd"
 ))]
 mod host;
+#[cfg(windows)]
+mod host_windows;
+#[cfg(windows)]
+use host_windows as host;
 #[cfg(target_os = "linux")]
 mod image_linux;
 
@@ -56,7 +68,8 @@ pub(super) fn report(finding: Finding<'_>) {
     target_os = "linux",
     target_os = "macos",
     target_os = "freebsd",
-    target_os = "netbsd"
+    target_os = "netbsd",
+    windows
 ))]
 fn names(path: &OsStr) -> Result<Vec<Name>> {
     let path = path.to_str().ok_or("CarryFS path must be UTF-8")?;
@@ -76,7 +89,8 @@ fn names(path: &OsStr) -> Result<Vec<Name>> {
     target_os = "linux",
     target_os = "macos",
     target_os = "freebsd",
-    target_os = "netbsd"
+    target_os = "netbsd",
+    windows
 ))]
 fn resolve(volume: &mut Volume<ImageDevice>, path: &[Name]) -> Result<ObjectId> {
     let mut object = ROOT;
@@ -174,10 +188,16 @@ fn open_exclusive(path: &Path, mode: MountMode) -> Result<fs::File> {
 /// Open the partition with no sharing, which is how the CarryFS service owns
 /// a mounted one: the open fails while any other handle has the volume, and
 /// every later open, the service's included, fails until this one closes.
+/// `/dev/fd/0`, as on macOS, is a partition an elevated CarryFS Manager opened
+/// that way and passed as standard input.
 #[cfg(windows)]
 fn open_exclusive(path: &Path, mode: MountMode) -> Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsHandle;
     const ERROR_SHARING_VIOLATION: i32 = 32;
+    if path == Path::new("/dev/fd/0") {
+        return Ok(std::io::stdin().as_handle().try_clone_to_owned()?.into());
+    }
     match std::fs::OpenOptions::new()
         .read(true)
         .write(mode == MountMode::ReadWrite)
@@ -273,7 +293,8 @@ pub(super) fn upgrade(image: &Path) -> Result<()> {
     target_os = "linux",
     target_os = "macos",
     target_os = "freebsd",
-    target_os = "netbsd"
+    target_os = "netbsd",
+    windows
 ))]
 pub(super) fn get(
     image: &Path,
@@ -301,10 +322,14 @@ pub(super) fn get(
     target_os = "linux",
     target_os = "macos",
     target_os = "freebsd",
-    target_os = "netbsd"
+    target_os = "netbsd",
+    windows
 )))]
 pub(super) fn get(_: &Path, _: Option<u64>, _: &OsStr, _: &Path) -> Result<()> {
-    Err("secure extraction is implemented only on Linux, macOS, FreeBSD, and NetBSD".into())
+    Err(
+        "secure extraction is implemented only on Linux, macOS, FreeBSD, NetBSD, and Windows"
+            .into(),
+    )
 }
 
 /// The mode and, on macOS, the Finder hidden flag of a host object.
@@ -406,7 +431,7 @@ fn import_file(
     name: Name,
     image: &fs::Metadata,
 ) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{FileExt, MetadataExt};
     // A Linux write lease stops even this process from reopening its image.
     #[cfg(target_os = "linux")]
     {
@@ -415,7 +440,7 @@ fn import_file(
             return Err("cannot import the open image into itself".into());
         }
     }
-    let mut input = host::open_source(source)?;
+    let input = host::open_source(source)?;
     let metadata = input.metadata()?;
     if metadata.dev() == image.dev() && metadata.ino() == image.ino() {
         return Err("cannot import the open image into itself".into());
@@ -423,32 +448,43 @@ fn import_file(
     let handle = volume.create_file_with(parent, name, host_attributes(&metadata))?;
     let result = (|| -> Result<()> {
         let mut buffer = vec![0; 65_536];
-        let mut offset = 0_u64;
-        loop {
-            let len = match input.read(&mut buffer) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                result => result?,
-            };
-            if len == 0 {
+        let size = metadata.len();
+        let mut offset = 0;
+        while offset < size {
+            let Some(range) = host::data_range(&input, offset, size)? else {
                 break;
-            }
-            // Omit zero runs; truncate below establishes EOF even for trailing holes.
-            if buffer[..len].iter().any(|byte| *byte != 0) {
-                let mut written = 0;
-                while written < len {
-                    let n =
-                        volume.write(&handle, offset + written as u64, &buffer[written..len])?;
-                    if n == 0 {
-                        return Err("file write made no progress".into());
-                    }
-                    written += n;
+            };
+            offset = range.start;
+            while offset < range.end {
+                let wanted = (range.end - offset).min(buffer.len() as u64) as usize;
+                let len = match input.read_at(&mut buffer[..wanted], offset) {
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if len == 0 {
+                    return Err("source was truncated during import".into());
                 }
+                if buffer[..len].iter().any(|byte| *byte != 0) {
+                    let mut written = 0;
+                    while written < len {
+                        let n = volume.write(
+                            &handle,
+                            offset + written as u64,
+                            &buffer[written..len],
+                        )?;
+                        if n == 0 {
+                            return Err("file write made no progress".into());
+                        }
+                        written += n;
+                    }
+                }
+                offset += len as u64;
             }
-            offset = offset
-                .checked_add(len as u64)
-                .ok_or("import file is too large")?;
         }
-        volume.truncate(&handle, offset)?;
+        if input.metadata()?.len() != size {
+            return Err("source size changed during import".into());
+        }
+        volume.truncate(&handle, size)?;
         Ok(())
     })();
     let close = volume.close_handle(handle);
@@ -476,6 +512,7 @@ pub(super) fn put(image: &Path, source: &Path, destination: &OsStr) -> Result<()
         Err(carryfs_core::Error::NotFound) => {}
         Err(error) => return Err(error.into()),
     }
+    volume.set_deferred_checkpoints(true)?;
     let mut pending = Some((source.to_path_buf(), parent, name.clone()));
     let mut stack: Vec<(fs::ReadDir, ObjectId)> = Vec::new();
     // Imported files and symlinks with other host names, by device and

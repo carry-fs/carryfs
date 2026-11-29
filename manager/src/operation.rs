@@ -15,13 +15,18 @@ use std::{
 
 /// The bundled CLI, with no input unless a device is attached.
 fn cli() -> Result<Command> {
-    let mut command = Command::new(companion_for(&std::env::current_exe()?)?);
+    let companion = companion_for(&std::env::current_exe()?)?;
+    #[cfg(windows)]
+    let mut command = crate::platform::windows::command(companion);
+    #[cfg(not(windows))]
+    let mut command = Command::new(companion);
     command.stdin(Stdio::null());
     Ok(command)
 }
 
-/// Read `device` through a descriptor the administrator helper opened: the
-/// CLI receives it as standard input and reads `/dev/fd/0`.
+/// Read `device` through a descriptor the administrator helper opened, or on
+/// Windows a handle the elevated manager opened: the CLI receives it as
+/// standard input and reads `/dev/fd/0`.
 fn device_source(command: &mut Command, device: &crate::platform::Device) -> Result<()> {
     command.stdin(crate::platform::device_file(device)?).args([
         "--bytes",
@@ -45,7 +50,11 @@ fn companion_for(exe: &Path) -> Result<PathBuf> {
         "carryfs"
     });
     if !path.is_file() {
-        return Err("The companion CarryFS tool is missing. Rebuild the app with manager/scripts/bundle-macos.sh, or reinstall the complete app.".into());
+        return Err(if cfg!(windows) {
+            "The companion CarryFS tool is missing. Keep carryfs.exe next to carryfs-manager.exe, or rebuild the manager with cargo build --manifest-path manager/Cargo.toml.".into()
+        } else {
+            "The companion CarryFS tool is missing. Rebuild the app with manager/scripts/bundle-macos.sh, or reinstall the complete app.".into()
+        });
     }
     Ok(path)
 }
@@ -192,10 +201,23 @@ fn run_status(mut command: Command, control: Arc<Control>) -> Result<(ExitStatus
         .map_err(|_| "Operation output reader stopped")??;
     let stderr = err.join().map_err(|_| "Operation error reader stopped")??;
     if control.cancelled.load(Ordering::Relaxed) && !status.success() {
-        return Err("Cancelled. The source was not modified. Recovery may have left incomplete files at the destination.".into());
+        return Err(
+            "Cancelled. Recovery may have left incomplete files at the destination.".into(),
+        );
     }
     Ok((status, format!("{stdout}\n{stderr}").trim().to_owned()))
 }
+
+#[derive(Debug)]
+pub struct ScanFinding(pub String);
+
+impl std::fmt::Display for ScanFinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ScanFinding {}
 
 pub fn inspect(browser: Browser, scrub: bool, cancel: Arc<Control>) -> Result<String> {
     // Validate the selected snapshot, then release its lease before the CLI opens it.
@@ -210,7 +232,24 @@ pub fn inspect(browser: Browser, scrub: bool, cancel: Arc<Control>) -> Result<St
         Some(device) => device_source(&mut command, device)?,
         None => drop(command.arg(&browser.path)),
     }
-    run(command, cancel)
+    let (status, report) = run_status(command, cancel)?;
+    if status.success() {
+        Ok(report)
+    } else if scrub
+        && report
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("Scrub: "))
+    {
+        Err(ScanFinding(report).into())
+    } else {
+        Err(if report.is_empty() {
+            format!("Check exited with {status}")
+        } else {
+            report
+        }
+        .into())
+    }
 }
 
 /// Let an image store permissions and the hidden attribute, then reopen it.
@@ -295,8 +334,15 @@ pub fn fsck(source: Source, mode: Fsck, cancel: Arc<Control>) -> Result<String> 
     };
     if status.code() == Some(success) {
         Ok(report)
+    } else if matches!(mode, Fsck::Plan) && status.code() == Some(4) {
+        Err(ScanFinding(report).into())
     } else {
-        Err(report.into())
+        Err(if report.is_empty() {
+            format!("First Aid exited with {status}")
+        } else {
+            report
+        }
+        .into())
     }
 }
 

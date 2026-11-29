@@ -18,6 +18,9 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.storage.StorageManager
+import android.os.storage.StorageVolume
 import android.provider.DocumentsContract
 import android.text.TextUtils
 import android.view.Gravity
@@ -78,6 +81,9 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Android mounting a volume can make a plugged drive unsafe to unplug, so show it. */
+    private var volumes: StorageManager.StorageVolumeCallback? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         list = LinearLayout(this).apply {
@@ -96,11 +102,22 @@ class MainActivity : Activity() {
         } else {
             registerReceiver(permission, filter)
         }
+        // Older versions refresh on resume only.
+        if (Build.VERSION.SDK_INT >= 30) {
+            val callback = object : StorageManager.StorageVolumeCallback() {
+                override fun onStateChanged(volume: StorageVolume) = render()
+            }
+            getSystemService(StorageManager::class.java).registerStorageVolumeCallback(mainExecutor, callback)
+            volumes = callback
+        }
         attached(intent)
     }
 
     override fun onDestroy() {
         unregisterReceiver(permission)
+        if (Build.VERSION.SDK_INT >= 30) {
+            volumes?.let { getSystemService(StorageManager::class.java).unregisterStorageVolumeCallback(it) }
+        }
         super.onDestroy()
     }
 
@@ -113,6 +130,12 @@ class MainActivity : Activity() {
         super.onResume()
         Drives.onChange = ::render
         render()
+        for (drive in Drives.all()) {
+            thread {
+                drive.refresh()
+                runOnUiThread { if (!isDestroyed) render() }
+            }
+        }
     }
 
     override fun onPause() {
@@ -178,13 +201,14 @@ class MainActivity : Activity() {
             volume(drive, volume, if (single) null else index + 1)
         }
         if (!single) list.addView(row(eject(drive)), margins(top = 24))
+        if (drive.mountWarning.isNotEmpty()) {
+            list.addView(statusLine(Status(drive.mountWarning, R.color.error)), margins(top = 16))
+        }
     }
 
     private fun volume(drive: Drives.Drive, volume: Long, number: Int?) {
-        val name = runCatching { Native.label(volume) }.getOrDefault("CarryFS")
-        val space = runCatching { Native.space(volume) }.getOrNull()
-        val legacy = runCatching { Native.needsUpgrade(volume) }.getOrDefault(false)
-        val readOnly = runCatching { Native.readOnly(volume) }.getOrDefault(true)
+        val snapshot = drive.status[volume] ?: return
+        val (name, space, legacy, readOnly) = snapshot
 
         if (drive.usb && number == null) labels["${drive.key}/${drive.name}"] = name
         list.addView(heading(name, 40f), margins(top = 24))
@@ -193,7 +217,7 @@ class MainActivity : Activity() {
         list.addView(mono(meta.uppercase()), margins(top = 4))
         val (dot, state) = when {
             legacy -> R.color.read_only to "Read-only. CarryFS 0.1.0 formatted it"
-            readOnly -> R.color.read_only to "Read-only. The drive is write-protected"
+            readOnly -> R.color.read_only to "Read-only"
             else -> R.color.in_use to "In use. Eject before unplugging"
         }
         list.addView(statusLine(Status(state, dot)), margins(top = 16))
@@ -231,7 +255,13 @@ class MainActivity : Activity() {
         val label = labels["${device.deviceId}/$name"]
         list.addView(heading(label ?: name, if (label != null) 40f else 28f), margins(top = 24))
         list.addView(mono(if (label != null) name.uppercase() else "USB MASS STORAGE"), margins(top = 4))
-        list.addView(statusLine(Status("Not mounted. Safe to unplug", R.color.safe)), margins(top = 16))
+        val others = androidVolumes()
+        val state = if (others.isEmpty()) {
+            Status("Not mounted. Safe to unplug", R.color.safe)
+        } else {
+            Status("Android is using ${others.joinToString()}. If it is on this drive, eject it in the Files app before unplugging", R.color.in_use)
+        }
+        list.addView(statusLine(state), margins(top = 16))
         list.addView(row(pill("Mount", filled = true) { connect(device) }), margins(top = 28))
     }
 
@@ -322,7 +352,27 @@ class MainActivity : Activity() {
         usb.requestPermission(device, intent)
     }
 
+    /** Removable volumes Android has mounted. Android can't say which drive a volume is on. */
+    private fun androidVolumes() = getSystemService(StorageManager::class.java).storageVolumes
+        .filter { it.isRemovable && !it.isPrimary && it.state == Environment.MEDIA_MOUNTED }
+        .map { it.getDescription(this) }
+
+    /**
+     * Claiming a drive cuts off any volume Android mounted from it, without an unmount. Recent writes to
+     * it can be lost, and some phones then warn about the removal. So ask whenever a removable volume is mounted.
+     */
     private fun mount(device: UsbDevice) {
+        val mounted = androidVolumes()
+        if (mounted.isEmpty()) return claim(device)
+        AlertDialog.Builder(this)
+            .setTitle("Eject ${mounted.joinToString()} first?")
+            .setMessage("Android is using ${mounted.joinToString()}. If it is on ${device.displayName()}, mounting here cuts it off without ejecting it: recent changes to it can be lost, and some phones then warn about it. Eject it in the Files app, then mount again.")
+            .setPositiveButton("Mount anyway") { _, _ -> claim(device) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun claim(device: UsbDevice) {
         // The notification that keeps a USB drive mounted needs this, so ask when it first matters.
         val notifications = android.Manifest.permission.POST_NOTIFICATIONS
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(notifications) != PackageManager.PERMISSION_GRANTED) {

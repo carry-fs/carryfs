@@ -27,7 +27,7 @@ const CSW_SIGNATURE: u32 = 0x5342_5355;
 // The most bytes one command moves; bigger commands cost fewer round trips. A
 // Lexar stick dropped off the bus under sustained 256 KiB READs, and under any
 // single bulk OUT transfer of 64 KiB or more, so a WRITE's data goes out in
-// pieces. ponytail: fixed; tune per drive if one proves faster.
+// pieces unless the drive opts into large transfers.
 const MAX_READ: usize = 64 << 10;
 pub(crate) const MAX_WRITE: usize = 256 << 10;
 const OUT_PIECE: usize = 16 << 10;
@@ -36,13 +36,32 @@ const NOT_READY: u8 = 0x2;
 const ILLEGAL_REQUEST: u8 = 0x5;
 const UNIT_ATTENTION: u8 = 0x6;
 
-enum Data<'a> {
+pub enum Data<'a> {
     None,
     In(&'a mut [u8]),
     Out(&'a [u8]),
 }
 
-enum Failure {
+impl Data<'_> {
+    /// The same buffer, borrowed again.
+    pub fn reborrow(&mut self) -> Data<'_> {
+        match self {
+            Data::None => Data::None,
+            Data::In(buffer) => Data::In(buffer),
+            Data::Out(buffer) => Data::Out(buffer),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Data::None => 0,
+            Data::In(buffer) => buffer.len(),
+            Data::Out(buffer) => buffer.len(),
+        }
+    }
+}
+
+pub enum Failure {
     Io(io::Error),
     Sense { key: u8, asc: u8, ascq: u8 },
 }
@@ -64,24 +83,60 @@ impl From<Failure> for io::Error {
     }
 }
 
+/// How SCSI commands reach the device: Bulk-Only Transport or UAS.
+pub trait Protocol: Send {
+    /// One command. A CHECK CONDITION comes back as `Failure::Sense`.
+    fn command(&mut self, cdb: &[u8], data: &mut Data<'_>) -> Result<usize, Failure>;
+
+    /// Several commands with no ordering between them, queued where the
+    /// protocol allows. Returns the bytes each one moved, or the first failure.
+    fn commands(&mut self, batch: &mut [(&[u8], Data<'_>)]) -> Result<Vec<usize>, Failure> {
+        batch
+            .iter_mut()
+            .map(|(cdb, data)| self.command(cdb, data))
+            .collect()
+    }
+
+    /// Take transfers of up to `MAX_WRITE` bytes.
+    fn allow_large_transfers(&mut self) {}
+}
+
 /// LUN 0 of a USB mass-storage device.
-pub struct Disk<T> {
-    usb: T,
-    tag: u32,
+pub struct Disk<P> {
+    protocol: P,
     block_bytes: u32,
     blocks: u64,
     write_protected: bool,
+    max_read: usize,
 }
 
-impl<T: Transport> Disk<T> {
-    /// Identify the device, wait for its medium, and read its capacity.
+impl<T: Transport> Disk<Bot<T>> {
+    /// Open a disk over Bulk-Only Transport.
     pub fn open(usb: T) -> io::Result<Self> {
-        let mut disk = Self {
+        Self::start(Bot {
             usb,
             tag: 0,
+            out_piece: OUT_PIECE,
+        })
+    }
+}
+
+impl<P: Protocol> Disk<P> {
+    /// Read and send up to `MAX_WRITE` bytes per transfer. UAS bridges, built for
+    /// large queued transfers, take them; some flash sticks drop off the bus.
+    pub fn allow_large_transfers(&mut self) {
+        self.max_read = MAX_WRITE;
+        self.protocol.allow_large_transfers();
+    }
+
+    /// Identify the device, wait for its medium, and read its capacity.
+    pub fn start(protocol: P) -> io::Result<Self> {
+        let mut disk = Self {
+            protocol,
             block_bytes: 0,
             blocks: 0,
             write_protected: false,
+            max_read: MAX_READ,
         };
         let mut inquiry = [0; 36];
         disk.run(&[0x12, 0, 0, 0, 36, 0], Data::In(&mut inquiry))?;
@@ -112,42 +167,80 @@ impl<T: Transport> Disk<T> {
 
     pub fn read_at(&mut self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         self.check(offset, out.len())?;
-        for (i, chunk) in out.chunks_mut(MAX_READ).enumerate() {
-            let (cdb, len) = self.rw_cdb(false, offset + (i * MAX_READ) as u64, chunk.len());
-            let wanted = chunk.len();
-            if self.run(&cdb[..len], Data::In(chunk))? != wanted {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "USB read was short",
-                ));
-            }
+        let max_read = self.max_read;
+        let cdbs: Vec<_> = (0..out.len().div_ceil(max_read))
+            .map(|i| {
+                let len = (out.len() - i * max_read).min(max_read);
+                self.rw_cdb(false, offset + (i * max_read) as u64, len)
+            })
+            .collect();
+        let mut batch: Vec<_> = cdbs
+            .iter()
+            .zip(out.chunks_mut(max_read))
+            .map(|((cdb, len), chunk)| (&cdb[..*len], Data::In(chunk)))
+            .collect();
+        let wanted: Vec<_> = batch.iter().map(|(_, data)| data.len()).collect();
+        if self.run_batch(&mut batch)? != wanted {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "USB read was short",
+            ));
         }
         Ok(())
     }
 
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.check(offset, data.len())?;
-        for (i, chunk) in data.chunks(MAX_WRITE).enumerate() {
-            let (cdb, len) = self.rw_cdb(true, offset + (i * MAX_WRITE) as u64, chunk.len());
-            if self.run(&cdb[..len], Data::Out(chunk))? != chunk.len() {
-                return Err(io::Error::new(ErrorKind::WriteZero, "USB write was short"));
-            }
+        let cdbs: Vec<_> = data
+            .chunks(MAX_WRITE)
+            .enumerate()
+            .map(|(i, chunk)| self.rw_cdb(true, offset + (i * MAX_WRITE) as u64, chunk.len()))
+            .collect();
+        let mut batch: Vec<_> = cdbs
+            .iter()
+            .zip(data.chunks(MAX_WRITE))
+            .map(|((cdb, len), chunk)| (&cdb[..*len], Data::Out(chunk)))
+            .collect();
+        let wanted: Vec<_> = batch.iter().map(|(_, data)| data.len()).collect();
+        if self.run_batch(&mut batch)? != wanted {
+            return Err(io::Error::new(ErrorKind::WriteZero, "USB write was short"));
         }
         Ok(())
     }
 
-    /// SYNCHRONIZE CACHE: the device's durability barrier. Drives without a
-    /// write cache may reject the command; Linux sd accepts that too.
+    /// SYNCHRONIZE CACHE: the device's durability barrier. A drive may omit
+    /// it if the current caching mode page explicitly reports write-through.
     pub fn flush(&mut self) -> io::Result<()> {
         match self.run(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], Data::None) {
-            Ok(_)
-            | Err(Failure::Sense {
+            Ok(_) => Ok(()),
+            Err(Failure::Sense {
                 key: ILLEGAL_REQUEST,
                 asc: 0x20 | 0x24,
-                ..
-            }) => Ok(()),
+                ascq: 0,
+            }) if self.write_cache_disabled() => Ok(()),
             Err(failure) => Err(failure.into()),
         }
+    }
+
+    fn write_cache_disabled(&mut self) -> bool {
+        let mut data = [0; 64];
+        // MODE SENSE(6), current values, caching page, disable block descriptors.
+        let Ok(got) = self.run(&[0x1a, 0x08, 0x08, 0, 64, 0], Data::In(&mut data)) else {
+            return false;
+        };
+        if got < 4 {
+            return false;
+        }
+        let reported = usize::from(data[0]) + 1;
+        let start = 4 + usize::from(data[3]);
+        let Some(page) = data[..got.min(reported)].get(start..) else {
+            return false;
+        };
+        matches!(page, [code, length, flags, ..]
+            if code & 0x7f == 0x08
+                && *length >= 0x0a
+                && usize::from(*length) + 2 <= page.len()
+                && flags & 0x04 == 0)
     }
 
     fn check(&self, offset: u64, len: usize) -> io::Result<()> {
@@ -186,7 +279,7 @@ impl<T: Transport> Disk<T> {
     fn wait_ready(&mut self) -> io::Result<()> {
         // Spin-up and card detection take a few seconds at most.
         for _ in 0..20 {
-            match self.command(&[0; 6], &mut Data::None) {
+            match self.protocol.command(&[0; 6], &mut Data::None) {
                 Ok(_) => return Ok(()),
                 Err(Failure::Sense {
                     key: NOT_READY | UNIT_ATTENTION,
@@ -243,10 +336,17 @@ impl<T: Transport> Disk<T> {
 
     /// Run a command, retrying the unit attentions a device reports after
     /// reset or medium change.
-    fn run(&mut self, cdb: &[u8], mut data: Data<'_>) -> Result<usize, Failure> {
+    fn run(&mut self, cdb: &[u8], data: Data<'_>) -> Result<usize, Failure> {
+        let mut batch = [(cdb, data)];
+        Ok(self.run_batch(&mut batch)?[0])
+    }
+
+    /// `run` for several commands. They are idempotent reads and writes, so a
+    /// unit attention repeats the whole batch.
+    fn run_batch(&mut self, batch: &mut [(&[u8], Data<'_>)]) -> Result<Vec<usize>, Failure> {
         let mut attempts = 0;
         loop {
-            match self.command(cdb, &mut data) {
+            match self.protocol.commands(batch) {
                 Err(Failure::Sense {
                     key: UNIT_ATTENTION,
                     ..
@@ -254,6 +354,19 @@ impl<T: Transport> Disk<T> {
                 result => return result,
             }
         }
+    }
+}
+
+/// Bulk-Only Transport: one command at a time, in three phases.
+pub struct Bot<T> {
+    usb: T,
+    tag: u32,
+    out_piece: usize,
+}
+
+impl<T: Transport> Protocol for Bot<T> {
+    fn allow_large_transfers(&mut self) {
+        self.out_piece = MAX_WRITE;
     }
 
     /// One command and, if it failed, its sense data.
@@ -273,7 +386,9 @@ impl<T: Transport> Disk<T> {
             ascq: sense[13],
         })
     }
+}
 
+impl<T: Transport> Bot<T> {
     /// The three BOT phases: command block, data, status. Returns the bytes
     /// moved and the CSW status.
     fn transfer(&mut self, cdb: &[u8], data: &mut Data<'_>) -> io::Result<(usize, u8)> {
@@ -337,8 +452,22 @@ impl<T: Transport> Disk<T> {
     /// One data-out phase sent as several bulk transfers. A short transfer ends it.
     fn send_pieces(&mut self, data: &[u8]) -> io::Result<usize> {
         let mut moved = 0;
-        for piece in data.chunks(OUT_PIECE) {
-            let sent = self.usb.bulk_out(piece)?;
+        while moved < data.len() {
+            let piece = &data[moved..data.len().min(moved + self.out_piece)];
+            let sent = match self.usb.bulk_out(piece) {
+                // usbfs can't allocate a large transfer when memory is fragmented. It
+                // fails before sending anything, so resend the piece in smaller ones.
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ENOMEM) && self.out_piece > OUT_PIECE =>
+                {
+                    crate::bridge::log(
+                        "USB write could not get kernel memory; sending 16 KiB pieces",
+                    );
+                    self.out_piece = OUT_PIECE;
+                    continue;
+                }
+                result => result?,
+            };
             moved += sent;
             if sent < piece.len() {
                 break;
@@ -381,9 +510,14 @@ pub(crate) mod fake {
         /// READ commands received.
         pub reads: usize,
         /// Reject SYNCHRONIZE CACHE as an unknown command, as some flash drives do.
-        pub no_cache: bool,
+        pub rejects_flush: bool,
+        /// The current WCE flag, if the device reports the caching mode page.
+        pub write_cache_enabled: Option<bool>,
+        pub fail_flush: bool,
         /// Commands left to fail with UNIT ATTENTION.
         pub attentions: usize,
+        /// Data-out transfers larger than this fail with ENOMEM, as usbfs does under memory pressure.
+        pub max_out: usize,
     }
 
     pub struct FakeUsb {
@@ -402,8 +536,11 @@ pub(crate) mod fake {
                     flushes: 0,
                     writes: 0,
                     reads: 0,
-                    no_cache: false,
+                    rejects_flush: false,
+                    write_cache_enabled: None,
+                    fail_flush: false,
                     attentions: 1,
+                    max_out: usize::MAX,
                 })),
                 block_bytes,
                 blocks: bytes / u64::from(block_bytes),
@@ -460,6 +597,17 @@ pub(crate) mod fake {
                 0x00 => Phase::Status(Self::csw(tag, 0, 0)),
                 0x03 => data_in(self.sense.to_vec()),
                 0x12 => data_in(vec![0; 36]),
+                0x1a if cdb[2] == 0x08 => {
+                    let mut reply = vec![3, 0, 0, 0];
+                    if let Some(enabled) = media.write_cache_enabled {
+                        reply.resize(24, 0);
+                        reply[0] = 23;
+                        reply[4] = 0x08;
+                        reply[5] = 0x12;
+                        reply[6] = u8::from(enabled) << 2;
+                    }
+                    data_in(reply)
+                }
                 0x1a => data_in(vec![3, 0, 0, 0]),
                 0x25 => {
                     let mut cap = ((self.blocks - 1) as u32).to_be_bytes().to_vec();
@@ -485,7 +633,13 @@ pub(crate) mod fake {
                     assert_eq!(count * bs, len);
                     Phase::DataOut(lba, len, Self::csw(tag, 0, 0))
                 }
-                0x35 if media.no_cache => {
+                0x35 if media.fail_flush => {
+                    self.sense = [0; 18];
+                    self.sense[2] = 0x04; // Hardware error.
+                    self.sense[12] = 0x44; // Internal target failure.
+                    Phase::Status(Self::csw(tag, 0, 1))
+                }
+                0x35 if media.rejects_flush => {
                     self.sense = [0; 18];
                     self.sense[2] = ILLEGAL_REQUEST;
                     self.sense[12] = 0x20;
@@ -514,6 +668,10 @@ pub(crate) mod fake {
                 Phase::DataOut(lba, left, csw) => {
                     let bs = self.block_bytes as usize;
                     let mut media = self.media.lock().unwrap();
+                    if data.len() > media.max_out {
+                        self.phase = Phase::DataOut(lba, left, csw);
+                        return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+                    }
                     for (i, sector) in data.chunks(bs).enumerate() {
                         media.sectors.insert(lba + i as u64, sector.to_vec());
                     }
@@ -585,6 +743,42 @@ mod tests {
     }
 
     #[test]
+    fn large_transfers_read_in_fewer_commands() {
+        let mut reads = Vec::new();
+        for large in [false, true] {
+            let usb = FakeUsb::new(512, 16 << 20);
+            let media = usb.media.clone();
+            let mut disk = Disk::open(usb).unwrap();
+            if large {
+                disk.allow_large_transfers();
+            }
+            let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+            disk.write_at(0, &data).unwrap();
+            let before = media.lock().unwrap().reads;
+            let mut back = vec![0; data.len()];
+            disk.read_at(0, &mut back).unwrap();
+            assert!(back == data);
+            reads.push(media.lock().unwrap().reads - before);
+        }
+        assert_eq!(reads, [(1 << 20) / MAX_READ, (1 << 20) / MAX_WRITE]);
+    }
+
+    #[test]
+    fn large_writes_fall_back_to_small_pieces_without_memory() {
+        let usb = FakeUsb::new(512, 16 << 20);
+        let media = usb.media.clone();
+        let mut disk = Disk::open(usb).unwrap();
+        disk.allow_large_transfers();
+        media.lock().unwrap().max_out = OUT_PIECE;
+        let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+        disk.write_at(0, &data).unwrap();
+        let mut back = vec![0; data.len()];
+        disk.read_at(0, &mut back).unwrap();
+        assert!(back == data);
+        assert_eq!(disk.protocol.out_piece, OUT_PIECE);
+    }
+
+    #[test]
     fn retries_unit_attention_after_a_stalled_data_phase() {
         let usb = FakeUsb::new(4096, 16 << 20);
         let media = usb.media.clone();
@@ -598,9 +792,25 @@ mod tests {
     #[test]
     fn a_drive_without_a_cache_may_reject_flush() {
         let usb = FakeUsb::new(512, 1 << 20);
-        usb.media.lock().unwrap().no_cache = true;
+        {
+            let mut media = usb.media.lock().unwrap();
+            media.rejects_flush = true;
+            media.write_cache_enabled = Some(false);
+        }
         let mut disk = Disk::open(usb).unwrap();
         disk.flush().unwrap();
+    }
+
+    #[test]
+    fn rejected_flush_fails_with_enabled_or_unknown_write_cache() {
+        let usb = FakeUsb::new(512, 1 << 20);
+        let media = usb.media.clone();
+        media.lock().unwrap().rejects_flush = true;
+        let mut disk = Disk::open(usb).unwrap();
+        for write_cache_enabled in [None, Some(true)] {
+            media.lock().unwrap().write_cache_enabled = write_cache_enabled;
+            assert!(disk.flush().is_err());
+        }
     }
 
     #[test]

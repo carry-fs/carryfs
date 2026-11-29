@@ -2,6 +2,7 @@
 //! layer can pass them to Kotlin.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use carryfs_core::{
     Access, BlockDevice, DirectoryEntry, Error, Handle, MountMode, Name, ObjectId, ObjectKind,
@@ -27,21 +28,75 @@ struct Mounted {
     read_only: bool,
     volume: Volume<Partition>,
     files: HashMap<i64, Open>,
+    recent_name: Option<LinkName>,
+    // Object IDs are positive. Give each hard-link name its own negative ID.
+    links: HashMap<i64, LinkName>,
+    link_ids: BTreeMap<(ObjectId, Vec<u8>), i64>,
+    next_link: i64,
     /// The writable range of a CarryFS 0.1.0 volume, mounted read-only until upgraded.
     legacy: Option<Partition>,
 }
 
-struct Open {
-    handle: Handle,
-    written: bool,
+#[derive(Clone)]
+struct LinkName {
+    object: ObjectId,
+    parent: ObjectId,
+    name: Name,
 }
 
-/// Every mounted volume. Checkpoints are deferred: changes publish when a
-/// written file closes, on fsync, on eject, and on the maintenance tick.
+impl Mounted {
+    fn open(drive: i64, partition: Partition) -> Result<Self> {
+        let write_protected = partition.mode() == MountMode::ReadOnly;
+        let (legacy, mut volume) = match Volume::open(partition.clone()) {
+            Err(Error::NeedsUpgrade) => (
+                Some(partition.clone()),
+                Volume::open(partition.read_only())?,
+            ),
+            volume => (None, volume?),
+        };
+        let read_only = write_protected || legacy.is_some();
+        if read_only {
+            volume.enable_readonly_metadata_cache()?;
+        } else {
+            volume.set_deferred_checkpoints(true)?;
+        }
+        Ok(Self {
+            drive,
+            read_only,
+            volume,
+            files: HashMap::new(),
+            recent_name: None,
+            links: HashMap::new(),
+            link_ids: BTreeMap::new(),
+            next_link: 0,
+            legacy,
+        })
+    }
+}
+
+struct Open {
+    handle: Handle,
+    writable: bool,
+}
+
+/// Every mounted volume. Checkpoints are deferred: changes publish on fsync,
+/// on eject, and on the maintenance tick, about once a second.
 #[derive(Default)]
 pub struct Session {
     volumes: BTreeMap<i64, Mounted>,
-    next: i64,
+    mount_warnings: BTreeMap<i64, String>,
+}
+
+fn next_handle() -> Result<i64> {
+    static NEXT: AtomicI64 = AtomicI64::new(1);
+    let mut current = NEXT.load(Ordering::Relaxed);
+    loop {
+        let following = current.checked_add(1).ok_or(Error::LimitExceeded)?;
+        match NEXT.compare_exchange_weak(current, following, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(id) => return Ok(id),
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 impl Session {
@@ -56,68 +111,64 @@ impl Session {
             source,
         })?;
         let mut opened = Vec::new();
-        for partition in partitions {
-            let write_protected = partition.mode() == MountMode::ReadOnly;
-            // A volume CarryFS 0.1.0 formatted takes writes only after an upgrade.
-            let (legacy, mut volume) = match Volume::open(partition.clone()) {
-                Err(Error::NeedsUpgrade) => (
-                    Some(partition.clone()),
-                    Volume::open(partition.read_only())?,
-                ),
-                volume => (None, volume?),
-            };
-            let read_only = write_protected || legacy.is_some();
-            if read_only {
-                volume.enable_readonly_metadata_cache()?;
-            } else {
-                volume.set_deferred_checkpoints(true)?;
+        let mut warnings = Vec::new();
+        if partitions.iter().any(|partition| partition.degraded_gpt) {
+            warnings.push("One GPT copy is damaged. Volumes are mounted read-only.".to_owned());
+        }
+        for (index, partition) in partitions.into_iter().enumerate() {
+            match Mounted::open(drive, partition) {
+                Ok(mounted) => opened.push(mounted),
+                Err(error) => warnings.push(format!(
+                    "CarryFS volume {} could not be opened: {error}",
+                    index + 1
+                )),
             }
-            opened.push(Mounted {
-                drive,
-                read_only,
-                volume,
-                files: HashMap::new(),
-                legacy,
+        }
+        if opened.is_empty() && !warnings.is_empty() {
+            return Err(Error::Io {
+                operation: "mount CarryFS volumes",
+                source: std::io::Error::other(warnings.join(" ")),
             });
         }
-        Ok(opened
-            .into_iter()
-            .map(|mounted| {
-                self.next += 1;
-                self.volumes.insert(self.next, mounted);
-                self.next
-            })
-            .collect())
+        if !warnings.is_empty() {
+            self.mount_warnings.insert(drive, warnings.join(" "));
+        }
+        let ids: Vec<_> = opened
+            .iter()
+            .map(|_| next_handle())
+            .collect::<Result<_>>()?;
+        self.volumes.extend(ids.iter().copied().zip(opened));
+        Ok(ids)
     }
 
-    /// Close every file, publish, and release the drive's volumes. All are
-    /// released even if one fails; the first error is returned.
+    pub fn take_mount_warning(&mut self, drive: i64) -> String {
+        self.mount_warnings.remove(&drive).unwrap_or_default()
+    }
+
+    /// Keep all volumes and handles registered until the drive is safe to remove.
     pub fn eject(&mut self, drive: i64) -> Result<()> {
-        let mut result = Ok(());
-        for mut mounted in self.take(drive) {
-            for (_, open) in mounted.files.drain() {
-                result = result.and(mounted.volume.close_handle(open.handle));
-            }
-            result = result.and(mounted.volume.eject());
+        let volumes = || {
+            self.volumes
+                .values()
+                .filter(|mounted| mounted.drive == drive)
+        };
+        if volumes().any(|mounted| mounted.files.values().any(|file| file.writable)) {
+            return Err(Error::Busy);
         }
-        result
+        for mounted in self
+            .volumes
+            .values_mut()
+            .filter(|mounted| mounted.drive == drive)
+        {
+            mounted.volume.sync()?;
+        }
+        self.detach(drive);
+        Ok(())
     }
 
     /// Forget a drive that is already gone. Unpublished changes are lost.
     pub fn detach(&mut self, drive: i64) {
-        self.take(drive);
-    }
-
-    fn take(&mut self, drive: i64) -> Vec<Mounted> {
-        let ids: Vec<i64> = self
-            .volumes
-            .iter()
-            .filter(|(_, mounted)| mounted.drive == drive)
-            .map(|(id, _)| *id)
-            .collect();
-        ids.iter()
-            .filter_map(|id| self.volumes.remove(id))
-            .collect()
+        self.volumes.retain(|_, mounted| mounted.drive != drive);
     }
 
     pub fn label(&mut self, volume: i64) -> Result<String> {
@@ -163,35 +214,96 @@ impl Session {
         old.eject()
     }
 
-    pub fn list(&mut self, volume: i64, directory: i64) -> Result<Vec<Entry>> {
-        let volume = self.volume(volume)?;
+    #[cfg(test)]
+    fn list(&mut self, volume: i64, directory: i64) -> Result<Vec<Entry>> {
+        let mounted = self.mounted_mut(volume)?;
+        let parent = object(directory)?;
+        let children = entries(&mut mounted.volume, parent)?;
+        Self::describe_children(mounted, parent, children)
+    }
+
+    pub fn list_page(
+        &mut self,
+        volume: i64,
+        directory: i64,
+        after: Option<Name>,
+    ) -> Result<(Vec<Entry>, Option<Name>)> {
+        let mounted = self.mounted_mut(volume)?;
+        let parent = object(directory)?;
+        let handle = mounted.volume.open_directory(parent)?;
+        let page = if let Some(after) = &after {
+            mounted.volume.read_directory_after(&handle, after)
+        } else {
+            mounted.volume.read_directory(&handle, None)
+        };
+        mounted.volume.close_handle(handle)?;
+        let page = page?;
+        let next = page
+            .cursor
+            .and_then(|_| page.entries.last().map(|entry| entry.name.clone()));
+        let entries = Self::describe_children(mounted, parent, page.entries)?;
+        Ok((entries, next))
+    }
+
+    fn describe_children(
+        mounted: &mut Mounted,
+        parent: ObjectId,
+        children: Vec<DirectoryEntry>,
+    ) -> Result<Vec<Entry>> {
         let mut listed = Vec::new();
         // Documents have no symlinks; they stay reachable from desktops.
-        for child in entries(volume, object(directory)?)? {
+        for child in children {
             if child.kind != ObjectKind::Symlink {
-                let mut listed_entry = entry(volume, child.object, &child.name)?;
-                // A file's stored parent is a hint; here the parent is known.
-                listed_entry.parent = directory;
-                listed.push(listed_entry);
+                let (mut entry, links) = entry(&mut mounted.volume, child.object, &child.name)?;
+                entry.parent = parent.get() as i64;
+                let key = (parent, child.name.stored().to_vec());
+                if let Some(&id) = mounted.link_ids.get(&key) {
+                    entry.id = id;
+                } else if links > 1 && child.kind == ObjectKind::File {
+                    mounted.next_link -= 1;
+                    let id = mounted.next_link;
+                    mounted.link_ids.insert(key, id);
+                    mounted.links.insert(
+                        id,
+                        LinkName {
+                            object: child.object,
+                            parent,
+                            name: child.name,
+                        },
+                    );
+                    entry.id = id;
+                }
+                listed.push(entry);
             }
         }
         Ok(listed)
     }
 
     pub fn stat(&mut self, volume: i64, id: i64) -> Result<Entry> {
-        let object = object(id)?;
-        if object == ROOT {
+        if id == ROOT.get() as i64 {
             let name = Name::parse(&self.label(volume)?)?;
-            return entry(self.volume(volume)?, ROOT, &name);
+            return entry(self.volume(volume)?, ROOT, &name).map(|(entry, _)| entry);
         }
-        let volume = self.volume(volume)?;
-        let name = name_of(volume, object)?;
-        entry(volume, object, &name)
+        let mounted = self.mounted_mut(volume)?;
+        let link = mounted.document_name(id)?;
+        let (mut entry, _) = entry(&mut mounted.volume, link.object, &link.name)?;
+        entry.id = id;
+        entry.parent = link.parent.get() as i64;
+        Ok(entry)
+    }
+
+    pub fn parent(&mut self, volume: i64, id: i64) -> Result<i64> {
+        if id <= ROOT.get() as i64 {
+            return Ok(self.stat(volume, id)?.parent);
+        }
+        let link = self.mounted_mut(volume)?.document_name(id)?;
+        Ok(link.parent.get() as i64)
     }
 
     /// Create a file or directory, adding " (n)" to the name if it is taken.
     pub fn create(&mut self, volume: i64, parent: i64, name: &str, directory: bool) -> Result<i64> {
-        let volume = self.volume(volume)?;
+        let mounted = self.mounted_mut(volume)?;
+        let volume = &mut mounted.volume;
         let parent = object(parent)?;
         for attempt in 0..100 {
             let name = Name::parse(&numbered(name, attempt))?;
@@ -204,39 +316,43 @@ impl Session {
             };
             match created {
                 Err(Error::NameCollision) => continue,
-                created => return created.map(|object| object.get() as i64),
+                created => {
+                    let object = created?;
+                    mounted.recent_name = Some(LinkName {
+                        object,
+                        parent,
+                        name,
+                    });
+                    return Ok(object.get() as i64);
+                }
             }
         }
         Err(Error::NameCollision)
     }
 
     pub fn rename(&mut self, volume: i64, id: i64, name: &str) -> Result<()> {
-        let volume = self.volume(volume)?;
-        let object = object(id)?;
-        let parent = volume.attributes(object)?.parent;
-        let old = name_of(volume, object)?;
+        let mounted = self.mounted_mut(volume)?;
+        let link = mounted.document_name(id)?;
         let new = Name::parse(name)?;
-        with_space(volume, |v| {
-            v.rename(parent, &old, parent, new.clone(), Replace::Forbidden)
-        })
+        mounted.rename(id, &link, link.parent, new)
     }
 
     pub fn move_to(&mut self, volume: i64, id: i64, from: i64, to: i64) -> Result<()> {
-        let volume = self.volume(volume)?;
-        let (object, from, to) = (object(id)?, object(from)?, object(to)?);
-        let name = find(volume, from, object)?;
-        with_space(volume, |v| {
-            v.rename(from, &name, to, name.clone(), Replace::Forbidden)
-        })
+        let mounted = self.mounted_mut(volume)?;
+        let link = mounted.document_name(id)?;
+        if link.parent != object(from)? {
+            return Err(Error::NotFound);
+        }
+        mounted.rename(id, &link, object(to)?, link.name.clone())
     }
 
-    /// Delete a file, or a directory and everything in it.
-    pub fn delete(&mut self, volume: i64, id: i64) -> Result<()> {
-        let volume = self.volume(volume)?;
-        let object = object(id)?;
-        let attributes = volume.attributes(object)?;
-        let name = name_of(volume, object)?;
-        remove_tree(volume, attributes.parent, &name, object, attributes.kind)
+    /// Delete a file or directory tree and return its parent for notification.
+    pub fn delete(&mut self, volume: i64, id: i64) -> Result<i64> {
+        let mounted = self.mounted_mut(volume)?;
+        let link = mounted.document_name(id)?;
+        let kind = mounted.volume.attributes(link.object)?.kind;
+        mounted.remove_tree(link.parent, &link.name, link.object, kind)?;
+        Ok(link.parent.get() as i64)
     }
 
     pub fn open(&mut self, volume: i64, id: i64, write: bool, truncate: bool) -> Result<i64> {
@@ -246,19 +362,23 @@ impl Session {
             Access::Read
         };
         let mounted = self.mounted_mut(volume)?;
-        let handle = mounted.volume.open_object(object(id)?, access)?;
+        let object = if id < 0 {
+            mounted.document_name(id)?.object
+        } else {
+            object(id)?
+        };
+        let handle = mounted.volume.open_object(object, access)?;
         if truncate && let Err(error) = with_space(&mut mounted.volume, |v| v.truncate(&handle, 0))
         {
             mounted.volume.close_handle(handle)?;
             return Err(error);
         }
-        self.next += 1;
-        let file = self.next;
+        let file = next_handle()?;
         self.mounted_mut(volume)?.files.insert(
             file,
             Open {
                 handle,
-                written: truncate,
+                writable: write,
             },
         );
         Ok(file)
@@ -282,8 +402,7 @@ impl Session {
 
     pub fn write(&mut self, volume: i64, file: i64, offset: u64, data: &[u8]) -> Result<()> {
         let mounted = self.mounted_mut(volume)?;
-        let open = mounted.files.get_mut(&file).ok_or(Error::NotFound)?;
-        open.written = true;
+        let open = mounted.files.get(&file).ok_or(Error::NotFound)?;
         let mut done = 0;
         while done < data.len() {
             done += with_space(&mut mounted.volume, |v| {
@@ -303,7 +422,7 @@ impl Session {
         self.volume(volume)?.sync()
     }
 
-    /// Close a file, publishing it if it was written. Apps release files
+    /// Close a file. The maintenance tick publishes what it wrote. Apps release files
     /// asynchronously, so a close can arrive after its volume was ejected,
     /// which already closed and published it, or detached; that is no error.
     pub fn close(&mut self, volume: i64, file: i64) -> Result<()> {
@@ -312,9 +431,6 @@ impl Session {
         };
         let open = mounted.files.remove(&file).ok_or(Error::NotFound)?;
         mounted.volume.close_handle(open.handle)?;
-        if open.written {
-            mounted.volume.sync()?;
-        }
         Ok(())
     }
 
@@ -350,6 +466,96 @@ impl Session {
     }
 }
 
+impl Mounted {
+    fn document_name(&mut self, id: i64) -> Result<LinkName> {
+        if id < 0 {
+            let link = self.links.get(&id).cloned().ok_or(Error::NotFound)?;
+            if self.volume.lookup(link.parent, &link.name)? != link.object {
+                return Err(Error::NotFound);
+            }
+            return Ok(link);
+        }
+        let object = object(id)?;
+        let attributes = self.volume.attributes(object)?;
+        if attributes.kind != ObjectKind::Directory && attributes.links > 1 {
+            return Err(Error::NotFound);
+        }
+        let parent = attributes.parent;
+        // SAF often checks a newly created document or deletes one just checked.
+        // Confirm the entry even on a cache hit: the inode's parent is only a hint.
+        if !self.read_only
+            && let Some(recent) = &self.recent_name
+            && recent.object == object
+            && recent.parent == parent
+        {
+            match self.volume.lookup_entry(parent, &recent.name) {
+                Ok(entry) if entry.object == object => {
+                    return Ok(LinkName {
+                        object,
+                        parent,
+                        name: entry.name,
+                    });
+                }
+                Ok(_) | Err(Error::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let link = LinkName {
+            object,
+            parent,
+            name: find(&mut self.volume, parent, object)?,
+        };
+        self.recent_name = Some(link.clone());
+        Ok(link)
+    }
+
+    fn rename(&mut self, id: i64, link: &LinkName, parent: ObjectId, name: Name) -> Result<()> {
+        with_space(&mut self.volume, |v| {
+            v.rename(
+                link.parent,
+                &link.name,
+                parent,
+                name.clone(),
+                Replace::Forbidden,
+            )
+        })?;
+        if id < 0 {
+            self.link_ids
+                .remove(&(link.parent, link.name.stored().to_vec()));
+            self.link_ids.insert((parent, name.stored().to_vec()), id);
+            self.links.insert(
+                id,
+                LinkName {
+                    object: link.object,
+                    parent,
+                    name,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn remove_tree(
+        &mut self,
+        parent: ObjectId,
+        name: &Name,
+        object: ObjectId,
+        kind: ObjectKind,
+    ) -> Result<()> {
+        if kind == ObjectKind::Directory {
+            for child in entries(&mut self.volume, object)? {
+                self.remove_tree(object, &child.name, child.object, child.kind)?;
+            }
+            return self.volume.remove(parent, name, RemoveKind::Directory);
+        }
+        self.volume.remove(parent, name, RemoveKind::File)?;
+        if let Some(id) = self.link_ids.remove(&(parent, name.stored().to_vec())) {
+            self.links.remove(&id);
+        }
+        Ok(())
+    }
+}
+
 fn object(id: i64) -> Result<ObjectId> {
     ObjectId::new(u64::try_from(id).map_err(|_| Error::InvalidInput("object ID is negative"))?)
 }
@@ -365,16 +571,19 @@ fn numbered(name: &str, attempt: u32) -> String {
     }
 }
 
-fn entry(volume: &mut Volume<Partition>, object: ObjectId, name: &Name) -> Result<Entry> {
+fn entry(volume: &mut Volume<Partition>, object: ObjectId, name: &Name) -> Result<(Entry, u32)> {
     let attributes = volume.attributes(object)?;
-    Ok(Entry {
-        id: object.get() as i64,
-        parent: attributes.parent.get() as i64,
-        name: String::from_utf8_lossy(name.stored()).into_owned(),
-        directory: attributes.kind == ObjectKind::Directory,
-        size: attributes.size,
-        modified_ms: millis(attributes.modification),
-    })
+    Ok((
+        Entry {
+            id: object.get() as i64,
+            parent: attributes.parent.get() as i64,
+            name: String::from_utf8_lossy(name.stored()).into_owned(),
+            directory: attributes.kind == ObjectKind::Directory,
+            size: attributes.size,
+            modified_ms: millis(attributes.modification),
+        },
+        attributes.links,
+    ))
 }
 
 fn millis(time: Timestamp) -> i64 {
@@ -403,35 +612,27 @@ fn entries(volume: &mut Volume<Partition>, directory: ObjectId) -> Result<Vec<Di
     result
 }
 
-/// The name of `object` in its parent directory.
-fn name_of(volume: &mut Volume<Partition>, object: ObjectId) -> Result<Name> {
-    let parent = volume.attributes(object)?.parent;
-    find(volume, parent, object)
-}
-
-// ponytail: scans the whole parent; cache names if huge folders get slow.
 fn find(volume: &mut Volume<Partition>, parent: ObjectId, object: ObjectId) -> Result<Name> {
-    entries(volume, parent)?
-        .into_iter()
-        .find(|entry| entry.object == object)
-        .map(|entry| entry.name)
-        .ok_or(Error::NotFound)
-}
-
-fn remove_tree(
-    volume: &mut Volume<Partition>,
-    parent: ObjectId,
-    name: &Name,
-    object: ObjectId,
-    kind: ObjectKind,
-) -> Result<()> {
-    if kind != ObjectKind::Directory {
-        return volume.remove(parent, name, RemoveKind::File);
-    }
-    for child in entries(volume, object)? {
-        remove_tree(volume, object, &child.name, child.object, child.kind)?;
-    }
-    volume.remove(parent, name, RemoveKind::Directory)
+    let handle = volume.open_directory(parent)?;
+    let result = (|| {
+        let mut cursor = None;
+        loop {
+            let page = volume.read_directory(&handle, cursor.as_ref())?;
+            if let Some(entry) = page
+                .entries
+                .into_iter()
+                .find(|entry| entry.object == object)
+            {
+                return Ok(entry.name);
+            }
+            cursor = page.cursor;
+            if cursor.is_none() {
+                return Err(Error::NotFound);
+            }
+        }
+    })();
+    volume.close_handle(handle)?;
+    result
 }
 
 /// Retry once after publishing and draining cleanup, which frees space.
@@ -553,6 +754,75 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_partition_does_not_hide_a_healthy_volume() {
+        let disk = usb_disk(650 * MIB);
+        let size = 300 * MIB;
+        let damaged = 301 * MIB;
+        write_gpt(&disk, &[(MIB, size), (damaged, size)]);
+        format(&disk, MIB, size);
+        format(&disk, damaged, size);
+        {
+            let mut disk = disk.lock().unwrap();
+            for offset in [damaged + MIB, damaged + size - 257 * 4096] {
+                let mut page = [0; 4096];
+                disk.read_at(offset, &mut page).unwrap();
+                page[24] ^= 1; // Retain the volume magic, invalidate the root checksum.
+                disk.write_at(offset, &page).unwrap();
+            }
+        }
+        let mut session = Session::default();
+        let volumes = session.mount(7, disk).unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert!(
+            session
+                .take_mount_warning(7)
+                .contains("volume 2 could not be opened")
+        );
+        assert!(session.label(volumes[0]).is_ok());
+    }
+
+    #[test]
+    fn refuses_eject_while_writers_are_open() {
+        let (mut session, volume, _) = mounted();
+        let doc = session.create(volume, 1, "busy", false).unwrap();
+        let handle = session.open(volume, doc, true, false).unwrap();
+        let drive = session.mounted_mut(volume).unwrap().drive;
+        assert!(matches!(session.eject(drive), Err(Error::Busy)));
+        session.write(volume, handle, 0, b"still open").unwrap();
+        session.close(volume, handle).unwrap();
+        session.eject(drive).unwrap();
+    }
+
+    #[test]
+    fn failed_eject_keeps_the_drive_and_its_volumes_mounted() {
+        use crate::scsi::{Disk, fake::FakeUsb};
+        use std::sync::{Arc, Mutex};
+
+        let transport = FakeUsb::new(512, 650 * MIB);
+        let media = transport.media.clone();
+        let disk: SharedDisk = Arc::new(Mutex::new(Disk::open(transport).unwrap()));
+        write_gpt(&disk, &[(MIB, 300 * MIB), (301 * MIB, 300 * MIB)]);
+        format(&disk, MIB, 300 * MIB);
+        format(&disk, 301 * MIB, 300 * MIB);
+        let mut session = Session::default();
+        let volumes = session.mount(7, disk.clone()).unwrap();
+        assert_eq!(volumes.len(), 2);
+        session
+            .create(volumes[0], ROOT.get() as i64, "pending", false)
+            .unwrap();
+
+        media.lock().unwrap().fail_flush = true;
+        assert!(matches!(session.eject(7), Err(Error::Io { .. })));
+        assert!(matches!(session.mount(7, disk.clone()), Err(Error::Busy)));
+        assert!(session.volume(volumes[0]).unwrap().is_faulted());
+        assert!(session.read_only(volumes[1]).is_ok());
+
+        session.detach(7);
+        media.lock().unwrap().fail_flush = false;
+        assert_eq!(session.mount(7, disk).unwrap().len(), 2);
+    }
+
+    #[test]
     fn create_numbers_taken_names() {
         let (mut session, volume, _) = mounted();
         let root = ROOT.get() as i64;
@@ -581,14 +851,133 @@ mod tests {
         let b = session.create(volume, a, "b", true).unwrap();
         let file = session.create(volume, b, "f.txt", false).unwrap();
 
+        assert_eq!(session.parent(volume, file).unwrap(), b);
         session.rename(volume, file, "g.txt").unwrap();
         session.move_to(volume, file, b, root).unwrap();
+        assert_eq!(session.parent(volume, file).unwrap(), root);
         assert_eq!(names(&mut session, volume, root), ["a", "g.txt"]);
         assert_eq!(session.stat(volume, file).unwrap().name, "g.txt");
 
-        session.delete(volume, a).unwrap();
+        assert_eq!(session.delete(volume, a).unwrap(), root);
         assert_eq!(names(&mut session, volume, root), ["g.txt"]);
         assert!(matches!(session.stat(volume, b), Err(Error::NotFound)));
+        assert!(matches!(session.parent(volume, b), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn parent_rejects_a_cached_file_after_unlink_while_open() {
+        let (mut session, volume, _) = mounted();
+        let root = ROOT.get() as i64;
+        let file = session.create(volume, root, "file", false).unwrap();
+        let open = session.open(volume, file, false, false).unwrap();
+        assert_eq!(session.parent(volume, file).unwrap(), root);
+        session.delete(volume, file).unwrap();
+        assert!(matches!(session.parent(volume, file), Err(Error::NotFound)));
+        assert_eq!(session.size(volume, open).unwrap(), 0);
+    }
+
+    #[test]
+    fn directory_pages_preserve_entries_at_page_boundaries() {
+        let (mut session, volume, _) = mounted();
+        for index in 0..70 {
+            session
+                .create(volume, 1, &format!("file-{index:02}"), false)
+                .unwrap();
+        }
+        let (first, marker) = session.list_page(volume, 1, None).unwrap();
+        assert_eq!(first.len(), 63);
+        let (second, marker) = session.list_page(volume, 1, marker).unwrap();
+        assert_eq!(second.len(), 7);
+        assert!(marker.is_none());
+        let names: Vec<_> = first
+            .into_iter()
+            .chain(second)
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(
+            names,
+            (0..70)
+                .map(|index| format!("file-{index:02}"))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn hard_link_documents_keep_their_own_names_and_parents() {
+        let (mut session, volume, _) = mounted();
+        let root = ROOT.get() as i64;
+        let a = session.create(volume, root, "a", true).unwrap();
+        let b = session.create(volume, root, "b", true).unwrap();
+        let file = session.create(volume, a, "original", false).unwrap();
+        let disk = session.volume(volume).unwrap();
+        for (parent, name) in [(a, "sibling"), (b, "other")] {
+            disk.link(
+                object(file).unwrap(),
+                object(parent).unwrap(),
+                Name::parse(name).unwrap(),
+            )
+            .unwrap();
+        }
+        let id_for = |session: &mut Session, parent, name| {
+            session
+                .list(volume, parent)
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.name == name)
+                .unwrap()
+                .id
+        };
+        let original = id_for(&mut session, a, "original");
+        let sibling = id_for(&mut session, a, "sibling");
+        let other = id_for(&mut session, b, "other");
+        assert_ne!(original, sibling);
+        assert_ne!(sibling, other);
+        assert!(matches!(session.parent(volume, file), Err(Error::NotFound)));
+        assert_eq!(session.parent(volume, other).unwrap(), b);
+        assert_eq!(session.stat(volume, original).unwrap().parent, a);
+        assert_eq!(session.stat(volume, other).unwrap().name, "other");
+        let open = session.open(volume, sibling, true, false).unwrap();
+        session.write(volume, open, 0, b"shared").unwrap();
+        session.close(volume, open).unwrap();
+        assert_eq!(session.stat(volume, other).unwrap().size, 6);
+
+        session.rename(volume, sibling, "renamed").unwrap();
+        session.move_to(volume, sibling, a, b).unwrap();
+        assert_eq!(session.stat(volume, sibling).unwrap().parent, b);
+        assert_eq!(id_for(&mut session, b, "renamed"), sibling);
+        assert_eq!(session.delete(volume, sibling).unwrap(), b);
+        assert_eq!(session.delete(volume, other).unwrap(), b);
+        assert_eq!(names(&mut session, volume, a), ["original"]);
+        assert!(names(&mut session, volume, b).is_empty());
+        assert_eq!(id_for(&mut session, a, "original"), original);
+        assert!(matches!(
+            session.stat(volume, sibling),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn closed_files_publish_on_the_next_tick() {
+        let names = |published: bool| {
+            let (mut session, volume, disk) = mounted();
+            let root = ROOT.get() as i64;
+            let file = session.create(volume, root, "f", false).unwrap();
+            let open = session.open(volume, file, true, false).unwrap();
+            session.write(volume, open, 0, b"hello").unwrap();
+            session.close(volume, open).unwrap();
+            if published {
+                assert!(session.maintain().is_empty());
+            }
+            session.detach(7);
+            let volume = session.mount(7, disk).unwrap()[0];
+            let (entries, _) = session.list_page(volume, root, None).unwrap();
+            entries
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+        assert!(names(false).is_empty());
+        assert_eq!(names(true), ["f"]);
     }
 
     #[test]

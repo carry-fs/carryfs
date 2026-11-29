@@ -42,58 +42,75 @@ const SECTORS_PER_BLOCK: u64 = (BLOCK_BYTES / 512) as u64;
 /// Free blocks a new reservation, or a write without one, must leave.
 pub(crate) const HEADROOM: u64 = MAINTENANCE_RESERVE + 8_192;
 
-/// Unwritten mappings overlapping a logical block range.
-pub(crate) fn unwritten_runs(sb: *mut bindings::super_block, state: &State, object: u64, first: u64, end: u64) -> Result<KVec<(u64, u64, u64)>> {
-    let mut runs = KVec::new();
-    let prefix = tree::prefix(object, tree::EXTENT);
-    let catalog = Tree::catalog(sb, state);
-    let mut add = |key: &[u8], value: &[u8]| -> Result {
-        if !key.starts_with(&prefix) || le_u64(value, 8) >> 32 != u64::from(EXTENT_UNWRITTEN) { return Ok(()); }
-        let logical = be_u64(key, 9);
-        let low = first.max(logical);
-        let high = end.min(logical + (le_u64(value, 8) & u64::from(u32::MAX)));
-        if low < high { runs.push((low, le_u64(value, 0) + low - logical, high - low), GFP_KERNEL)?; }
-        Ok(())
-    };
-    catalog.floor(&tree::numbered_key(object, tree::EXTENT, first), &mut add)?;
-    catalog.scan(&tree::numbered_key(object, tree::EXTENT, first + 1), &mut |key, value| {
-        if !key.starts_with(&prefix) || be_u64(key, 9) >= end { return Ok(false); }
-        add(key, value)?;
-        Ok(true)
-    })?;
-    Ok(runs)
+/// The extents of an object overlapping a logical block range, clipped to
+/// it: logical start, physical start, count, and whether unwritten. One
+/// catalog walk answers every question a writer asks about the range while
+/// it holds the volume lock.
+pub(crate) struct Extents(KVec<(u64, u64, u64, bool)>);
+
+impl Extents {
+    pub(crate) fn read(sb: *mut bindings::super_block, state: &State, object: u64, first: u64, end: u64) -> Result<Self> {
+        let mut runs = KVec::new();
+        let prefix = tree::prefix(object, tree::EXTENT);
+        let catalog = Tree::catalog(sb, state);
+        let mut add = |key: &[u8], value: &[u8]| -> Result {
+            if !key.starts_with(&prefix) { return Ok(()); }
+            let logical = be_u64(key, 9);
+            let low = first.max(logical);
+            let high = end.min(logical + (le_u64(value, 8) & u64::from(u32::MAX)));
+            let unwritten = le_u64(value, 8) >> 32 == u64::from(EXTENT_UNWRITTEN);
+            if low < high { runs.push((low, le_u64(value, 0) + low - logical, high - low, unwritten), GFP_KERNEL)?; }
+            Ok(())
+        };
+        catalog.floor(&tree::numbered_key(object, tree::EXTENT, first), &mut add)?;
+        catalog.scan(&tree::numbered_key(object, tree::EXTENT, first + 1), &mut |key, value| {
+            if !key.starts_with(&prefix) || be_u64(key, 9) >= end { return Ok(false); }
+            add(key, value)?;
+            Ok(true)
+        })?;
+        Ok(Self(runs))
+    }
+
+    /// Runs within `[first, end)`, as logical start, physical start, count.
+    fn within(&self, first: u64, end: u64) -> impl Iterator<Item = (u64, u64, u64, bool)> + '_ {
+        self.0.iter().filter_map(move |&(logical, physical, count, unwritten)| {
+            let low = first.max(logical);
+            let high = end.min(logical + count);
+            (low < high).then(|| (low, physical + low - logical, high - low, unwritten))
+        })
+    }
+
+    /// Unwritten mappings within `[first, end)`.
+    pub(crate) fn unwritten(&self, first: u64, end: u64) -> Result<KVec<(u64, u64, u64)>> {
+        let mut runs = KVec::new();
+        for (logical, physical, count, unwritten) in self.within(first, end) {
+            if unwritten { runs.push((logical, physical, count), GFP_KERNEL)?; }
+        }
+        Ok(runs)
+    }
+
+    fn unwritten_blocks(&self, first: u64, end: u64) -> u64 {
+        self.within(first, end).filter(|run| run.3).map(|run| run.2).sum()
+    }
+
+    /// Mapped blocks within `[first, end)`, written or not.
+    pub(crate) fn mapped(&self, first: u64, end: u64) -> u64 {
+        self.within(first, end).map(|run| run.2).sum()
+    }
 }
 
 pub(crate) fn mapped_blocks(sb: *mut bindings::super_block, state: &State, object: u64, first: u64, end: u64) -> Result<u64> {
-    let catalog = Tree::catalog(sb, state);
-    let prefix = tree::prefix(object, tree::EXTENT);
-    let mut count = 0;
-    let mut add = |key: &[u8], value: &[u8]| -> Result {
-        if key.starts_with(&prefix) {
-            let start = be_u64(key, 9);
-            let stop = start + (le_u64(value, 8) & u64::from(u32::MAX));
-            count += end.min(stop).saturating_sub(first.max(start));
-        }
-        Ok(())
-    };
-    catalog.floor(&tree::numbered_key(object, tree::EXTENT, first), &mut add)?;
-    catalog.scan(&tree::numbered_key(object, tree::EXTENT, first + 1), &mut |key, value| {
-        if !key.starts_with(&prefix) || be_u64(key, 9) >= end { return Ok(false); }
-        add(key, value)?;
-        Ok(true)
-    })?;
-    Ok(count)
+    Ok(Extents::read(sb, state, object, first, end)?.mapped(first, end))
 }
 
-fn needed(sb: *mut bindings::super_block, state: &State, object: u64, size: u64, units: &[Pending]) -> Result<u64> {
+fn needed(extents: &Extents, size: u64, units: &[Pending]) -> u64 {
     let mut needed = 0;
     for unit in units {
         let first = unit.index * UNIT_BLOCKS;
         let blocks = unit_blocks(size, unit.index);
-        let reserved: u64 = unwritten_runs(sb, state, object, first, first + blocks)?.iter().map(|(_, _, count)| *count).sum();
-        needed += blocks - reserved;
+        needed += blocks - extents.unwritten_blocks(first, first + blocks);
     }
-    Ok(needed)
+    needed
 }
 
 /// A unit being written: its content and the folios under writeback for it.
@@ -312,6 +329,8 @@ impl<'a> Writer<'a> {
                     ticket: 0,
                     runs: KVec::new(),
                     reused: KVec::new(),
+                    uuid: [0; 16],
+                    checksums: KVec::new(),
                 },
             };
             if let Ok(mut boxed) = KBox::new(empty, GFP_KERNEL) {
@@ -337,6 +356,7 @@ impl<'a> Writer<'a> {
         // SAFETY: `bio` is null or the last of the chain, not yet submitted.
         let written = if bio.is_null() { Ok(()) } else { unsafe { wait(bio) } };
         forget_cached(sb, &batch.allocation);
+        let written = written.and_then(|()| batch.checksum(object));
         let mut state = volume::of(sb).lock();
         state.wait_turn(object, batch.allocation.ticket);
         let result = complete_turn(state, &mut batch, written);
@@ -359,33 +379,40 @@ impl<'a> Writer<'a> {
         // reservation of its own; the headroom reservations leave covers
         // it. Replacing writes are funded from the reserve only up to the
         // number of blocks they retire.
-        let spare = |state: &State, needed: u64| -> Result<bool> {
+        let spare = |state: &State, extents: &Extents, needed: u64| -> Result<bool> {
             let free = reserve::available_to(state, object, units.iter().map(|unit| unit.index));
             let mut credit = 0;
             // Only written blocks are retired; unwritten ones are filled in place.
             for unit in units {
                 let (first, end) = (unit.index * UNIT_BLOCKS, unit.index * UNIT_BLOCKS + unit_blocks(inode.size(), unit.index));
-                let unwritten: u64 = unwritten_runs(sb, state, object, first, end)?.iter().map(|(_, _, count)| *count).sum();
-                credit += mapped_blocks(sb, state, object, first, end)?.checked_sub(unwritten).ok_or(EIO)?;
+                credit += extents.mapped(first, end).checked_sub(extents.unwritten_blocks(first, end)).ok_or(EIO)?;
             }
             Ok(needed == 0 || free >= needed + MAINTENANCE_RESERVE.saturating_sub(credit.min(needed)))
         };
+        // Units are in order. Extents read under the lock stay valid until
+        // it is released: a batch in flight records only under the lock.
+        let span = (
+            units.first().map_or(0, |unit| unit.index * UNIT_BLOCKS),
+            units.last().map_or(0, |unit| (unit.index + 1) * UNIT_BLOCKS),
+        );
+        let read = |state: &State| Extents::read(sb, state, object, span.0, span.1);
         let mut state = volume::of(sb).lock();
+        let mut extents = read(&state)?;
         // A prior batch may be consuming these same unwritten mappings.
-        let mut consumes_reservation = false;
-        for unit in units {
-            if !unwritten_runs(sb, &state, object, unit.index * UNIT_BLOCKS, (unit.index + 1) * UNIT_BLOCKS)?.is_empty() {
-                consumes_reservation = true;
-                break;
-            }
+        let consumes_reservation = units
+            .iter()
+            .any(|unit| extents.unwritten_blocks(unit.index * UNIT_BLOCKS, (unit.index + 1) * UNIT_BLOCKS) > 0);
+        if consumes_reservation {
+            state.wait_recorded(object);
+            extents = read(&state)?;
         }
-        if consumes_reservation { state.wait_recorded(object); }
         loop {
-            let wanted = needed(sb, &state, object, inode.size(), units)?;
-            if spare(&state, wanted)? { break; }
+            let wanted = needed(&extents, inode.size(), units);
+            if spare(&state, &extents, wanted)? { break; }
             if state.writing > 0 { state.wait_for_writes(); }
             else if state.reclaimable() { commit::commit(sb, &mut state)?; }
             else { return Err(ENOSPC); }
+            extents = read(&state)?;
         }
         commit::make_room(sb, &mut state)?;
         if state.txn.is_none() { state.txn = Some(Txn::new(&state.root, state.hint)?); }
@@ -418,8 +445,10 @@ impl<'a> Writer<'a> {
                 // The tail moved since `add_tail`; retry before any edit.
                 return Err(EAGAIN);
             }
-            let needed = needed(sb, state, object, size, units)?;
-            if !spare(state, needed)? {
+            // `make_room` may have committed, waiting with the lock released.
+            let extents = read(state)?;
+            let needed = needed(&extents, size, units);
+            if !spare(state, &extents, needed)? {
                 return Err(ENOSPC);
             }
             let mut runs: KVec<(usize, u64, u64)> = KVec::new();
@@ -427,7 +456,7 @@ impl<'a> Writer<'a> {
             for (position, unit) in units.iter().enumerate() {
                 let blocks = unit_blocks(size, unit.index);
                 let first_logical = unit.index * UNIT_BLOCKS;
-                let reserved = unwritten_runs(sb, state, object, first_logical, first_logical + blocks)?;
+                let reserved = extents.unwritten(first_logical, first_logical + blocks)?;
                 let mut done = 0;
                 while done < blocks {
                     runs.reserve(1, GFP_KERNEL).or_else(|error| {
@@ -468,6 +497,8 @@ impl<'a> Writer<'a> {
                 ticket,
                 runs,
                 reused,
+                uuid: state.root.uuid,
+                checksums: KVec::new(),
             })
         })?;
         Ok(allocation)
@@ -485,6 +516,34 @@ struct Allocation {
     runs: KVec<(usize, u64, u64)>,
     /// Blocks already owned by unwritten extents; failed writes leave them reserved.
     reused: KVec<(u64, u64)>,
+    /// The volume's, for the units' checksums.
+    uuid: [u8; 16],
+    /// Each unit's checksum, by position, computed once the data is
+    /// written and before recording, so not under the volume lock.
+    checksums: KVec<u32>,
+}
+
+impl Batch {
+    /// Checksum the units' valid bytes (FORMAT.md section 5). A unit with
+    /// none gets 0, unused.
+    fn checksum(&mut self, object: u64) -> Result {
+        let (uuid, size) = (self.allocation.uuid, self.allocation.size);
+        for unit in self.units.iter() {
+            let valid = unit_valid(size, unit.index);
+            let crc = if valid == 0 {
+                0
+            } else {
+                let mut crc = DataUnitCrc::new(&uuid, object, unit.index, valid).map_err(errno)?;
+                for (index, page) in unit.pages.iter().enumerate().take(valid.div_ceil(BLOCK_BYTES)) {
+                    let len = (valid - index * BLOCK_BYTES).min(BLOCK_BYTES);
+                    crc.update(&page_bytes(page)[..len]);
+                }
+                crc.finish().map_err(errno)?
+            };
+            self.allocation.checksums.push(crc, GFP_KERNEL)?;
+        }
+        Ok(())
+    }
 }
 
 /// Units allocated for writing, until recorded.
@@ -512,6 +571,7 @@ fn complete_boxed(mut boxed: KBox<Batch>, written: Result) -> Result {
     let inode = unsafe { Inode::from_raw(boxed.inode) };
     let (sb, object, ticket) = (inode.super_block().as_ptr(), inode.object(), boxed.allocation.ticket);
     forget_cached(sb, &boxed.allocation);
+    let written = written.and_then(|()| boxed.checksum(object));
     let mut state = volume::of(sb).lock();
     if !state.is_turn(object, ticket) {
         let errno = written.err().map_or(0, |error| error.to_errno());
@@ -631,16 +691,35 @@ fn record(
         release(state, disk, runs, &allocation.reused)?;
         return Err(EIO);
     }
-    let uuid = state.root.uuid;
     let mut allocated = le_u64(&record, ALLOCATED);
     for (position, unit) in units.iter().enumerate() {
         let valid = unit_valid(size, unit.index);
         let first_block = unit.index * UNIT_BLOCKS;
-        let tail = unwritten_runs(sb, state, object, first_block + unit_blocks(size, unit.index), first_block + UNIT_BLOCKS)?;
+        let (end, written_end) = (first_block + UNIT_BLOCKS, first_block + unit_blocks(size, unit.index));
+        // One walk finds the extents the unit replaces, the unwritten ones
+        // past its written blocks, which stay, and the extent before it.
+        let (floor, found) = read_extents(sb, state, object, first_block, end)?;
+        let mut tail: KVec<(u64, u64, u64)> = KVec::new();
+        for (logical, physical, count, unwritten) in found.iter().copied() {
+            let (low, high) = (written_end.max(logical), end.min(logical + count));
+            if unwritten && low < high {
+                tail.push((low, physical + low - logical, high - low), GFP_KERNEL)?;
+            }
+        }
         let mut protected = KVec::new();
         protected.extend_from_slice(&allocation.reused, GFP_KERNEL)?;
         for (_, physical, count) in tail.iter().copied() { protected.push((physical, count), GFP_KERNEL)?; }
-        let removed = remove_extents(sb, state, disk, object, first_block, first_block + UNIT_BLOCKS, &protected)?;
+        let removed = remove_found(state, disk, object, first_block, end, &protected, &found)?;
+        // The extent before the unit once the removal trimmed it, which the
+        // first run may extend. One that started at the unit is gone; the
+        // walk did not see the extent before that one.
+        let mut before = match floor {
+            Some((logical, physical, count, unwritten)) if logical < first_block => {
+                Some((logical, physical, count.min(first_block - logical), unwritten))
+            }
+            Some(_) => extent_floor(sb, state, object, first_block)?,
+            None => None,
+        };
         allocated = allocated.checked_sub(removed).ok_or_else(|| {
             crate::corrupt(
                 state.root.catalog.block,
@@ -659,21 +738,11 @@ fn record(
         }
         let mut logical = first_block;
         for (_, first, count) in runs.iter().filter(|(owner, _, _)| *owner == position) {
-            put_extent(sb, state, disk, object, logical, *first, *count)?;
+            before = Some(put_after(state, disk, object, before, logical, *first, *count)?);
             logical += count;
             allocated += count;
         }
-        let mut crc = DataUnitCrc::new(&uuid, object, unit.index, valid).map_err(errno)?;
-        for (index, page) in unit
-            .pages
-            .iter()
-            .enumerate()
-            .take(valid.div_ceil(BLOCK_BYTES))
-        {
-            let len = (valid - index * BLOCK_BYTES).min(BLOCK_BYTES);
-            crc.update(&page_bytes(page)[..len]);
-        }
-        let crc = crc.finish().map_err(errno)?;
+        let crc = *allocation.checksums.get(position).ok_or(EIO)?;
         set_checksum(sb, state, disk, object, unit.index, Some(crc))?;
     }
     set_u64(&mut record, 16, size);
@@ -791,6 +860,53 @@ fn write_run(
 /// Remove `object`'s extents within logical blocks `start..end`, keeping the
 /// parts outside and retiring the blocks inside except `reused` ones, which
 /// the caller maps again; the blocks removed.
+/// An extent: logical start, physical start, count, and whether unwritten.
+type ExtentRun = (u64, u64, u64, bool);
+
+fn extent_run(key: &[u8], value: &[u8]) -> ExtentRun {
+    (
+        be_u64(key, 9),
+        le_u64(value, 0),
+        le_u64(value, 8) & u64::from(u32::MAX),
+        le_u64(value, 8) >> 32 != 0,
+    )
+}
+
+/// The last extent of `object` starting at or before logical block `at`.
+fn extent_floor(sb: *mut bindings::super_block, state: &State, object: u64, at: u64) -> Result<Option<ExtentRun>> {
+    let prefix = tree::prefix(object, tree::EXTENT);
+    Ok(Tree::catalog(sb, state)
+        .floor(&tree::numbered_key(object, tree::EXTENT, at), |key, value| {
+            Ok(key.starts_with(&prefix).then(|| extent_run(key, value)))
+        })?
+        .flatten())
+}
+
+/// The extents of `object` overlapping logical blocks `[start, end)`, whole,
+/// and the last extent starting at or before `start`, overlapping or not.
+fn read_extents(
+    sb: *mut bindings::super_block,
+    state: &State,
+    object: u64,
+    start: u64,
+    end: u64,
+) -> Result<(Option<ExtentRun>, KVec<ExtentRun>)> {
+    let prefix = tree::prefix(object, tree::EXTENT);
+    let mut found: KVec<ExtentRun> = KVec::new();
+    let floor = extent_floor(sb, state, object, start)?;
+    if let Some(run) = floor.filter(|(logical, _, count, _)| logical + count > start) {
+        found.push(run, GFP_KERNEL)?;
+    }
+    Tree::catalog(sb, state).scan(&tree::numbered_key(object, tree::EXTENT, start + 1), &mut |key, value| {
+        if !key.starts_with(&prefix) || be_u64(key, 9) >= end {
+            return Ok(false);
+        }
+        found.push(extent_run(key, value), GFP_KERNEL)?;
+        Ok(true)
+    })?;
+    Ok((floor, found))
+}
+
 fn remove_extents(
     sb: *mut bindings::super_block,
     state: &mut State,
@@ -800,38 +916,20 @@ fn remove_extents(
     end: u64,
     reused: &[(u64, u64)],
 ) -> Result<u64> {
-    let prefix = tree::prefix(object, tree::EXTENT);
-    let mut found: KVec<(u64, u64, u64, bool)> = KVec::new();
-    {
-        let catalog = Tree::catalog(sb, state);
-        let floor_key = tree::numbered_key(object, tree::EXTENT, start);
-        catalog.floor(&floor_key, |key, value| {
-            if key.starts_with(&prefix) {
-                let logical = be_u64(key, 9);
-                let count = le_u64(value, 8) & u64::from(u32::MAX);
-                if logical + count > start {
-                    found.push((logical, le_u64(value, 0), count, le_u64(value, 8) >> 32 != 0), GFP_KERNEL)?;
-                }
-            }
-            Ok(())
-        })?;
-        let from = tree::numbered_key(object, tree::EXTENT, start + 1);
-        catalog.scan(&from, &mut |key, value| {
-            if !key.starts_with(&prefix) || be_u64(key, 9) >= end {
-                return Ok(false);
-            }
-            found.push(
-                (
-                    be_u64(key, 9),
-                    le_u64(value, 0),
-                    le_u64(value, 8) & u64::from(u32::MAX),
-                    le_u64(value, 8) >> 32 != 0,
-                ),
-                GFP_KERNEL,
-            )?;
-            Ok(true)
-        })?;
-    }
+    let (_, found) = read_extents(sb, state, object, start, end)?;
+    remove_found(state, disk, object, start, end, reused, &found)
+}
+
+/// `remove_extents` of `found`, the extents `read_extents` found.
+fn remove_found(
+    state: &mut State,
+    disk: &Disk,
+    object: u64,
+    start: u64,
+    end: u64,
+    reused: &[(u64, u64)],
+    found: &[ExtentRun],
+) -> Result<u64> {
     let mut removed = 0;
     for (logical, physical, count, unwritten) in found.iter().copied() {
         let overlap_start = logical.max(start);
@@ -897,39 +995,29 @@ fn put_raw_extent(
 
 /// Map `count` blocks from `logical` to `physical`, extending the extent
 /// that ends just before when both runs continue it.
-fn put_extent(
-    sb: *mut bindings::super_block,
+/// Map `count` blocks from `physical` at `logical`, extending `before`, the
+/// catalog's last extent at or before `logical`, when they continue it.
+/// Returns the extent that maps them.
+fn put_after(
     state: &mut State,
     disk: &Disk,
     object: u64,
+    before: Option<ExtentRun>,
     logical: u64,
     physical: u64,
     count: u64,
-) -> Result {
-    let prefix = tree::prefix(object, tree::EXTENT);
-    let before = Tree::catalog(sb, state)
-        .floor(
-            &tree::numbered_key(object, tree::EXTENT, logical),
-            |key, value| {
-                Ok((key.starts_with(&prefix) && le_u64(value, 8) >> 32 == 0).then(|| {
-                    (
-                        be_u64(key, 9),
-                        le_u64(value, 0),
-                        le_u64(value, 8) & u64::from(u32::MAX),
-                    )
-                }))
-            },
-        )?
-        .flatten();
-    if let Some((start, first, length)) = before {
+) -> Result<ExtentRun> {
+    if let Some((start, first, length, false)) = before {
         if start + length == logical
             && first + length == physical
             && length + count <= u64::from(u32::MAX)
         {
-            return put_raw_extent(state, disk, object, start, first, length + count, false);
+            put_raw_extent(state, disk, object, start, first, length + count, false)?;
+            return Ok((start, first, length + count, false));
         }
     }
-    put_raw_extent(state, disk, object, logical, physical, count, false)
+    put_raw_extent(state, disk, object, logical, physical, count, false)?;
+    Ok((logical, physical, count, false))
 }
 
 /// Set or clear the checksum slot of `unit`.

@@ -682,10 +682,15 @@ fn toolbar(s: &State, k: &Kit) -> El {
             if open { "Lock" } else { "Unlock" },
             "lock",
             idle,
-            if open {
-                "Disk operations are allowed until you quit. Lock to ask for your password again."
-            } else {
-                "Allow disk operations with your administrator password, once until you quit."
+            match (open, cfg!(windows)) {
+                (true, true) => "CarryFS Manager runs as administrator until you quit it.",
+                (false, true) => "Restart CarryFS Manager as administrator to work with disks.",
+                (true, false) => {
+                    "Disk operations are allowed until you quit. Lock to ask for your password again."
+                }
+                (false, false) => {
+                    "Allow disk operations with your administrator password, once until you quit."
+                }
             },
             |s, tx| s.toggle_lock(tx),
         ))
@@ -994,6 +999,8 @@ fn health_tile(
                     "{} · {:02}:{:02} UTC",
                     if r.passed {
                         "No problems found"
+                    } else if r.incomplete() {
+                        "Check incomplete"
                     } else {
                         "Problems found"
                     },
@@ -1131,7 +1138,7 @@ fn overview(s: &State, k: &Kit) -> El {
                     mount.display()
                 ),
                 vec![
-                    Button::new("Show in Finder")
+                    Button::new(format!("Show in {}", platform::FILE_BROWSER))
                         .on_press(move |s: &mut State| {
                             if let Err(error) = platform::show(&path) {
                                 s.apply(Err(error.to_string()));
@@ -1146,7 +1153,12 @@ fn overview(s: &State, k: &Kit) -> El {
                 k,
                 false,
                 "Unlock to look inside",
-                "Reading a disk directly needs your administrator password. CarryFS Manager asks once and keeps the permission until you quit.".into(),
+                if cfg!(windows) {
+                    "Reading a disk directly needs administrator permission. CarryFS Manager restarts as administrator once you allow it, and keeps the permission until you quit."
+                } else {
+                    "Reading a disk directly needs your administrator password. CarryFS Manager asks once and keeps the permission until you quit."
+                }
+                .into(),
                 vec![
                     Button::new("Unlock and Open")
                         .variant(ButtonVariant::Submit)
@@ -1477,75 +1489,54 @@ fn files(s: &State, k: &Kit) -> El {
                 .key(format!("crumb-{index}")),
         );
     }
-    let mut rows = col().w_full().gap(1.0);
-    for (index, entry) in browser.entries.iter().enumerate() {
-        let name = String::from_utf8_lossy(entry.item.name.stored()).into_owned();
-        let size = if entry.item.kind == ObjectKind::Directory {
-            "—".into()
-        } else {
-            bytes(entry.attrs.size)
-        };
-        let ink = if entry.attrs.hidden {
-            k.c.text_weak
-        } else {
-            k.c.text_base
-        };
-        rows = rows.child(
-            row()
-                .key(format!("entry-{}", entry.item.object.get()))
-                .w_full()
-                .h(32.0)
-                .px(10.0)
-                .gap(10.0)
-                .items_center()
-                .role("button")
-                .label(format!("{}: {name}", kind(entry.item.kind)))
-                .focusable(!busy)
-                .disabled(busy)
-                .fill(if s.selected == Some(index) {
-                    k.c.surface_hover
-                } else {
-                    k.c.bg_base
-                })
-                .radius(5.0)
-                .hover(k.c.hover)
-                .on_press(move |s: &mut State| {
-                    if s.pending.is_none() {
-                        s.selected = Some(index);
-                    }
-                })
-                .on_double_press_tx(move |s: &mut State, tx| {
-                    if s.pending.is_none() {
-                        s.enter(index, tx);
-                    }
-                })
-                .child(
-                    icon(
-                        match entry.item.kind {
-                            ObjectKind::Directory => &FOLDER,
-                            ObjectKind::File => &FILE,
-                            ObjectKind::Symlink => &LINK,
-                        },
-                        16.0,
-                    )
-                    .color(k.c.icon_muted),
-                )
-                .child(
-                    text(name)
-                        .font(k.ty.body)
-                        .color(ink)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(muted(kind(entry.item.kind), k).w(100.0))
-                .child(muted(permissions(entry.attrs.mode), k).w(90.0))
-                .child(muted(size, k).w(80.0)),
-        );
-    }
-    if browser.entries.is_empty() {
-        rows = rows.child(muted("This folder is empty.", k).padding(24.0));
-    }
+    let rows = if browser.entries.is_empty() {
+        col().child(muted("This folder is empty.", k).padding(24.0))
+    } else {
+        let kit = k.clone();
+        col()
+            .key("file-rows")
+            .w_full()
+            .gap(1.0)
+            .growth(rune::GrowthSpec::default())
+            .virtual_rows(
+                browser.entries.len(),
+                32.0,
+                |state: &State, index| {
+                    let Some(entry) = state
+                        .browser
+                        .as_ref()
+                        .and_then(|browser| browser.entries.get(index))
+                    else {
+                        return format!("entry-unavailable-{index}").into();
+                    };
+                    let object = entry.item.object.get();
+                    let key = if entry.attrs.links > 1 {
+                        format!(
+                            "entry-{object}-{}",
+                            String::from_utf8_lossy(entry.item.name.stored())
+                        )
+                    } else {
+                        format!("entry-{object}")
+                    };
+                    key.into()
+                },
+                move |state: &State, index| {
+                    let Some(entry) = state
+                        .browser
+                        .as_ref()
+                        .and_then(|browser| browser.entries.get(index))
+                    else {
+                        return el();
+                    };
+                    file_row(state, index, entry, &kit)
+                },
+            )
+            .virtual_rows_version((
+                browser.info.uuid,
+                browser.info.generation,
+                browser.trail.last().map(|row| row.0.get()),
+            ))
+    };
     let mut body = col()
         .w_full()
         .grow(1.0)
@@ -1682,6 +1673,70 @@ fn files(s: &State, k: &Kit) -> El {
         );
     }
     body
+}
+
+pub(crate) fn file_row(s: &State, index: usize, entry: &crate::model::Entry, k: &Kit) -> El {
+    let busy = s.pending.is_some();
+    let name = String::from_utf8_lossy(entry.item.name.stored()).into_owned();
+    let size = if entry.item.kind == ObjectKind::Directory {
+        "—".into()
+    } else {
+        bytes(entry.attrs.size)
+    };
+    let ink = if entry.attrs.hidden {
+        k.c.text_weak
+    } else {
+        k.c.text_base
+    };
+    row()
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(10.0)
+        .items_center()
+        .role("button")
+        .label(format!("{}: {name}", kind(entry.item.kind)))
+        .focusable(!busy)
+        .disabled(busy)
+        .fill(if s.selected == Some(index) {
+            k.c.surface_hover
+        } else {
+            k.c.bg_base
+        })
+        .radius(5.0)
+        .hover(k.c.hover)
+        .on_press(move |s: &mut State| {
+            if s.pending.is_none() {
+                s.selected = Some(index);
+            }
+        })
+        .on_double_press_tx(move |s: &mut State, tx| {
+            if s.pending.is_none() {
+                s.enter(index, tx);
+            }
+        })
+        .child(
+            icon(
+                match entry.item.kind {
+                    ObjectKind::Directory => &FOLDER,
+                    ObjectKind::File => &FILE,
+                    ObjectKind::Symlink => &LINK,
+                },
+                16.0,
+            )
+            .color(k.c.icon_muted),
+        )
+        .child(
+            text(name)
+                .font(k.ty.body)
+                .color(ink)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(muted(kind(entry.item.kind), k).w(100.0))
+        .child(muted(permissions(entry.attrs.mode), k).w(90.0))
+        .child(muted(size, k).w(80.0))
 }
 
 /// Counts and sizes of the listed folder's direct entries.
@@ -1827,7 +1882,11 @@ fn software(s: &State, k: &Kit) -> El {
         .child(
             label(
                 match (&installed, s.versions.update_available(), &s.versions.latest) {
-                    (None, _, _) => "CarryFS isn't installed on this Mac. Install it to mount CarryFS disks in Finder.".to_owned(),
+                    (None, _, _) => format!(
+                        "CarryFS isn't installed on this {}. Install it to mount CarryFS disks in {}.",
+                        if cfg!(windows) { "PC" } else { "Mac" },
+                        platform::FILE_BROWSER
+                    ),
                     (Some(_), true, Some(latest)) => format!("CarryFS {latest} is available."),
                     (Some(version), _, Some(_)) => format!("CarryFS {version} is up to date."),
                     (Some(version), _, None) => format!("CarryFS {version} is installed. Check for updates to see newer releases."),
@@ -2019,7 +2078,12 @@ fn sheet(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 ]),
             ),
             SheetKind::Recover => {
-                let option = |title: &str, detail: &str, action: &str, key: &str, rebuild: bool| {
+                let option = |title: &str,
+                              detail: &str,
+                              action: &str,
+                              key: &str,
+                              rebuild: bool,
+                              available: bool| {
                     row()
                         .w_full()
                         .gap(12.0)
@@ -2037,7 +2101,7 @@ fn sheet(s: &State, k: &Kit, layer: &mut Vec<El>) {
                         )
                         .child(
                             Button::new(action.to_owned())
-                                .disabled(busy)
+                                .disabled(busy || !available)
                                 .on_press_tx(move |s: &mut State, tx| fsck_dialog(s, tx, rebuild))
                                 .build(k)
                                 .key(key.to_owned()),
@@ -2051,16 +2115,22 @@ fn sheet(s: &State, k: &Kit, layer: &mut Vec<El>) {
                         .gap(10.0)
                         .child(option(
                             "Copy to a folder",
-                            "Files keep their permissions, hidden flags, and hard links.",
+                            if cfg!(windows) {
+                                "Files keep their read-only and hidden flags, and hard links."
+                            } else {
+                                "Files keep their permissions, hidden flags, and hard links."
+                            },
                             "Choose Folder…",
                             "recover",
                             false,
+                            true,
                         ))
                         .child(option(
                             "Rebuild as a disk image",
                             "A new, verified CarryFS image with the same files.",
                             "Choose Location…",
                             "rebuild",
+                            true,
                             true,
                         ))
                         .child(buttons(vec![cancel()])),
@@ -2070,7 +2140,12 @@ fn sheet(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 let version = version.clone();
                 (
                     format!("Install CarryFS {version}?"),
-                    "Eject all CarryFS volumes first. The package is verified before it's installed, and you'll be asked for your password once. Your disks aren't changed.".into(),
+                    if cfg!(windows) {
+                        "Eject all CarryFS volumes first. The package is verified before it's installed, and Windows asks for administrator permission unless CarryFS Manager already has it. Your disks aren't changed."
+                    } else {
+                        "Eject all CarryFS volumes first. The package is verified before it's installed, and you'll be asked for your password once. Your disks aren't changed."
+                    }
+                    .into(),
                     buttons(vec![
                         cancel(),
                         Button::new("Install")
@@ -2140,7 +2215,12 @@ fn done(s: &State, sheet: &Sheet, name: &str, k: &Kit) -> (String, String, El) {
                     .iter()
                     .flat_map(|r| r.summary.lines().map(str::to_owned)),
             );
-            if !ok {
+            let findings = plan.as_ref().is_some_and(|r| r.findings)
+                || scrub.as_ref().is_some_and(|r| r.findings);
+            let incomplete = plan.as_ref().is_some_and(ScanResult::incomplete)
+                || scrub.as_ref().is_some_and(ScanResult::incomplete)
+                || plan.is_none();
+            if findings {
                 actions.push(
                     Button::new("Recover Files…")
                         .on_press(|s: &mut State| s.ask(SheetKind::Recover))
@@ -2159,12 +2239,18 @@ fn done(s: &State, sheet: &Sheet, name: &str, k: &Kit) -> (String, String, El) {
                 }
             }
             (
-                if ok {
+                if incomplete {
+                    format!("First Aid did not complete on “{name}”.")
+                } else if ok {
                     format!("First Aid found no problems on “{name}”.")
                 } else {
                     format!("First Aid found problems on “{name}”.")
                 },
-                details.join("\n"),
+                if details.is_empty() {
+                    message.clone()
+                } else {
+                    details.join("\n")
+                },
             )
         }
         kind => {
@@ -2173,7 +2259,7 @@ fn done(s: &State, sheet: &Sheet, name: &str, k: &Kit) -> (String, String, El) {
                 && let Some(destination) = sheet.destination.clone()
             {
                 actions.push(
-                    Button::new("Show in Finder")
+                    Button::new(format!("Show in {}", platform::FILE_BROWSER))
                         .on_press(move |s: &mut State| {
                             if let Err(error) = platform::reveal(&destination) {
                                 s.apply(Err(error.to_string()));

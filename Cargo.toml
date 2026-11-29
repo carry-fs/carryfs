@@ -17,7 +17,7 @@ version = "0.2.0"
 [dependencies]
 carryfs-ondisk = { path = "ondisk", features = ["std"] }
 
-[target.'cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "macos"))'.dependencies]
 libc = "0.2"
 
 [[bin]]
@@ -60,13 +60,10 @@ debug-assertions = true
 lto = "fat"
 codegen-units = 1
 
-# fuser 0.18.0 drops macFUSE rename flags and does not dispatch FUSE_SYNCFS.
-# The fork retains upstream's syncfs and rename flags, before_destroy so
-# publication finishes before the unmount reply (cberner/fuser#757), and
-# separate name/attribute TTLs for create and readdirplus (cberner/fuser#756),
-# and a spin budget for the event loop (`Config::spin`).
-# On NetBSD it also converts the nodev mount flag, which nix lacks, and
-# retries replies the relay socket rejects with EMSGSIZE until it has room.
-# Return to upstream once these fixes are available.
+# The fork is upstream fuser master plus a spin budget for the event loop
+# (`Config::spin`) and `before_destroy`, which runs only on FUSE_DESTROY.
+# Upstream's `destroy` also runs when the session ends without one, after a
+# fuseblk mount may have released its device, so it cannot publish safely.
+# Return to upstream once it covers both.
 [patch.crates-io]
 fuser = { git = "https://github.com/carry-fs/fuser", branch = "master" }

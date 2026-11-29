@@ -6,4 +6,5 @@ mod bridge;
 mod disk;
 mod scsi;
 mod session;
+mod uas;
 mod usbfs;

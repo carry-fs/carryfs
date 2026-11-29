@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use carryfs_core::{
     Access, AttributeChange, Attributes, BlockDevice, DirectoryEntry, Error, Handle, Mode, Name,
     NewAttributes, ObjectId, ObjectKind, ROOT, RemoveKind, Replace, Timestamp, Volume,
+    windows_symlink_target,
 };
 
 use crate::waits::{Waits, Window};
@@ -451,9 +452,16 @@ impl<D: BlockDevice> CarryFs<D> {
     /// Attributes for `GetSecurityByName`; also the existence check before create.
     pub fn attributes_by_name(&self, path: &[u16]) -> Reply<u32> {
         self.with(|s| {
-            let (object, _, _) = s.locate(path)?;
+            let (object, _, _, parent) = s.locate(path)?;
             let attributes = s.known.attributes(&mut s.volume, object)?;
-            Ok(file_info(&mut s.volume, object, &attributes, last_component(path)).file_attributes)
+            Ok(file_info(
+                &mut s.volume,
+                object,
+                &attributes,
+                last_component(path),
+                parent,
+            )
+            .file_attributes)
         })
     }
 
@@ -543,7 +551,7 @@ impl<D: BlockDevice> CarryFs<D> {
         write_through: bool,
     ) -> Reply<(u64, FileInfo, Vec<u16>)> {
         self.with(|s| {
-            let (object, kind, normalized) = s.locate(path)?;
+            let (object, kind, normalized, _) = s.locate(path)?;
             // WinFsp has already checked the granted access and sharing.
             let access = if kind == ObjectKind::File && write && !self.read_only {
                 Access::ReadWrite
@@ -967,7 +975,13 @@ impl<D: BlockDevice> CarryFs<D> {
                         if text.is_none()
                             && !add(
                                 &utf16("."),
-                                &file_info(&mut s.volume, object, &attributes, &[]),
+                                &file_info(
+                                    &mut s.volume,
+                                    object,
+                                    &attributes,
+                                    &[],
+                                    attributes.parent,
+                                ),
                             )
                         {
                             return Ok(false);
@@ -975,7 +989,13 @@ impl<D: BlockDevice> CarryFs<D> {
                         let parent = s.known.attributes(&mut s.volume, attributes.parent)?;
                         if !add(
                             &utf16(".."),
-                            &file_info(&mut s.volume, attributes.parent, &parent, &[]),
+                            &file_info(
+                                &mut s.volume,
+                                attributes.parent,
+                                &parent,
+                                &[],
+                                parent.parent,
+                            ),
                         ) {
                             return Ok(false);
                         }
@@ -1009,7 +1029,7 @@ impl<D: BlockDevice> CarryFs<D> {
                 push_alias(&mut name, &entry.name)?;
                 if !add(
                     &name,
-                    &file_info(&mut s.volume, entry.object, &child, &name),
+                    &file_info(&mut s.volume, entry.object, &child, &name, object),
                 ) {
                     break false;
                 }
@@ -1047,7 +1067,7 @@ impl<D: BlockDevice> CarryFs<D> {
     /// ask about is a directory or a link.
     pub fn reparse_by_name(&self, path: &[u16]) -> Reply<Vec<u8>> {
         self.with(|s| {
-            let (object, _, _) = s.locate(path)?;
+            let (object, _, _, _) = s.locate(path)?;
             reparse_data(&mut s.volume, object)
         })
     }
@@ -1093,6 +1113,11 @@ impl<D: BlockDevice> CarryFs<D> {
             ))
         })
     }
+
+    /// The volume's label, or its UUID-derived name when it has none.
+    pub fn volume_name(&self) -> Reply<String> {
+        self.with(|s| Ok(s.volume.info().map_err(|e| status(&e))?.name()))
+    }
 }
 
 impl<D: BlockDevice> State<D> {
@@ -1135,6 +1160,22 @@ impl<D: BlockDevice> State<D> {
     fn info(&mut self, context: u64) -> Reply<FileInfo> {
         let object = self.object(context)?;
         let attributes = self.known.attributes(&mut self.volume, object)?;
+        let parent = if attributes.kind == ObjectKind::Symlink
+            && attributes.directory_link.is_none()
+            && attributes.links > 1
+        {
+            let prefix = self
+                .open
+                .get(&context)
+                .and_then(|open| open.path.as_deref())
+                .and_then(split)
+                .map(|(prefix, _)| prefix.to_vec());
+            prefix
+                .and_then(|prefix| self.directory(&prefix).ok())
+                .map_or(attributes.parent, |(parent, _)| parent)
+        } else {
+            attributes.parent
+        };
         // After cleanup the context has no path; the name rule then waits for
         // the next lookup by name.
         let path = self
@@ -1147,14 +1188,15 @@ impl<D: BlockDevice> State<D> {
             object,
             &attributes,
             last_component(path),
+            parent,
         ))
     }
 
     /// Resolve a path as `resolve_entry` does, but through `directory`, so
     /// the entries of one directory share the walk to it.
-    fn locate(&mut self, path: &[u16]) -> Reply<(ObjectId, ObjectKind, Vec<u16>)> {
+    fn locate(&mut self, path: &[u16]) -> Reply<(ObjectId, ObjectKind, Vec<u16>, ObjectId)> {
         let Some((prefix, last)) = split(path) else {
-            return Ok((ROOT, ObjectKind::Directory, Vec::new()));
+            return Ok((ROOT, ObjectKind::Directory, Vec::new(), ROOT));
         };
         let name = component(last)?;
         let (parent, mut normalized) = self.directory(prefix)?;
@@ -1164,7 +1206,7 @@ impl<D: BlockDevice> State<D> {
             Err(e) => return Err(status(&e)),
         };
         push_component(&mut normalized, &entry.name)?;
-        Ok((entry.object, entry.kind, normalized))
+        Ok((entry.object, entry.kind, normalized, parent))
     }
 
     /// The directory at `prefix` and its stored spelling, remembered for the
@@ -1572,122 +1614,20 @@ fn push_alias(units: &mut Vec<u16>, name: &Name) -> Reply<()> {
     Ok(())
 }
 
-const ESCAPE: char = '\u{E000}';
-const RESERVED_PREFIX: char = '\u{E001}';
-
-/// Characters Windows forbids, in Services for Macintosh order. Each shows as
-/// U+F020 plus its index, the stand-ins Samba and the macOS SMB client also
-/// use, so copies made on Windows can regain the original name there. Space
-/// and period are forbidden only at the end of a name.
-const SFM_ORIGINALS: &str = "\"*:<>?\\| .";
-const SFM_FIRST: u32 = 0xF020;
-
-fn sfm(character: char) -> Option<char> {
-    let index = u32::try_from(SFM_ORIGINALS.find(character)?).ok()?;
-    char::from_u32(SFM_FIRST + index)
-}
-
-fn from_sfm(character: char) -> Option<char> {
-    let index = u32::from(character).checked_sub(SFM_FIRST)?;
-    SFM_ORIGINALS.chars().nth(usize::try_from(index).ok()?)
-}
-
-fn fullwidth(character: char) -> Reply<char> {
-    char::from_u32(u32::from(character) + 0xFEE0).ok_or(STATUS_FILE_CORRUPT_ERROR)
-}
-
-/// The reserved device name that `text` spells with a fullwidth first character.
-fn device_name(text: &str) -> Option<Name> {
-    let mut characters = text.chars();
-    let first = characters
-        .next()
-        .filter(|character| ('\u{FF01}'..='\u{FF5E}').contains(character))?;
-    let ascii = char::from_u32(u32::from(first) - 0xFEE0)?;
-    Name::parse(&format!("{ascii}{}", characters.as_str()))
-        .ok()
-        .filter(Name::is_windows_device_name)
-}
-
-/// Encode a stored name into a Windows-safe, directly reversible component.
+/// A stored name in its reversible Windows spelling (FORMAT.md section 7).
 fn alias(name: &Name) -> Reply<String> {
-    let text = std::str::from_utf8(name.stored()).map_err(|_| STATUS_FILE_CORRUPT_ERROR)?;
-    encode(text, name.is_windows_device_name())
-}
-
-/// `alias` over text that may not be NFC yet, so decoding can compare a
-/// caller's decomposed spelling with its own encoding.
-fn encode(text: &str, reserved: bool) -> Reply<String> {
-    let mut output = String::with_capacity(text.len());
-    if reserved
-        && !text
-            .chars()
-            .next()
-            .is_some_and(|character| character.is_ascii())
-    {
-        output.push(RESERVED_PREFIX);
-    }
-    for (index, character) in text.char_indices() {
-        let last = index + character.len_utf8() == text.len();
-        if index == 0 && reserved && character.is_ascii() {
-            output.push(fullwidth(character)?);
-        } else if let Some(substitute) =
-            sfm(character).filter(|_| last || !matches!(character, ' ' | '.'))
-        {
-            output.push(substitute);
-        } else {
-            if matches!(character, ESCAPE | RESERVED_PREFIX)
-                || from_sfm(character).is_some()
-                || (index == 0 && device_name(text).is_some())
-            {
-                output.push(ESCAPE);
-            }
-            output.push(character);
-        }
-    }
-    debug_assert!(output.encode_utf16().count() <= 255);
-    Ok(output)
+    name.windows_alias().map_err(|error| status(&error))
 }
 
 /// Decode a Windows-visible component before the core's indexed lookup. Only
 /// the spelling `alias` produces is accepted, so raw forbidden spellings such
 /// as `what?` or `CON` are invalid.
 fn decode_alias(text: &str) -> Reply<Name> {
-    let mut output = String::with_capacity(text.len());
-    let mut characters = text.chars();
-    if text.starts_with(RESERVED_PREFIX) {
-        characters.next();
-    }
-    while let Some(character) = characters.next() {
-        output.push(match character {
-            ESCAPE => characters.next().ok_or(STATUS_OBJECT_NAME_INVALID)?,
-            _ => from_sfm(character).unwrap_or(character),
-        });
-    }
-    // Checked first: the fullwidth spelling of a 255-byte device name is too
-    // long to parse as a literal name.
-    if let Some(device) = device_name(&output)
-        && alias(&device)? == text
-    {
-        return Ok(device);
-    }
-    // Compare before NFC normalization: a decomposed spelling is canonical
-    // input for the name it normalizes to.
-    let name = Name::parse(&output).map_err(|error| status(&error))?;
-    if encode(&output, name.is_windows_device_name())? != text {
-        return Err(STATUS_OBJECT_NAME_INVALID);
-    }
-    Ok(name)
+    Name::from_windows_alias(text).map_err(|error| status(&error))
 }
 
 fn alias_target(target: &str) -> Reply<String> {
-    target
-        .split('/')
-        .map(|part| match part {
-            "" | "." | ".." => Ok(part.to_owned()),
-            _ => alias(&Name::parse(part).map_err(|error| status(&error))?),
-        })
-        .collect::<Reply<Vec<_>>>()
-        .map(|parts| parts.join("\\"))
+    windows_symlink_target(target).map_err(|error| status(&error))
 }
 
 fn decode_target(target: &str) -> Reply<String> {
@@ -1757,6 +1697,7 @@ fn file_info<D: BlockDevice>(
     object: ObjectId,
     attributes: &Attributes,
     name: &[u16],
+    parent: ObjectId,
 ) -> FileInfo {
     let (mut file_attributes, reparse_tag) = match attributes.kind {
         ObjectKind::File => (0, 0),
@@ -1764,7 +1705,7 @@ fn file_info<D: BlockDevice>(
         ObjectKind::Symlink
             if attributes
                 .directory_link
-                .unwrap_or_else(|| targets_directory(volume, object, attributes.parent)) =>
+                .unwrap_or_else(|| targets_directory(volume, object, parent)) =>
         {
             (
                 FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY,
@@ -1802,8 +1743,7 @@ fn file_info<D: BlockDevice>(
 /// Windows keeps file and directory links apart; a link Windows made records
 /// which in `directory_link`, whatever its target, and for the rest the target
 /// decides, as in WinFsp's FUSE layer. A target that leaves the volume, passes through
-/// another link, or does not exist is a file link. A symlink with several
-/// names resolves from its parent hint, the directory of its newest name.
+/// another link, or does not exist is a file link.
 fn targets_directory<D: BlockDevice>(
     volume: &mut Volume<D>,
     link: ObjectId,
@@ -2443,6 +2383,49 @@ mod tests {
             ("\\gone", FILE_ATTRIBUTE_REPARSE_POINT),
         ] {
             assert_eq!(fs.attributes_by_name(&w(link)), Ok(attributes), "{link}");
+        }
+    }
+
+    #[test]
+    fn hard_linked_relative_symlinks_resolve_from_each_name() {
+        let (_image, fs) = mount("relative-link-aliases");
+        make(&fs, "\\a", true);
+        make(&fs, "\\b", true);
+        make(&fs, "\\a\\target", true);
+        make(&fs, "\\b\\target", false);
+        fs.with(|s| {
+            let a = s.volume.lookup(ROOT, &Name::parse("a").unwrap()).unwrap();
+            let b = s.volume.lookup(ROOT, &Name::parse("b").unwrap()).unwrap();
+            let link = s
+                .volume
+                .create_symlink(a, Name::parse("link").unwrap(), b"target")
+                .unwrap();
+            s.volume
+                .link(link, b, Name::parse("link").unwrap())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        for (directory, expected) in [("a", FILE_ATTRIBUTE_DIRECTORY), ("b", 0)] {
+            let expected = expected | FILE_ATTRIBUTE_REPARSE_POINT;
+            let dir = w(&format!("\\{directory}"));
+            let path = w(&format!("\\{directory}\\link"));
+            assert_eq!(fs.attributes_by_name(&path), Ok(expected));
+            let (link, info, _) = fs.open(&path, false, false).unwrap();
+            assert_eq!(info.file_attributes, expected);
+            fs.close(link);
+            let (handle, _, _) = fs.open(&dir, false, false).unwrap();
+            let mut listed = None;
+            fs.read_directory(handle, None, |name, info| {
+                if name == w("link") {
+                    listed = Some(info.file_attributes);
+                }
+                true
+            })
+            .unwrap();
+            fs.close(handle);
+            assert_eq!(listed, Some(expected));
         }
     }
 

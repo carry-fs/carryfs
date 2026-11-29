@@ -1,40 +1,127 @@
 //! JNI entry points for `com.carryfs.android.Native`. Errors are thrown as
 //! `FileNotFoundException` for a missing object and `IOException` otherwise.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::ptr::null_mut;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use carryfs_core::Error;
+use carryfs_core::{Error, Name};
 use jni::JNIEnv;
-use jni::objects::{JByteArray, JClass, JString};
+use jni::objects::{JByteArray, JClass, JString, JThrowable, JValue};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jlongArray, jstring};
 
-use crate::disk::ImageFile;
+use crate::disk::{ImageFile, SharedDisk};
 use crate::scsi::Disk;
 use crate::session::{Entry, Session};
-use crate::usbfs::Usbfs;
+use crate::uas::{self, Uas};
+use crate::usbfs::{self, Usbfs};
 
-// The maintenance thread starts with the session. It waits for this
-// initializer to finish before its first lock, and sleeps before that anyway.
-static SESSION: LazyLock<Mutex<Session>> = LazyLock::new(|| {
-    thread::spawn(|| {
-        loop {
-            thread::sleep(Duration::from_secs(1));
-            for error in session().maintain() {
-                log(&format!("publishing changes failed: {error}"));
-            }
+type Drive = Arc<Mutex<Session>>;
+
+#[derive(Default)]
+struct Registry {
+    drives: BTreeMap<i64, Drive>,
+    volumes: BTreeMap<i64, i64>,
+}
+
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
+
+fn mount(drive: i64, disk: SharedDisk) -> Result<Vec<i64>, Error> {
+    let session = Drive::default();
+    {
+        let mut registry = REGISTRY.lock().map_err(|_| Error::Faulted)?;
+        if registry.drives.contains_key(&drive) {
+            return Err(Error::Busy);
         }
-    });
-    Mutex::default()
-});
+        registry.drives.insert(drive, session.clone());
+    }
+    let mut state = session.lock().map_err(|_| Error::Faulted)?;
+    let mounted = state.mount(drive, disk);
+    let mut registry = REGISTRY.lock().map_err(|_| Error::Faulted)?;
+    if !registry
+        .drives
+        .get(&drive)
+        .is_some_and(|current| Arc::ptr_eq(current, &session))
+    {
+        return Err(Error::Ejected);
+    }
+    match mounted {
+        Ok(volumes) if !volumes.is_empty() => {
+            registry
+                .volumes
+                .extend(volumes.iter().map(|&id| (id, drive)));
+            let weak = Arc::downgrade(&session);
+            thread::spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_secs(1));
+                    let Some(session) = weak.upgrade() else {
+                        return;
+                    };
+                    let Ok(mut state) = session.lock() else {
+                        return;
+                    };
+                    for error in state.maintain() {
+                        log(&format!("publishing changes failed: {error}"));
+                    }
+                }
+            });
+            Ok(volumes)
+        }
+        other => {
+            registry.drives.remove(&drive);
+            other
+        }
+    }
+}
 
-fn session() -> MutexGuard<'static, Session> {
-    // A panic in an entry point aborts the app, so only a panicking
-    // maintenance step could poison the lock; failing loudly then is right.
-    SESSION.lock().expect("session lock poisoned")
+fn with_volume<T>(
+    volume: i64,
+    op: impl FnOnce(&mut Session) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let session = {
+        let registry = REGISTRY.lock().map_err(|_| Error::Faulted)?;
+        registry
+            .volumes
+            .get(&volume)
+            .and_then(|drive| registry.drives.get(drive))
+            .cloned()
+            .ok_or(Error::Ejected)?
+    };
+    let mut state = session.lock().map_err(|_| Error::Faulted)?;
+    op(&mut state)
+}
+
+fn release(drive: i64, eject: bool) -> Result<(), Error> {
+    let session = REGISTRY
+        .lock()
+        .map_err(|_| Error::Faulted)?
+        .drives
+        .get(&drive)
+        .cloned();
+    let Some(session) = session else {
+        return Ok(());
+    };
+    let mut state = session.lock().map_err(|_| Error::Faulted)?;
+    // A failed eject keeps the drive mounted until it is ejected or unplugged.
+    if eject {
+        state.eject(drive)?;
+    } else {
+        state.detach(drive);
+    }
+    let mut registry = REGISTRY.lock().map_err(|_| Error::Faulted)?;
+    if registry
+        .drives
+        .get(&drive)
+        .is_some_and(|current| Arc::ptr_eq(current, &session))
+    {
+        registry.drives.remove(&drive);
+        registry.volumes.retain(|_, key| *key != drive);
+    }
+    Ok(())
 }
 
 enum Failure {
@@ -67,6 +154,25 @@ fn call<'local, T>(
         Err(failure) => {
             // A JNI failure usually has its Java exception pending already.
             if !env.exception_check().unwrap_or(true) {
+                if let Failure::Core(error @ (Error::NoSpace | Error::ReadOnly)) = &failure {
+                    let errno = if matches!(error, Error::NoSpace) {
+                        libc::ENOSPC
+                    } else {
+                        libc::EROFS
+                    };
+                    let thrown = (|| -> jni::errors::Result<()> {
+                        let message = env.new_string(error.to_string())?;
+                        let exception = env.new_object(
+                            "com/carryfs/android/NativeIoException",
+                            "(Ljava/lang/String;I)V",
+                            &[JValue::Object(message.as_ref()), JValue::Int(errno)],
+                        )?;
+                        env.throw(JThrowable::from(exception))
+                    })();
+                    if thrown.is_ok() || env.exception_check().unwrap_or(true) {
+                        return fallback;
+                    }
+                }
                 let (class, message) = match failure {
                     Failure::Core(Error::NotFound) => (
                         "java/io/FileNotFoundException",
@@ -111,7 +217,7 @@ fn encode(entries: &[Entry]) -> Vec<u8> {
 }
 
 #[cfg(target_os = "android")]
-fn log(message: &str) {
+pub(crate) fn log(message: &str) {
     use std::ffi::{CString, c_char, c_int};
     #[link(name = "log")]
     unsafe extern "C" {
@@ -124,7 +230,7 @@ fn log(message: &str) {
 }
 
 #[cfg(not(target_os = "android"))]
-fn log(message: &str) {
+pub(crate) fn log(message: &str) {
     eprintln!("carryfs: {message}");
 }
 
@@ -137,20 +243,61 @@ pub extern "system" fn Java_com_carryfs_android_Native_mountUsb<'local>(
     interface: jint,
     endpoint_in: jint,
     endpoint_out: jint,
+    uas: jboolean,
+    descriptors: JByteArray<'local>,
 ) -> jlongArray {
     call(&mut env, null_mut(), |env| {
-        let usb = Usbfs::new(
-            fd,
-            small(interface, "USB interface is out of range")?,
-            small(endpoint_in, "USB endpoint is out of range")?,
-            small(endpoint_out, "USB endpoint is out of range")?,
-        );
-        let disk = Disk::open(usb).map_err(|source| Error::Io {
+        let interface = small(interface, "USB interface is out of range")?;
+        let open_error = |source| Error::Io {
             operation: "open USB disk",
             source,
-        })?;
-        let volumes = session().mount(drive, Arc::new(Mutex::new(disk)))?;
+        };
+        let pipes = if uas != 0 {
+            uas::find_pipes(&env.convert_byte_array(&descriptors)?, interface)
+        } else {
+            None
+        };
+        let queued = pipes.map(|pipes| -> std::io::Result<SharedDisk> {
+            let mut disk = Disk::start(Uas::open(fd, interface, pipes)?)?;
+            disk.allow_large_transfers();
+            Ok(Arc::new(Mutex::new(disk)))
+        });
+        let disk: SharedDisk = match queued {
+            Some(Ok(disk)) => disk,
+            other => {
+                if let Some(Err(error)) = other {
+                    log(&format!("UAS failed, using Bulk-Only Transport: {error}"));
+                    usbfs::set_interface(fd, interface, 0).map_err(open_error)?;
+                }
+                let usb = Usbfs::new(
+                    fd,
+                    u16::from(interface),
+                    small(endpoint_in, "USB endpoint is out of range")?,
+                    small(endpoint_out, "USB endpoint is out of range")?,
+                );
+                let mut disk = Disk::open(usb).map_err(open_error)?;
+                if uas != 0 {
+                    disk.allow_large_transfers();
+                }
+                Arc::new(Mutex::new(disk))
+            }
+        };
+        let volumes = mount(drive, disk)?;
         long_array(env, &volumes)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_carryfs_android_Native_resetUsb<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    fd: jint,
+) {
+    call(&mut env, (), |_| {
+        Ok(usbfs::reset_device(fd).map_err(|source| Error::Io {
+            operation: "reset USB drive",
+            source,
+        })?)
     })
 }
 
@@ -170,8 +317,30 @@ pub extern "system" fn Java_com_carryfs_android_Native_mountImage<'local>(
             .open(path)
             .map_err(io("open disk image"))?;
         let image = ImageFile::new(file).map_err(io("inspect disk image"))?;
-        let volumes = session().mount(drive, Arc::new(Mutex::new(image)))?;
+        let volumes = mount(drive, Arc::new(Mutex::new(image)))?;
         long_array(env, &volumes)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_carryfs_android_Native_takeMountWarning<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    drive: jlong,
+) -> jstring {
+    call(&mut env, null_mut(), |env| {
+        let session = REGISTRY
+            .lock()
+            .map_err(|_| Error::Faulted)?
+            .drives
+            .get(&drive)
+            .cloned()
+            .ok_or(Error::Ejected)?;
+        let warning = session
+            .lock()
+            .map_err(|_| Error::Faulted)?
+            .take_mount_warning(drive);
+        Ok(env.new_string(warning)?.into_raw())
     })
 }
 
@@ -181,7 +350,7 @@ pub extern "system" fn Java_com_carryfs_android_Native_eject<'local>(
     _: JClass<'local>,
     drive: jlong,
 ) {
-    call(&mut env, (), |_| Ok(session().eject(drive)?));
+    call(&mut env, (), |_| Ok(release(drive, true)?));
 }
 
 #[unsafe(no_mangle)]
@@ -190,7 +359,7 @@ pub extern "system" fn Java_com_carryfs_android_Native_detach<'local>(
     _: JClass<'local>,
     drive: jlong,
 ) {
-    session().detach(drive);
+    let _ = release(drive, false);
 }
 
 #[unsafe(no_mangle)]
@@ -200,7 +369,7 @@ pub extern "system" fn Java_com_carryfs_android_Native_label<'local>(
     volume: jlong,
 ) -> jstring {
     call(&mut env, null_mut(), |env| {
-        let label = session().label(volume)?;
+        let label = with_volume(volume, |session| session.label(volume))?;
         Ok(env.new_string(label)?.into_raw())
     })
 }
@@ -212,7 +381,7 @@ pub extern "system" fn Java_com_carryfs_android_Native_space<'local>(
     volume: jlong,
 ) -> jlongArray {
     call(&mut env, null_mut(), |env| {
-        let (available, total) = session().space(volume)?;
+        let (available, total) = with_volume(volume, |session| session.space(volume))?;
         long_array(env, &[available as i64, total as i64])
     })
 }
@@ -223,7 +392,9 @@ pub extern "system" fn Java_com_carryfs_android_Native_readOnly<'local>(
     _: JClass<'local>,
     volume: jlong,
 ) -> jboolean {
-    call(&mut env, 1, |_| Ok(session().read_only(volume)?.into()))
+    call(&mut env, 1, |_| {
+        Ok(with_volume(volume, |session| session.read_only(volume))?.into())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -232,7 +403,9 @@ pub extern "system" fn Java_com_carryfs_android_Native_needsUpgrade<'local>(
     _: JClass<'local>,
     volume: jlong,
 ) -> jboolean {
-    call(&mut env, 0, |_| Ok(session().needs_upgrade(volume)?.into()))
+    call(&mut env, 0, |_| {
+        Ok(with_volume(volume, |session| session.needs_upgrade(volume))?.into())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -241,19 +414,33 @@ pub extern "system" fn Java_com_carryfs_android_Native_upgrade<'local>(
     _: JClass<'local>,
     volume: jlong,
 ) {
-    call(&mut env, (), |_| Ok(session().upgrade(volume)?));
+    call(&mut env, (), |_| {
+        Ok(with_volume(volume, |session| session.upgrade(volume))?)
+    });
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_carryfs_android_Native_list<'local>(
+pub extern "system" fn Java_com_carryfs_android_Native_listPage<'local>(
     mut env: JNIEnv<'local>,
     _: JClass<'local>,
     volume: jlong,
     directory: jlong,
+    after: JString<'local>,
 ) -> jbyteArray {
     call(&mut env, null_mut(), |env| {
-        let entries = session().list(volume, directory)?;
-        Ok(env.byte_array_from_slice(&encode(&entries))?.into_raw())
+        let after: String = env.get_string(&after)?.into();
+        let after = (!after.is_empty())
+            .then(|| Name::parse(&after))
+            .transpose()?;
+        let (entries, next) = with_volume(volume, |session| {
+            session.list_page(volume, directory, after)
+        })?;
+        let name = next.as_ref().map_or(&[][..], Name::stored);
+        let mut page = Vec::new();
+        page.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        page.extend_from_slice(name);
+        page.extend_from_slice(&encode(&entries));
+        Ok(env.byte_array_from_slice(&page)?.into_raw())
     })
 }
 
@@ -265,8 +452,20 @@ pub extern "system" fn Java_com_carryfs_android_Native_stat<'local>(
     id: jlong,
 ) -> jbyteArray {
     call(&mut env, null_mut(), |env| {
-        let entry = session().stat(volume, id)?;
+        let entry = with_volume(volume, |session| session.stat(volume, id))?;
         Ok(env.byte_array_from_slice(&encode(&[entry]))?.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_carryfs_android_Native_parent<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    volume: jlong,
+    id: jlong,
+) -> jlong {
+    call(&mut env, 0, |_| {
+        Ok(with_volume(volume, |session| session.parent(volume, id))?)
     })
 }
 
@@ -281,7 +480,9 @@ pub extern "system" fn Java_com_carryfs_android_Native_create<'local>(
 ) -> jlong {
     call(&mut env, 0, |env| {
         let name: String = env.get_string(&name)?.into();
-        Ok(session().create(volume, parent, &name, directory != 0)?)
+        Ok(with_volume(volume, |session| {
+            session.create(volume, parent, &name, directory != 0)
+        })?)
     })
 }
 
@@ -295,7 +496,9 @@ pub extern "system" fn Java_com_carryfs_android_Native_rename<'local>(
 ) {
     call(&mut env, (), |env| {
         let name: String = env.get_string(&name)?.into();
-        Ok(session().rename(volume, id, &name)?)
+        Ok(with_volume(volume, |session| {
+            session.rename(volume, id, &name)
+        })?)
     });
 }
 
@@ -309,7 +512,9 @@ pub extern "system" fn Java_com_carryfs_android_Native_move<'local>(
     to: jlong,
 ) {
     call(&mut env, (), |_| {
-        Ok(session().move_to(volume, id, from, to)?)
+        Ok(with_volume(volume, |session| {
+            session.move_to(volume, id, from, to)
+        })?)
     });
 }
 
@@ -319,8 +524,10 @@ pub extern "system" fn Java_com_carryfs_android_Native_delete<'local>(
     _: JClass<'local>,
     volume: jlong,
     id: jlong,
-) {
-    call(&mut env, (), |_| Ok(session().delete(volume, id)?));
+) -> jlong {
+    call(&mut env, 0, |_| {
+        Ok(with_volume(volume, |session| session.delete(volume, id))?)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -333,8 +540,15 @@ pub extern "system" fn Java_com_carryfs_android_Native_open<'local>(
     truncate: jboolean,
 ) -> jlong {
     call(&mut env, 0, |_| {
-        Ok(session().open(volume, id, write != 0, truncate != 0)?)
+        Ok(with_volume(volume, |session| {
+            session.open(volume, id, write != 0, truncate != 0)
+        })?)
     })
+}
+
+const PROXY_CHUNK: usize = 128 * 1024;
+thread_local! {
+    static PROXY_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[unsafe(no_mangle)]
@@ -349,11 +563,33 @@ pub extern "system" fn Java_com_carryfs_android_Native_read<'local>(
 ) -> jint {
     call(&mut env, -1, |env| {
         let offset = u64::try_from(offset).map_err(|_| Error::InvalidInput("negative offset"))?;
-        let mut bytes = vec![0; small::<usize>(size, "negative size")?];
-        let read = session().read(volume, file, offset, &mut bytes)?;
-        let signed: Vec<i8> = bytes[..read].iter().map(|&byte| byte as i8).collect();
-        env.set_byte_array_region(&buffer, 0, &signed)?;
-        Ok(read as jint)
+        let size = small::<usize>(size, "negative size")?;
+        if size > env.get_array_length(&buffer)? as usize {
+            return Err(Error::InvalidInput("size is larger than the buffer").into());
+        }
+        PROXY_BUFFER.with(|scratch| {
+            let mut bytes = scratch.borrow_mut();
+            bytes.resize(size.min(PROXY_CHUNK), 0);
+            let mut done = 0;
+            while done < size {
+                let count = (size - done).min(bytes.len());
+                let at = offset
+                    .checked_add(done as u64)
+                    .ok_or(Error::InvalidInput("offset overflow"))?;
+                let read = with_volume(volume, |session| {
+                    session.read(volume, file, at, &mut bytes[..count])
+                })?;
+                // SAFETY: signed and unsigned bytes have the same layout and every bit pattern is valid.
+                let signed =
+                    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<i8>(), read) };
+                env.set_byte_array_region(&buffer, done as jint, signed)?;
+                done += read;
+                if read < count {
+                    break;
+                }
+            }
+            Ok(done as jint)
+        })
     })
 }
 
@@ -370,11 +606,29 @@ pub extern "system" fn Java_com_carryfs_android_Native_write<'local>(
     call(&mut env, (), |env| {
         let offset = u64::try_from(offset).map_err(|_| Error::InvalidInput("negative offset"))?;
         let size = small::<usize>(size, "negative size")?;
-        let bytes = env.convert_byte_array(&buffer)?;
-        let data = bytes
-            .get(..size)
-            .ok_or(Error::InvalidInput("size is larger than the buffer"))?;
-        Ok(session().write(volume, file, offset, data)?)
+        if size > env.get_array_length(&buffer)? as usize {
+            return Err(Error::InvalidInput("size is larger than the buffer").into());
+        }
+        PROXY_BUFFER.with(|scratch| {
+            let mut bytes = scratch.borrow_mut();
+            bytes.resize(size.min(PROXY_CHUNK), 0);
+            let mut done = 0;
+            while done < size {
+                let count = (size - done).min(bytes.len());
+                let data = &mut bytes[..count];
+                // SAFETY: the cast borrows the same initialized bytes exclusively for JNI.
+                let signed = unsafe {
+                    std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<i8>(), count)
+                };
+                env.get_byte_array_region(&buffer, done as jint, signed)?;
+                let at = offset
+                    .checked_add(done as u64)
+                    .ok_or(Error::InvalidInput("offset overflow"))?;
+                with_volume(volume, |session| session.write(volume, file, at, data))?;
+                done += count;
+            }
+            Ok(())
+        })
     });
 }
 
@@ -385,7 +639,9 @@ pub extern "system" fn Java_com_carryfs_android_Native_size<'local>(
     volume: jlong,
     file: jlong,
 ) -> jlong {
-    call(&mut env, -1, |_| Ok(session().size(volume, file)? as jlong))
+    call(&mut env, -1, |_| {
+        Ok(with_volume(volume, |session| session.size(volume, file))? as jlong)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -394,7 +650,9 @@ pub extern "system" fn Java_com_carryfs_android_Native_sync<'local>(
     _: JClass<'local>,
     volume: jlong,
 ) {
-    call(&mut env, (), |_| Ok(session().sync(volume)?));
+    call(&mut env, (), |_| {
+        Ok(with_volume(volume, |session| session.sync(volume))?)
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -404,5 +662,81 @@ pub extern "system" fn Java_com_carryfs_android_Native_close<'local>(
     volume: jlong,
     file: jlong,
 ) {
-    call(&mut env, (), |_| Ok(session().close(volume, file)?));
+    call(&mut env, (), |_| {
+        match with_volume(volume, |session| session.close(volume, file)) {
+            Ok(()) | Err(Error::Ejected) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::tests::{MIB, format, usb_disk};
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_busy_drive_does_not_block_another_drive() {
+        let mount_image = |key| {
+            let disk = usb_disk(300 * MIB);
+            format(&disk, 0, 300 * MIB);
+            mount(key, disk).unwrap()[0]
+        };
+        let first = mount_image(1);
+        let second = mount_image(2);
+        let (busy, started) = mpsc::channel();
+        let (release_first, unblock) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            with_volume(first, |_| {
+                busy.send(()).unwrap();
+                unblock.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (sender, ready) = mpsc::channel();
+        let other = thread::spawn(move || {
+            sender
+                .send(with_volume(second, |session| session.label(second)))
+                .unwrap();
+        });
+        let result = ready.recv_timeout(Duration::from_secs(2));
+        release_first.send(()).unwrap();
+        worker.join().unwrap();
+        other.join().unwrap();
+        assert!(result.unwrap().is_ok());
+        release(1, false).unwrap();
+        release(2, false).unwrap();
+    }
+
+    #[test]
+    fn failed_eject_keeps_the_drive_until_it_is_detached() {
+        let usb = crate::scsi::fake::FakeUsb::new(512, 300 * MIB);
+        let media = usb.media.clone();
+        let disk: SharedDisk = Arc::new(Mutex::new(Disk::open(usb).unwrap()));
+        format(&disk, 0, 300 * MIB);
+        let drive = 3;
+        let volume = mount(drive, disk.clone()).unwrap()[0];
+        with_volume(volume, |session| {
+            session.create(volume, 1, "pending", false)
+        })
+        .unwrap();
+
+        media.lock().unwrap().fail_flush = true;
+        assert!(matches!(release(drive, true), Err(Error::Io { .. })));
+        assert!(matches!(mount(drive, disk.clone()), Err(Error::Busy)));
+        // Still registered, though the rejected flush faulted the volume.
+        assert!(with_volume(volume, |_| Ok(())).is_ok());
+
+        release(drive, false).unwrap();
+        media.lock().unwrap().fail_flush = false;
+        assert_eq!(mount(drive, disk).unwrap().len(), 1);
+        assert!(matches!(
+            with_volume(volume, |session| session.label(volume)),
+            Err(Error::Ejected)
+        ));
+        release(drive, false).unwrap();
+    }
 }

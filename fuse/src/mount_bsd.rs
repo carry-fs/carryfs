@@ -95,21 +95,26 @@ pub fn helper(args: &[OsString]) -> Result<()> {
 
 /// Serve a BSD disk until unmount, publishing before replying to DESTROY.
 pub fn serve(device: &Path, directory: &Path, text: &str) -> Result<()> {
-    let options = parse_options(text, default_owner())?;
+    let mut options = parse_options(text, default_owner())?;
     let signals = signals::block()?;
     let mode = if options.read_only {
         MountMode::ReadOnly
     } else {
         MountMode::ReadWrite
     };
-    let mut volume = Volume::open(Disk::open(device, mode)?)?;
+    let mut volume = match Volume::open(Disk::open(device, mode)?) {
+        // A volume CarryFS 0.1.0 formatted mounts read-only until upgraded.
+        Err(carryfs_core::Error::NeedsUpgrade) => {
+            options.read_only = true;
+            Volume::open(Disk::open(device, MountMode::ReadOnly)?)?
+        }
+        volume => volume?,
+    };
     #[cfg(target_os = "netbsd")]
     let root_mode = volume.attributes(carryfs_core::ROOT)?.mode.bits();
-    // libperfuse can omit FSYNCDIR after creation. NetBSD publishes every
-    // mutation synchronously so directory fsync still guarantees durability.
     if options.read_only {
         volume.enable_readonly_metadata_cache()?;
-    } else if !cfg!(target_os = "netbsd") && !options.sync {
+    } else if !options.sync {
         volume.set_deferred_checkpoints(true)?;
     }
     let (mut fs, _) = CarryFs::new(volume, options.owner, options.strict);

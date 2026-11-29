@@ -287,7 +287,7 @@ fn create_object(
     let mut key = KVec::with_capacity(9 + folded.len(), GFP_KERNEL)?;
     key.extend_from_slice(&tree::prefix(parent, tree::ENTRY), GFP_KERNEL)?;
     key.extend_from_slice(&folded, GFP_KERNEL)?;
-    let object = mutate(sb, |state, disk| {
+    let (object, record) = mutate(sb, |state, disk| {
         if dentry.is_some() && read_entry(sb, state, &key)?.is_some() {
             return Err(EEXIST);
         }
@@ -320,12 +320,18 @@ fn create_object(
         } else {
             orphan(sb, state, disk, object, time)?;
         }
-        Ok(object)
+        Ok((object, record))
     })?;
     if dentry.is_some() {
-        changed(dir);
+        dir.bump_version();
+        crate::dir::insert(dir, &folded, &stored, kind, object);
     }
-    inode::get(sb, object)
+    let inode = inode::get_new(sb, object, &record)?;
+    if kind == DIRECTORY {
+        // SAFETY: `get_new` returned a referenced inode.
+        crate::dir::start(unsafe { Inode::from_raw(inode) });
+    }
+    Ok(inode)
 }
 
 unsafe extern "C" fn tmpfile(

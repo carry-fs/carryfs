@@ -168,6 +168,8 @@ struct Step {
 /// Draft pages, tree roots, and allocations of the open transaction.
 pub(crate) struct Txn {
     pub(crate) drafts: KVec<Draft>,
+    /// Drafts no longer live, so `live_drafts` needs no scan.
+    dropped: usize,
     roots: [Link; 3],
     /// Committed metadata pages drafts replaced; commit returns them to the
     /// workspace list.
@@ -208,6 +210,7 @@ impl Txn {
     pub(crate) fn new(root: &format::Root, hint: u64) -> Result<Self> {
         Ok(Self {
             drafts: KVec::new(),
+            dropped: 0,
             roots: [
                 Link::Disk(root.catalog),
                 Link::Disk(root.allocation),
@@ -232,7 +235,15 @@ impl Txn {
 
     /// Live drafts, which commit must fund from workspace slots.
     pub(crate) fn live_drafts(&self) -> usize {
-        self.drafts.iter().filter(|draft| draft.live).count()
+        self.drafts.len() - self.dropped
+    }
+
+    /// Mark draft `id` as having left its tree.
+    fn drop_draft(&mut self, id: usize) {
+        if self.drafts[id].live {
+            self.drafts[id].live = false;
+            self.dropped += 1;
+        }
     }
 
     fn page(&mut self, id: usize) -> &mut [u8; BLOCK_BYTES] {
@@ -544,14 +555,14 @@ impl Txn {
             if records == 1 && level(&self.drafts[id].page) > 0 {
                 let page = &self.drafts[id].page;
                 let child = Link::of(slot(page, 0).value(page));
-                self.drafts[id].live = false;
+                self.drop_draft(id);
                 self.roots[tree_index(kind)] = child;
             }
             return Ok(());
         }
         if records == 0 {
             // Empty non-root pages are invalid: drop it from its parent.
-            self.drafts[id].live = false;
+            self.drop_draft(id);
             let parent = path[depth - 1];
             remove(self.page(parent.id), parent.index);
             return self.after_removal(disk, kind, path, depth - 1, parent.index);
@@ -609,7 +620,7 @@ impl Txn {
             }
             let sum = total(&self.drafts[left].page) + total(&moved);
             set_total(self.page(left), sum);
-            self.drafts[right].live = false;
+            self.drop_draft(right);
             remove(self.page(parent.id), right_index);
             return self.after_removal(disk, kind, path, depth - 1, right_index);
         }

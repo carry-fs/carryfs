@@ -9,6 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path};
+use std::rc::Rc;
 
 use carryfs_core::{Attributes, Error, ExtractionSink, Name, ObjectKind, Result};
 
@@ -80,8 +81,10 @@ unsafe extern "C" {
 #[cfg(target_os = "macos")]
 pub(super) const UF_HIDDEN: u32 = 0x8000;
 
+type StoredAttributes = (u32, bool);
+
 /// Give an extracted object its stored mode, and on macOS its hidden flag.
-fn restore(file: &File, (mode, hidden): (u32, bool)) -> Result<()> {
+fn restore(file: &File, (mode, hidden): StoredAttributes) -> Result<()> {
     file.set_permissions(Permissions::from_mode(mode))
         .map_err(|e| io_error("restore extracted mode", e))?;
     #[cfg(target_os = "macos")]
@@ -154,13 +157,56 @@ pub(super) fn open_source(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// The next host data extent, or a sequential range on filesystems without sparse seeks.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+pub(super) fn data_range(
+    file: &File,
+    offset: u64,
+    size: u64,
+) -> io::Result<Option<std::ops::Range<u64>>> {
+    let seek = |offset: u64, whence| -> io::Result<u64> {
+        let offset = libc::off_t::try_from(offset).map_err(io::Error::other)?;
+        // SAFETY: the file descriptor remains open during lseek.
+        let result = unsafe { libc::lseek(file.as_raw_fd(), offset, whence) };
+        u64::try_from(result).map_err(|_| io::Error::last_os_error())
+    };
+    let unsupported = |e: &io::Error| {
+        e.raw_os_error() == Some(libc::EINVAL) || e.kind() == io::ErrorKind::Unsupported
+    };
+    let start = match seek(offset, libc::SEEK_DATA) {
+        Ok(start) if start >= size => return Ok(None),
+        Ok(start) if start >= offset => start,
+        Ok(_) => return Err(io::Error::other("sparse seek moved backwards")),
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => return Ok(None),
+        Err(e) if unsupported(&e) => return Ok(Some(offset..size)),
+        Err(e) => return Err(e),
+    };
+    match seek(start, libc::SEEK_HOLE) {
+        Ok(end) if end > start => Ok(Some(start..end.min(size))),
+        Ok(_) => Err(io::Error::other("sparse seek made no progress")),
+        Err(e) if unsupported(&e) => Ok(Some(start..size)),
+        Err(e) => Err(e),
+    }
+}
+
+/// NetBSD has no sparse seeks; read the rest of the file sequentially.
+#[cfg(target_os = "netbsd")]
+pub(super) fn data_range(
+    _: &File,
+    offset: u64,
+    size: u64,
+) -> io::Result<Option<std::ops::Range<u64>>> {
+    Ok(Some(offset..size))
+}
+
 pub(super) struct Sink {
-    parent: File,
+    parent: Rc<File>,
     name: CString,
     // Root followed by the currently visited ancestors, each with the mode
     // to restore once its entries exist. Completed branches are dropped when
     // traversal returns to a shallower path.
-    directories: Vec<(File, Option<(u32, bool)>)>,
+    directories: Vec<(Rc<File>, Option<StoredAttributes>)>,
+    link_parents: Vec<(Rc<File>, StoredAttributes)>,
     /// Created entries whose objects have other names, by path, so a later
     /// link reaches only the object extraction wrote.
     held: HashMap<Vec<Vec<u8>>, Held>,
@@ -172,6 +218,8 @@ struct Held {
     _object: File,
     #[cfg(target_os = "netbsd")]
     _pin: Option<SymlinkPin>,
+    parent: Rc<File>,
+    name: CString,
     identity: (u64, u64),
     /// Names still to link before the descriptor can close.
     remaining: u32,
@@ -182,7 +230,7 @@ struct Held {
 const MAX_HELD: usize = 128;
 
 impl Held {
-    fn new(object: File, links: u32) -> Result<Self> {
+    fn new(object: File, parent: Rc<File>, name: CString, links: u32) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let metadata = object
             .metadata()
@@ -191,6 +239,8 @@ impl Held {
             _object: object,
             #[cfg(target_os = "netbsd")]
             _pin: None,
+            parent,
+            name,
             identity: (metadata.dev(), metadata.ino()),
             remaining: links - 1,
         })
@@ -198,7 +248,7 @@ impl Held {
 }
 
 /// The device and inode `name` in `directory` names, without following it.
-#[cfg(not(target_os = "netbsd"))]
+#[cfg(not(any(target_os = "netbsd", target_os = "macos")))]
 fn identity(directory: &File, name: &CString) -> Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = open_at(directory, name, IDENTITY)?
@@ -207,7 +257,7 @@ fn identity(directory: &File, name: &CString) -> Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-#[cfg(target_os = "netbsd")]
+#[cfg(any(target_os = "netbsd", target_os = "macos"))]
 fn identity(directory: &File, name: &CString) -> Result<(u64, u64)> {
     let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: the directory and name are live; fstatat initializes metadata
@@ -228,7 +278,11 @@ fn identity(directory: &File, name: &CString) -> Result<(u64, u64)> {
     }
     // SAFETY: fstatat succeeded and initialized the complete stat value.
     let metadata = unsafe { metadata.assume_init() };
-    Ok((metadata.st_dev, metadata.st_ino))
+    #[cfg(target_os = "macos")]
+    let device = metadata.st_dev as u64;
+    #[cfg(target_os = "netbsd")]
+    let device = metadata.st_dev;
+    Ok((device, metadata.st_ino))
 }
 
 /// NetBSD cannot open a symlink itself. A private sibling directory holds an
@@ -366,9 +420,10 @@ impl Sink {
             Ok(_) => return Err(Error::InvalidInput("extraction destination already exists")),
         }
         Ok(Self {
-            parent,
+            parent: Rc::new(parent),
             name,
             directories: Vec::new(),
+            link_parents: Vec::new(),
             held: HashMap::new(),
         })
     }
@@ -376,45 +431,39 @@ impl Sink {
     /// Restore the modes of the directories still open. A directory gets its
     /// mode after its entries, so a read-only one can still be filled.
     pub(super) fn finish(mut self) -> Result<()> {
+        self.held.clear();
         self.leave(0)
     }
 
     fn leave(&mut self, depth: usize) -> Result<()> {
         while self.directories.len() > depth {
             if let Some((directory, Some(stored))) = self.directories.pop() {
-                restore(&directory, stored)?;
+                if Rc::strong_count(&directory) > 1 {
+                    self.link_parents.push((directory, stored));
+                } else {
+                    restore(&directory, stored)?;
+                }
+            }
+        }
+        // A later name may still need search permission on its source parent.
+        let mut index = 0;
+        while let Some((directory, stored)) = self.link_parents.get(index) {
+            if Rc::strong_count(directory) == 1 {
+                restore(directory, *stored)?;
+                self.link_parents.swap_remove(index);
+            } else {
+                index += 1;
             }
         }
         Ok(())
     }
 
-    fn stored(&self, attributes: &Attributes) -> Option<(u32, bool)> {
+    fn stored(&self, attributes: &Attributes) -> Option<StoredAttributes> {
         (attributes.kind != ObjectKind::Symlink)
             .then(|| (u32::from(attributes.mode.bits()), attributes.hidden))
     }
 
-    /// Open the parent of an entry this sink created, from the extraction
-    /// root: that branch's descriptors may be gone and its modes restored.
-    fn reopen(&self, path: &[Name]) -> Result<(File, CString)> {
-        let Some((last, directories)) = path.split_last() else {
-            let parent = self
-                .parent
-                .try_clone()
-                .map_err(|e| io_error("reopen destination parent", e))?;
-            return Ok((parent, self.name.clone()));
-        };
-        let mut directory = open_at(&self.parent, &self.name, DIRECTORY)?;
-        for name in directories {
-            directory = open_at(
-                &directory,
-                &component(OsStr::from_bytes(name.stored()))?,
-                DIRECTORY,
-            )?;
-        }
-        Ok((directory, component(OsStr::from_bytes(last.stored()))?))
-    }
-
-    fn entry(&mut self, path: &[Name]) -> Result<(&File, CString)> {
+    fn entry(&mut self, path: &[Name]) -> Result<(&Rc<File>, CString)> {
         self.leave(path.len())?;
         if let Some(name) = path.last() {
             let (parent, _) = self
@@ -441,20 +490,21 @@ impl ExtractionSink for Sink {
             ));
         }
         let directory = open_at(parent, &name, DIRECTORY)?;
-        self.directories.push((directory, stored));
+        self.directories.push((Rc::new(directory), stored));
         Ok(())
     }
 
     fn create_file(&mut self, path: &[Name], attributes: &Attributes) -> Result<File> {
         let stored = self.stored(attributes);
+        let hold = attributes.links > 1 && self.held.len() < MAX_HELD;
         let (parent, name) = self.entry(path)?;
         let file = open_at(parent, &name, CREATE)?;
-        if attributes.links > 1 && self.held.len() < MAX_HELD {
+        if hold {
             let object = file
                 .try_clone()
                 .map_err(|e| io_error("hold extracted file", e))?;
-            self.held
-                .insert(path_key(path), Held::new(object, attributes.links)?);
+            let held = Held::new(object, Rc::clone(parent), name, attributes.links)?;
+            self.held.insert(path_key(path), held);
         }
         // Extraction writes through this descriptor, which the mode does not
         // limit once open.
@@ -500,9 +550,7 @@ impl ExtractionSink for Sink {
         #[cfg(target_os = "netbsd")]
         if hold {
             let object_identity = identity(parent, &name)?;
-            let parent = parent
-                .try_clone()
-                .map_err(|e| io_error("hold symlink parent", e))?;
+            let parent = Rc::clone(parent);
             let pins = Pins::new(&self.parent)?;
             let pin_name = pin_name();
             // SAFETY: both directories and names are live. Flags 0 pins the
@@ -530,8 +578,14 @@ impl ExtractionSink for Sink {
             self.held.insert(
                 path_key(path),
                 Held {
-                    _object: parent,
+                    _object: pin
+                        .pins
+                        .directory
+                        .try_clone()
+                        .map_err(|e| io_error("hold pinned symlink", e))?,
                     _pin: Some(pin),
+                    parent,
+                    name,
                     identity: object_identity,
                     remaining: attributes.links - 1,
                 },
@@ -540,20 +594,35 @@ impl ExtractionSink for Sink {
         // An object not held has its later names extracted as copies.
         #[cfg(not(target_os = "netbsd"))]
         if hold && let Ok(object) = open_at(parent, &name, IDENTITY) {
-            self.held
-                .insert(path_key(path), Held::new(object, attributes.links)?);
+            let held = Held::new(object, Rc::clone(parent), name, attributes.links)?;
+            self.held.insert(path_key(path), held);
         }
         Ok(())
     }
 
     fn create_link(&mut self, path: &[Name], existing: &[Name]) -> Result<()> {
+        self.link_entry(path, existing).inspect_err(|error| {
+            let path = path.iter().map(|name| String::from_utf8_lossy(name.stored())).collect::<Vec<_>>().join("/");
+            match error {
+                Error::Io { source, .. } if source.kind() == io::ErrorKind::Unsupported => {
+                    eprintln!("carryfs: destination does not support linking {path:?}; trying a separate copy");
+                }
+                _ => eprintln!("carryfs: could not link {path:?}: {error}; trying a separate copy"),
+            }
+        })
+    }
+}
+
+impl Sink {
+    fn link_entry(&mut self, path: &[Name], existing: &[Name]) -> Result<()> {
         let key = path_key(existing);
-        let created = self
+        let held = self
             .held
             .get(&key)
-            .ok_or(Error::InvalidInput("no extracted object to link"))?
-            .identity;
-        let (existing_parent, existing_name) = self.reopen(existing)?;
+            .ok_or(Error::InvalidInput("no extracted object to link"))?;
+        let created = held.identity;
+        let existing_parent = Rc::clone(&held.parent);
+        let existing_name = held.name.clone();
         // Another process may have replaced the first name since extraction
         // wrote it; link only the object extraction verified.
         if identity(&existing_parent, &existing_name)? != created {
@@ -746,6 +815,7 @@ mod tests {
         let linked = Attributes {
             kind: ObjectKind::File,
             links: 2,
+            mode: carryfs_core::Mode::from_host(0),
             ..attributes()
         };
         let temp = Temp::new();
@@ -772,6 +842,45 @@ mod tests {
         assert!(!root.join("fourth").exists());
         // A name with no recorded object is refused too.
         assert!(sink.create_link(&name("fifth"), &name("missing")).is_err());
+    }
+
+    #[test]
+    fn extraction_can_link_out_of_a_directory_without_search_permission() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = Temp::new();
+        let root = temp.0.join("output");
+        let mut sink = Sink::new(&root).unwrap();
+        let directory = Name::parse("locked").unwrap();
+        let first = [directory.clone(), Name::parse("first").unwrap()];
+        let second = [Name::parse("second").unwrap()];
+        let linked = Attributes {
+            kind: ObjectKind::File,
+            links: 2,
+            ..attributes()
+        };
+        let locked = Attributes {
+            mode: carryfs_core::Mode::from_host(0),
+            ..attributes()
+        };
+        sink.create_directory(&[], &attributes()).unwrap();
+        sink.create_directory(&[directory], &locked).unwrap();
+        sink.create_file(&first, &linked)
+            .unwrap()
+            .write_all(b"shared")
+            .unwrap();
+        let linked = sink.create_link(&second, &first);
+        let finished = sink.finish();
+
+        let metadata = std::fs::metadata(root.join("locked")).unwrap();
+        std::fs::set_permissions(root.join("locked"), Permissions::from_mode(0o700)).unwrap();
+        linked.unwrap();
+        finished.unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0);
+        assert_eq!(
+            std::fs::metadata(root.join("second")).unwrap().ino(),
+            std::fs::metadata(root.join("locked/first")).unwrap().ino()
+        );
     }
 
     #[test]

@@ -1,18 +1,20 @@
 # Filesystem benchmarks
 
 `run.py` builds CarryFS, checks the targets you picked, runs one workload on
-each filesystem, and compares saved results. It runs on Linux, macOS and
-Windows with the same workload and metric names, so you can compare CarryFS
-with exFAT, ext4, Btrfs, APFS or NTFS on your own drive.
+each filesystem, and compares saved results. It runs on Linux, macOS,
+Windows, FreeBSD and NetBSD with the same workload and metric names, so you
+can compare CarryFS with exFAT, ext4, Btrfs, APFS, NTFS, UFS or FFS on your
+own drive.
 
-Offline repair and new-image recovery have a separate
-[benchmark and results](recovery.md), including embedded manifests and
-destination verification.
+Offline repair and recovery into a new image have their own
+[benchmark and results](recovery.md). The FreeBSD adapter also has
+[benchmarks of its own](#freebsd-adapter-benchmarks).
 
-FreeBSD has separate adapter benchmarks; see
-[FreeBSD adapter benchmarks](#freebsd-adapter-benchmarks).
+See the [Android USB results](android.md) for the system file picker workloads
+and the [Android run instructions](../android/README.md#compare-usb-filesystems)
+to reproduce them.
 
-Every sample formats its target. Use disposable images or a disk whose
+Every desktop sample formats its target. Use disposable images or a disk whose
 contents you can lose.
 
 ## Files
@@ -22,6 +24,7 @@ benchmarks/
   run.py                    command line
   full.py, focused.py       the suite, and running one metric of it
   native.py, native_io.py   macOS and Windows mounting and flushing
+  bsd.py                    FreeBSD and NetBSD disks, formatting and mounting
   freebsd.py, freebsd_write.py  FreeBSD adapter benchmarks
   mount.rs                  source of the Linux user-mount helper
   workloads/                file operations, usable on any mounted filesystem
@@ -78,6 +81,13 @@ and `btrfs`. macOS supports `carryfs`, `exfat` and `apfs`. Windows supports
 `carryfs`, `exfat` and `ntfs`. `--size-mib` sets the image size, 1024 by
 default. `--rounds` sets how many times each filesystem runs, 3 by default.
 
+On Linux the run switches every CPU to the `performance` governor and restores
+the previous governors when it ends, so this needs root. Under `schedutil`, a
+timed region of a few milliseconds can finish before the clock rises: the same
+build listed 1,000 files in 2.6 ms in some rounds and 6.0 ms in others.
+`--governor NAME` picks another governor, and `--governor keep` leaves the
+host's setting. `metadata.json` records the governors the run used.
+
 Run one benchmark at a time and keep the host otherwise idle. The runner takes
 a host lock and refuses a second run.
 
@@ -106,7 +116,7 @@ anything. `plan` runs the same checks alone.
 The checks cover:
 
 - Host tools, formatters and checkers for the selected filesystems, and Git.
-  A missing tool is reported with its purpose and a package hint.
+  For a missing tool, it says what the tool is for and which package has it.
 - The built CarryFS executables and the host driver, when CarryFS is selected.
 - The profile, the workload size against the target's capacity, and each
   partition's identity.
@@ -122,9 +132,9 @@ The checks cover:
 Run `plan` with the same user and elevation as `run`. An ordinary user can
 read a root-mode plan, but its JSON reports the access checks as deferred.
 
-Preflight does not mount anything, so it cannot promise that mounting will
-succeed or that space will last. Those failures leave an incomplete run with
-its logs.
+Preflight doesn't mount anything, so it can't promise that mounting will
+succeed or that space will last. If either fails, the run stays incomplete and
+keeps its logs.
 
 ## Benchmark a real disk
 
@@ -133,8 +143,7 @@ partitions before every sample, so you do not format them yourself. It never
 creates or resizes partitions.
 
 Allow at least 1 GiB for each partition with the default workload.
-`--format-devices` is required for a physical run. It states that you accept
-the erase.
+A physical run needs `--format-devices`, which says you accept the erase.
 
 ### Linux
 
@@ -198,6 +207,18 @@ A root run turns Spotlight indexing off on each freshly formatted native
 volume, because indexing blocks unmounts. A user run cannot, so it leaves a
 `.metadata_never_index` file in the volume root and retries the first unmount
 for up to 30 seconds.
+
+### FreeBSD and NetBSD
+
+Run as root with `"mount_mode": "root"`, on physical disks only. Give
+`device` as the raw disk node, such as `/dev/vtbd1` on FreeBSD or
+`/dev/rld0d` on NetBSD. A disk that holds any mounted volume is refused.
+Targets can share one disk, because each sample formats it. The native
+targets are `ufs` (UFS2 with soft updates) on FreeBSD, `ffs` (FFSv2 with the
+WAPBL log) on NetBSD, and `exfat` through the FUSE exFAT port on both.
+FreeBSD needs `fusefs` loaded and the `exfat-utils` and `fusefs-exfat`
+packages. NetBSD needs the `fuse-exfat` package. The BSD runner reads no
+per-disk I/O counters, so it marks the `sample_*` rows unavailable.
 
 ### Windows
 
@@ -303,7 +324,7 @@ Points to know when you read the numbers:
   hosts keep the rows with `n/a`. They cover the whole sample after
   formatting, including verification.
 - Linux CarryFS samples record the daemon's resident memory and its peak
-  before each unmount. Kernel page cache is not included.
+  before each unmount, without the kernel page cache.
 - `--latency` adds p50, p95, p99 and maximum batch-barrier times. Runs with
   and without it cannot be compared.
 
@@ -371,7 +392,7 @@ A run directory holds:
 | sample directories | Raw JSONL, `commands.log` and `daemon.log` for each sample. |
 
 A failed run keeps its logs and stays incomplete. `summary` and `compare`
-refuse it. Resuming a run is not supported.
+refuse it, and you can't resume it.
 
 ```sh
 python3 benchmarks/run.py summary build/full-images
@@ -414,10 +435,28 @@ A chart needs a full run. A run of one metric lacks the other workloads, and
 
 ## Published results
 
-`macos.tsv`, `windows.tsv` and `linux.tsv` hold full runs on one OCZ Vertex 4
-SSD connected over USB, with three rounds for each filesystem. `charts.json`
-draws them into `charts/`. The charts show nine of the 92 metrics each run
-records, and the `.tsv` files hold the rest:
+Every published file is a full run on the same OCZ Vertex 4 SSD, connected
+over USB:
+
+| File | Rounds | Host CPU policy |
+|---|---:|---|
+| `macos.tsv` | 10 | Not set |
+| `windows.tsv` | 10 | High performance plan, processor state 100% |
+| `linux.tsv` (FUSE adapter) | 10 | `performance` governor |
+| `linux-native.tsv` (kernel driver) | 10 | `performance` governor |
+| `freebsd-15.1.tsv` | 10 | `performance` governor |
+| `freebsd-14.5.tsv` | 3 | `schedutil` |
+| `netbsd-11.1.tsv` | 10 | `performance` governor |
+| `netbsd-10.2.tsv` | 3 | `schedutil` |
+
+The two Linux files share their exFAT, ext4, and Btrfs rows. The FreeBSD and
+NetBSD runs ran in a KVM guest on the Linux host, with the SSD partition
+passed through raw (virtio-blk, host cache off), so the governor is the host's.
+Under `schedutil` the short listing rows are noisy, so compare the FreeBSD
+14.5 and NetBSD 10.2 listings with care.
+
+The charts show nine of the 92 metrics each run records, and the `.tsv` files
+hold the rest. `charts.json` draws them into `charts/`:
 
 ```sh
 python3 benchmarks/chart.py benchmarks/charts.json benchmarks/charts
@@ -438,16 +477,41 @@ python3 benchmarks/chart.py benchmarks/charts.json benchmarks/charts
   <img alt="CarryFS, exFAT, ext4 and Btrfs on Linux" src="charts/linux-light.svg">
 </picture>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/linux-native-dark.svg">
+  <img alt="CarryFS kernel driver, exFAT, ext4 and Btrfs on Linux" src="charts/linux-native-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/freebsd-15.1-dark.svg">
+  <img alt="CarryFS, UFS and exFAT on FreeBSD 15.1" src="charts/freebsd-15.1-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/freebsd-14.5-dark.svg">
+  <img alt="CarryFS, UFS and exFAT on FreeBSD 14.5" src="charts/freebsd-14.5-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/netbsd-11.1-dark.svg">
+  <img alt="CarryFS, FFS and exFAT on NetBSD 11.1" src="charts/netbsd-11.1-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/netbsd-10.2-dark.svg">
+  <img alt="CarryFS, FFS and exFAT on NetBSD 10.2" src="charts/netbsd-10.2-light.svg">
+</picture>
+
 [charts/vs-exfat-light.svg](charts/vs-exfat-light.svg) compares CarryFS with
-exFAT on the three hosts in one chart.
+exFAT on macOS, Windows and both Linux adapters in one chart.
 
 ## FreeBSD adapter benchmarks
 
-`freebsd.py` compares release builds of the FreeBSD FUSE adapter; `freebsd_write.py`
-isolates vectored and contiguous GEOM writes. They are separate from `run.py`.
-Run them as root on FreeBSD with `fusefs` loaded. They create disposable
-file-backed `md` devices only. Give `freebsd.py` directories containing the
-`carryfs` and `carryfs-fuse` binaries from each build:
+`freebsd.py` compares release builds of the FreeBSD FUSE adapter, and
+`freebsd_write.py` measures vectored and contiguous GEOM writes on their own.
+Neither uses `run.py`. Run them as root on FreeBSD with `fusefs` loaded. They
+only touch disposable file-backed `md` devices. Give `freebsd.py` directories
+containing the `carryfs` and `carryfs-fuse` binaries from each build:
 
 ```sh
 sudo python3 benchmarks/freebsd.py build/perf/baseline build/perf/candidate \

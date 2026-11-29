@@ -302,7 +302,14 @@ fn read(sb: *mut super_block, object: u64, offset: u64, out: &mut [u8], bp: *mut
     }
     let unit_bytes = UNIT_BYTES as u64;
     let end = offset.checked_add(out.len() as u64).ok_or(EINVAL)?;
-    out.fill(0);
+    // Zero only what no transfer or copy fills: zeroing the whole request
+    // first cost the reader nearly half its time on cold pages.
+    let zero = |out: &mut [u8], from: u64, to: u64| {
+        let (from, to) = (from.max(offset), to.min(end));
+        if from < to {
+            out[(from - offset) as usize..(to - offset) as usize].fill(0);
+        }
+    };
     let mut job = KBox::new(
         Job {
             uuid: [0; 16],
@@ -329,12 +336,17 @@ fn read(sb: *mut super_block, object: u64, offset: u64, out: &mut [u8], bp: *mut
                 continue;
             }
             let Some(unit) = locate(sb, &mut state, object, size, index)? else {
+                zero(out, start, start + unit_bytes);
                 continue;
             };
             let held = start + (unit.valid.div_ceil(BLOCK_BYTES) * BLOCK_BYTES) as u64;
             let direct = (start >= offset && held <= end).then(|| (start - offset) as usize);
             if direct.is_none() {
                 bounces += 1;
+                // `finish` copies the valid bytes out of the bounce buffer.
+                zero(out, start + unit.valid as u64, start + unit_bytes);
+            } else {
+                zero(out, held, start + unit_bytes);
             }
             job.units.push((unit, direct), GFP_KERNEL)?;
         }
@@ -361,6 +373,11 @@ fn read(sb: *mut super_block, object: u64, offset: u64, out: &mut [u8], bp: *mut
         };
         let mut done = 0;
         for (physical, run) in unit.runs.iter().copied() {
+            if physical == 0 && direct.is_some() {
+                // Unwritten blocks read as zeros; the bounce buffer starts so.
+                // SAFETY: Within the unit's 64 KiB at `base`, inside `out`.
+                unsafe { core::ptr::write_bytes(base.add(done * BLOCK_BYTES), 0, run * BLOCK_BYTES) };
+            }
             if physical != 0 {
                 let pushed = runs.push(
                     Run {

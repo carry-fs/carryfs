@@ -20,6 +20,9 @@ use crate::tree::{Block, Tree};
 use crate::{commit, corrupt, errno, glue, namei, status};
 
 const ROOT_A: u64 = 256;
+/// Metadata pages a writable mount reads ahead of its check: 16 MiB, the
+/// Linux driver's and the FUSE adapter's budget.
+const PREFETCH_PAGES: usize = 4_096;
 const MIN_DEVICE_BYTES: u64 = 256 << 20;
 const MAX_DEVICE_BYTES: u64 = 32 << 40;
 
@@ -240,6 +243,15 @@ fn mount(sb: *mut super_block, bytes: u64, sector: u32, writable: bool) -> Resul
         }
     }
     if writable {
+        // The check below walks every page: read them first, a level of
+        // each tree at a time and all at once, rather than one wait each.
+        // Only a cache warms or not, so a failure here is left to the check.
+        {
+            let state = of(sb).lock();
+            for kind in [TreeKind::Catalog, TreeKind::Allocation, TreeKind::Cleanup] {
+                let _ = Tree::new(sb, &state, kind).prefetch(PREFETCH_PAGES, false);
+            }
+        }
         // The workspace list, a whole-volume check, and mirroring of the
         // selected root, before any allocation; then objects a crash left
         // unlinked but not yet removed.

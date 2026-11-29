@@ -10,9 +10,9 @@
 #
 #   scripts/kernel-modules.sh SRC OUT [RELEASE_URL]
 #
-# With RELEASE_URL, the release's download URL, kernels that already have
-# a published module are skipped. A kernel that fails to build does not stop
-# the others; the script then exits nonzero.
+# With RELEASE_URL, skip binaries that are already published. The publisher
+# can regenerate their checksums. Try the remaining kernels after a failure
+# and exit nonzero if any failed.
 set -euo pipefail
 
 fail() {
@@ -37,29 +37,62 @@ supported() {
 }
 
 published() {
-	[[ -n $release_url ]] && curl -fsL -o /dev/null "$release_url/$1.sha256"
+	[[ -n $release_url ]] && curl -fsLI -o /dev/null "$release_url/$1"
 }
 
-# Build for KERNEL from the headers in KDIR, unless already published.
+kernel_failed() {
+	echo "kernel-modules: $1: $2" >&2
+	failed="$failed $1"
+}
+
+prepare_ubuntu() {
+	local kernel=$1 kdir=$2 rust
+	apt-get install -y -q --no-install-recommends "linux-headers-$kernel" "linux-lib-rust-$kernel" || return 1
+	# HWE headers may link to a directory the Rust library package does not use.
+	if [[ ! -e $kdir/rust ]]; then
+		ln -sfn "../linux-lib-rust-$kernel/rust" "$kdir/rust" || return 1
+	fi
+	rust=$(sed -n 's/^CONFIG_RUSTC_VERSION_TEXT="\{0,1\}rustc \([0-9]*\.[0-9]*\).*/\1/p' \
+		"$kdir/include/config/auto.conf") || return 1
+	[[ -n $rust ]] || return 1
+	apt-get install -y -q --no-install-recommends "rustc-$rust"
+}
+
+prepare_arch() {
+	local kdir=$2 rust
+	# The exact rust build that built the kernel is in the Arch package archive.
+	rust=$(sed -n '/^CONFIG_RUSTC_VERSION_TEXT=/s/.*(Arch Linux rust \([^)]*\)).*/\1/p' \
+		"$kdir/include/config/auto.conf") || return 1
+	[[ -n $rust ]] || return 1
+	pacman -U --noconfirm "https://archive.archlinux.org/packages/r/rust/rust-$rust-x86_64.pkg.tar.zst"
+}
+
 build() {
 	local kernel=$1 kdir=$2 name tree vermagic
 	[[ $kernel =~ ^[A-Za-z0-9._-]+$ ]] || fail "kernel $kernel has characters a release asset name cannot keep"
 	name=carryfs-$version-linux-module-$system-$kernel.ko
-	[[ ! -e $out/$name ]] || return 0
+	if [[ -f $out/$name && -f $out/$name.sha256 ]]; then return; fi
 	if published "$name"; then
 		echo "kernel-modules: $name is published"
+		return
+	fi
+	if ! "prepare_$ID" "$kernel" "$kdir"; then
+		kernel_failed "$kernel" "could not prepare build dependencies"
 		return
 	fi
 	# A fresh tree per kernel, so no object from another kernel's build is reused.
 	tree=$(mktemp -d)
 	cp -a "$src/." "$tree"
 	if ! "$tree/scripts/kernel-build.sh" "$kdir"; then
-		failed="$failed $kernel"
+		kernel_failed "$kernel" "module build failed"
 		rm -rf "$tree"
 		return
 	fi
-	vermagic=$(modinfo -F vermagic "$tree/linux/carryfs.ko")
-	[[ ${vermagic%% *} == "$kernel" ]] || fail "built for ${vermagic%% *}, wanted $kernel"
+	if ! vermagic=$(modinfo -F vermagic "$tree/linux/carryfs.ko") || [[ ${vermagic%% *} != "$kernel" ]]; then
+		kernel_failed "$kernel" "unexpected module vermagic: $vermagic"
+		rm -rf "$tree"
+		return
+	fi
 	cp "$tree/linux/carryfs.ko" "$out/$name"
 	rm -rf "$tree"
 	(cd "$out" && sha256sum "$name" > "$name.sha256")
@@ -74,23 +107,13 @@ case $ID in
 			/etc/apt/sources.list.d/ubuntu.sources
 		apt-get update -q
 		apt-get install -y -q --no-install-recommends ca-certificates curl make gcc libc6-dev kmod
-		for kernel in $(apt-cache search --names-only '^linux-headers-[0-9].*-generic$' |
-			awk '{ sub(/^linux-headers-/, "", $1); print $1 }' | sort -V); do
+		kernels=$(apt-cache search --names-only '^linux-headers-[0-9].*-generic$' |
+			awk '{ sub(/^linux-headers-/, "", $1); print $1 }' | sort -V)
+		for kernel in $kernels; do
 			supported "$kernel" || continue
 			# Only kernels built with Rust support ship their Rust libraries.
 			apt-cache show "linux-lib-rust-$kernel" >/dev/null 2>&1 || continue
-			apt-get install -y -q --no-install-recommends "linux-headers-$kernel" "linux-lib-rust-$kernel"
-			kdir=/usr/src/linux-headers-$kernel
-			# Backported (HWE) headers link rust to a linux-hwe-*-lib-rust directory
-			# that no package installs; the libraries are in linux-lib-rust.
-			if [[ ! -e $kdir/rust ]]; then
-				ln -sfn "../linux-lib-rust-$kernel/rust" "$kdir/rust"
-			fi
-			# The rustc that built the kernel, which Ubuntu versions as rustc-1.NN.
-			rust=$(sed -n 's/^CONFIG_RUSTC_VERSION_TEXT="\{0,1\}rustc \([0-9]*\.[0-9]*\).*/\1/p' \
-				"$kdir/include/config/auto.conf")
-			apt-get install -y -q --no-install-recommends "rustc-$rust"
-			build "$kernel" "$kdir"
+			build "$kernel" "/usr/src/linux-headers-$kernel"
 		done
 		;;
 	arch)
@@ -102,16 +125,19 @@ case $ID in
 			# One linux-headers at a time: each install replaces the last.
 			package=$(pacman -Si "$repository/linux-headers" 2>/dev/null | awk '/^Version/ { print $3 }') || true
 			[[ -n $package ]] || continue
-			pacman -S --noconfirm "$repository/linux-headers"
-			kdir=$(ls -d /usr/lib/modules/*/build)
-			kernel=$(basename "$(dirname "$kdir")")
+			if ! pacman -S --noconfirm "$repository/linux-headers"; then
+				kernel_failed "$repository/linux-headers" "could not install headers"
+				continue
+			fi
+			headers=(/usr/lib/modules/*/build)
+			if [[ ${#headers[@]} != 1 || ! -d ${headers[0]} ]]; then
+				kernel_failed "$repository/linux-headers" "expected one kernel header directory"
+				continue
+			fi
+			kdir=${headers[0]}
+			kernel=${kdir%/build}
+			kernel=${kernel##*/}
 			supported "$kernel" || continue
-			# The exact rust build that built the kernel, e.g. "(Arch Linux rust 1:1.100.0-1)".
-			# The repositories keep only the newest rust; the archive keeps every build.
-			rust=$(sed -n '/^CONFIG_RUSTC_VERSION_TEXT=/s/.*(Arch Linux rust \([^)]*\)).*/\1/p' \
-				"$kdir/include/config/auto.conf")
-			[[ -n $rust ]] || fail "$kdir does not record its rust build"
-			pacman -U --noconfirm "https://archive.archlinux.org/packages/r/rust/rust-$rust-x86_64.pkg.tar.zst"
 			build "$kernel" "$kdir"
 		done
 		;;

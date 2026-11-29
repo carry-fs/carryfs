@@ -100,6 +100,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: modules-*
@@ -109,11 +112,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.release.outputs.tag }}
-        run: |
-          shopt -s nullglob
-          files=(modules/*)
-          if [ "${#files[@]}" = 0 ]; then
-            echo "Every kernel already has a module on $TAG."
-            exit 0
-          fi
-          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY"
+        run: bash scripts/publish-kernel-modules.sh "$GITHUB_REPOSITORY" "$TAG" modules

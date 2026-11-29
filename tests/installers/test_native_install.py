@@ -132,6 +132,18 @@ fi''')
         self.assertEqual((self.host / "usr/libexec/carryfs/native-kernels").read_text(), KERNEL + "\n")
         self.assert_success(self.uninstall())
 
+    def test_fuse_only_reinstall_removes_recorded_native_modules(self):
+        other = "7.3.0-test"
+        (self.host / f"lib/modules/{other}").mkdir()
+        self.assert_success(self.install())
+        self.assert_success(self.install(expected="0.1.0", kernel=other))
+        (self.payload / "FUSE_ONLY").touch()
+        self.assert_success(self.install(expected="0.1.0", native=False))
+        self.assertFalse(self.module().exists())
+        self.assertFalse(self.module(other).exists())
+        self.assertFalse((self.host / "usr/libexec/carryfs/native-kernels").exists())
+        self.assertTrue((self.host / "usr/libexec/carryfs/carryfs-fuse").exists())
+
     def test_uninstall_tolerates_a_removed_kernel_directory(self):
         self.assert_success(self.install())
         manifest = self.host / "usr/libexec/carryfs/native-kernels"
@@ -360,6 +372,11 @@ cp "$file" "$output"''')
                 self.assertIn("FUSE. " + message, result.stdout)
                 self.assertIn("./install.sh --local --native", result.stdout)
                 self.assertFalse((payload / "carryfs.ko").exists())
+        name = f"carryfs-0.3.0-linux-module-ubuntu-26.04-{KERNEL}.ko"
+        result, payload = self.fetch_native({name + ".sha256": b"0" * 64 + b"\n"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("FUSE. Could not download", result.stdout)
+        self.assertFalse((payload / "carryfs.ko").exists())
         lockdown = self.host / "sys/kernel/security/lockdown"
         lockdown.parent.mkdir(parents=True)
         lockdown.write_text("none [integrity] confidentiality\n")
@@ -384,16 +401,20 @@ cp "$file" "$output"''')
         manifest.parent.mkdir(parents=True)
         script = ("platform=linux-x86_64 requested=0.3.0 installed=0.3.0 unpackaged_through= upgrade=0 refresh=0\n"
                   "fuse_only=$FUSE_ONLY\nselect_release\necho \"refresh=$refresh\"\n")
-        for recorded, fuse_only, refreshed in (("", "0", True), (KERNEL + "\n", "0", False), ("", "1", False)):
-            with self.subTest(recorded=recorded, fuse_only=fuse_only):
+        for recorded, present, fuse_only, expected in (
+                ("", False, "0", "refresh=1"), (KERNEL + "\n", False, "0", "refresh=1"),
+                (KERNEL + "\n", True, "0", "already current"), ("", False, "1", "already current"),
+                (KERNEL + "\n", True, "1", "refresh=0")):
+            with self.subTest(recorded=recorded, present=present, fuse_only=fuse_only):
                 manifest.write_text(recorded)
+                self.module().parent.mkdir(exist_ok=True)
+                if present:
+                    self.module().touch()
+                else:
+                    self.module().unlink(missing_ok=True)
                 result = self.shell(script, FUSE_ONLY=fuse_only)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                if refreshed:
-                    self.assertIn("refresh=1", result.stdout)
-                else:
-                    self.assertIn("already current", result.stdout)
-                    self.assertNotIn("refresh=", result.stdout)
+                self.assertIn(expected, result.stdout)
         lockdown = self.host / "sys/kernel/security/lockdown"
         lockdown.parent.mkdir(parents=True)
         lockdown.write_text("none [integrity] confidentiality\n")

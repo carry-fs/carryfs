@@ -70,14 +70,18 @@ UDisks and `mount -t carryfs` call `mount.carryfs`. It mounts with the native
 driver when the kernel can load it, and through FUSE otherwise. When you boot
 a kernel that has no module, your disks still mount, through FUSE. Run the
 install script again to fetch the module for the new kernel. At the installed
-version it installs only the module, and it says so when none is published
-yet. CI publishes modules daily for the kernels in Ubuntu's `-proposed` and
-Arch's `core-testing`, so most kernels have one before they reach you.
+version the installer checks for a module and tells you if none is available.
+The daily build adds modules to the newest stable CarryFS release for kernels
+in Ubuntu's `-proposed` and Arch's `core-testing`. If your installed release line
+has no module for your kernel, use `--upgrade` to select the newest stable
+release, or keep using FUSE.
 
 `findmnt -t carryfs,fuseblk.carryfs` shows which adapter serves each volume.
 `mount.carryfs` uses FUSE for `sync` and `dirsync` mounts, which the driver
-rejects, and when you pass `-o fuse`. Install with `--fuse` to skip the native
-driver.
+rejects, and when you pass `-o fuse`. Use `--fuse` on Linux to skip the native
+driver and remove modules recorded by the installer, including when
+reinstalling the same version. Use `--fuse` again on later installer runs to
+keep using FUSE.
 
 | Distribution | Kernel | Prebuilt module | Builds from source |
 |---|---|---|---|

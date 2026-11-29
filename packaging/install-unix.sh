@@ -97,6 +97,7 @@ if [ "$platform" = linux-x86_64 ]; then
         done < "$native_manifest"
     fi
     if [ -e "$payload/carryfs.ko" ] || [ -e "$payload/KERNEL_RELEASE" ]; then
+        [ ! -e "$payload/FUSE_ONLY" ] || die 'A FUSE-only package cannot include a native module.'
         [ -f "$payload/carryfs.ko" ] && [ -f "$payload/KERNEL_RELEASE" ] || die 'Incomplete native module package.'
         native_kernel=$(cat "$payload/KERNEL_RELEASE")
         case $native_kernel in ''|.*|*[!a-zA-Z0-9._+~-]*) die 'Invalid native kernel release.' ;; esac
@@ -114,10 +115,8 @@ if [ "$platform" = linux-x86_64 ]; then
         fi
         paths="$paths $native_module"
     fi
-    # A module belongs to the release that built it, so a new release drops
-    # the recorded modules it does not replace. Rerunning the installer
-    # under another kernel fetches that kernel's module again.
-    if [ "$(cat "$payload/VERSION")" != "$current" ]; then
+    # A new release drops modules it does not replace. FUSE-only installs drop them all.
+    if [ -e "$payload/FUSE_ONLY" ] || [ "$(cat "$payload/VERSION")" != "$current" ]; then
         for kernel in $recorded; do
             if [ "$kernel" != "$native_kernel" ]; then
                 command -v depmod >/dev/null 2>&1 || die 'Missing depmod for native module removal.'

@@ -43,6 +43,8 @@ pub(crate) struct State {
     pub(crate) reclaim_pending: bool,
     /// File data written back but not yet on disk (`write::Pending`).
     pub(crate) pending: crate::write::Pending,
+    /// What data reads last looked up (`file::MapCache`).
+    pub(crate) map: crate::file::MapCache,
 }
 
 impl State {
@@ -228,6 +230,7 @@ fn mount(sb: *mut super_block, bytes: u64, sector: u32, writable: bool) -> Resul
                 hint: 0,
                 reclaim_pending: true,
                 pending: Default::default(),
+                map: Default::default(),
             }),
             fault_seen: AtomicBool::new(false),
         },

@@ -599,7 +599,7 @@ fn truncate(sb: *mut super_block, object: u64, size: u64) -> Result<u64> {
         let mut rewrite = Pending::default();
         let mut data = KVec::new();
         data.resize(UNIT_BYTES, 0, GFP_KERNEL)?;
-        read_unit(sb, &state, object, stored, tail / unit, &mut data)?;
+        read_unit(sb, &mut state, object, stored, tail / unit, &mut data)?;
         rewrite.units.push(Unit { object, index: tail / unit, data }, GFP_KERNEL)?;
         rewrite.owners.push(Owner { object, size, times: (time, time) }, GFP_KERNEL)?;
         write_pending(sb, &mut state, &mut rewrite)?;

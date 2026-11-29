@@ -38,6 +38,8 @@ pub(crate) struct State {
     pub(crate) hint: u64,
     /// Retired data may be reclaimable by a later commit.
     pub(crate) reclaim_pending: bool,
+    /// File data written back but not yet on disk (`write::Pending`).
+    pub(crate) pending: crate::write::Pending,
 }
 
 impl State {
@@ -69,17 +71,24 @@ impl State {
 /// A mounted volume, which glue.c keeps in its `struct carryfs_mount`.
 pub(crate) struct Volume {
     pub(crate) writable: bool,
+    /// glue.c's mount, which counts the data reads in flight.
+    sb: *mut super_block,
     state: Mutex<State>,
     /// Set with `State::faulted`, for checks that skip the lock.
     fault_seen: AtomicBool,
 }
 
+unsafe extern "C" {
+    fn carryfs_reads_wait(sb: *mut super_block);
+}
+
 impl Volume {
-    /// Lock the volume. Metadata and data I/O both happen under it, so
-    /// nothing is in flight when it is free.
+    /// Lock the volume. Metadata changes, data writes, and the start of
+    /// each data read happen under it.
     pub(crate) fn lock(&self) -> Locked<'_> {
         Locked {
             state: self.state.lock(),
+            sb: self.sb,
         }
     }
 
@@ -92,12 +101,17 @@ impl Volume {
 /// The locked volume state.
 pub(crate) struct Locked<'a> {
     state: MutexGuard<'a, State>,
+    sb: *mut super_block,
 }
 
 impl Locked<'_> {
-    /// Wait for data I/O in flight before a commit. Data I/O holds the
-    /// lock throughout, so none is.
-    pub(crate) fn quiesce(&mut self) {}
+    /// Wait for data reads in flight before a commit, so that none reads a
+    /// block the commit reclaims. Reads begin under the lock, so no new
+    /// one starts meanwhile; data writes finish under it.
+    pub(crate) fn quiesce(&mut self) {
+        // SAFETY: `sb` is the mounted volume's.
+        unsafe { carryfs_reads_wait(self.sb) };
+    }
 
     pub(crate) fn end_quiesce(&mut self) {}
 }
@@ -202,6 +216,7 @@ fn mount(sb: *mut super_block, bytes: u64, sector: u32, writable: bool) -> Resul
     let volume = KBox::new(
         Volume {
             writable,
+            sb,
             state: Mutex::new(State {
                 root,
                 txn: None,
@@ -209,6 +224,7 @@ fn mount(sb: *mut super_block, bytes: u64, sector: u32, writable: bool) -> Resul
                 faulted: false,
                 hint: 0,
                 reclaim_pending: true,
+                pending: Default::default(),
             }),
             fault_seen: AtomicBool::new(false),
         },
@@ -256,12 +272,15 @@ unsafe extern "C" fn carryfs_rust_unmount(sb: *mut super_block) -> c_int {
     status(result)
 }
 
+/// Write the pending file data and publish everything.
 fn sync(sb: *mut super_block) -> Result {
     let volume = of(sb);
     if !volume.writable {
         return Ok(());
     }
-    commit::commit(sb, &mut volume.lock())
+    let mut state = volume.lock();
+    crate::write::flush(sb, &mut state)?;
+    commit::commit(sb, &mut state)
 }
 
 /// `VFS_SYNC`: publish the open transaction.

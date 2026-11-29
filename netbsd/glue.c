@@ -30,6 +30,8 @@
 #include <sys/module.h>
 #include <sys/mount.h>
 #include <sys/pool.h>
+#include <sys/atomic.h>
+#include <sys/workqueue.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
 #include <sys/rwlock.h>
@@ -65,6 +67,10 @@ struct carryfs_mount {
 	uid_t		 cm_uid;
 	gid_t		 cm_gid;
 	bool		 cm_ronly;
+	/* Data reads in flight without the volume lock; commits wait. */
+	kmutex_t	 cm_io_lock;
+	kcondvar_t	 cm_io_cv;
+	unsigned	 cm_reading;
 };
 
 /* Mirrors of the Rust #[repr(C)] structs in node.rs and volume.rs. */
@@ -136,7 +142,8 @@ int	carryfs_rust_readdir(struct carryfs_mount *, uint64_t, uint64_t *,
 	    void **, carryfs_emit_t, void *, bool *);
 void	carryfs_rust_free_cursor(void *);
 int	carryfs_rust_read(struct carryfs_mount *, uint64_t, uint64_t, size_t,
-	    void *);
+	    void *, struct buf *, bool *);
+int	carryfs_rust_read_done(struct carryfs_mount *, void *, int);
 int	carryfs_rust_write(struct carryfs_mount *, uint64_t, uint64_t, size_t,
 	    const void *, uint64_t, const struct carryfs_time *,
 	    const struct carryfs_time *, uint64_t *);
@@ -183,6 +190,11 @@ int	carryfs_read_runs(struct carryfs_mount *, const struct carryfs_run *,
 int	carryfs_write_runs(struct carryfs_mount *, const struct carryfs_run *,
 	    uint32_t);
 void	carryfs_forget_blocks(struct carryfs_mount *, uint64_t, uint64_t);
+void	carryfs_read_async(struct carryfs_mount *, const struct carryfs_run *,
+	    uint32_t, void *, struct buf *);
+void	carryfs_reads_begin(struct carryfs_mount *);
+void	carryfs_reads_end(struct carryfs_mount *);
+void	carryfs_reads_wait(struct carryfs_mount *);
 
 int (**carryfs_vnodeop_p)(void *);
 
@@ -515,6 +527,134 @@ carryfs_read_runs(struct carryfs_mount *cm, const struct carryfs_run *runs,
 	return carryfs_transfer(cm, runs, count, B_READ);
 }
 
+/*
+ * Data reads in flight without the volume lock, which a commit waits for
+ * so that no block they read is reclaimed and reused under them. Reads
+ * begin under the volume lock, so none begins while a commit waits.
+ */
+void
+carryfs_reads_begin(struct carryfs_mount *cm)
+{
+	mutex_enter(&cm->cm_io_lock);
+	cm->cm_reading++;
+	mutex_exit(&cm->cm_io_lock);
+}
+
+void
+carryfs_reads_end(struct carryfs_mount *cm)
+{
+	mutex_enter(&cm->cm_io_lock);
+	if (--cm->cm_reading == 0)
+		cv_broadcast(&cm->cm_io_cv);
+	mutex_exit(&cm->cm_io_lock);
+}
+
+void
+carryfs_reads_wait(struct carryfs_mount *cm)
+{
+	mutex_enter(&cm->cm_io_lock);
+	while (cm->cm_reading > 0)
+		cv_wait(&cm->cm_io_cv, &cm->cm_io_lock);
+	mutex_exit(&cm->cm_io_lock);
+}
+
+/*
+ * An asynchronous strategy read: its device transfers, issued at once.
+ * The last to complete queues the request; the workqueue verifies it in
+ * Rust, which may take a while for a 64 KiB checksum, and ends the file's
+ * buffer.
+ */
+struct carryfs_rio {
+	struct work		rio_work;	/* first, for the workqueue */
+	struct carryfs_mount	*rio_mount;
+	struct buf		*rio_parent;
+	void			*rio_job;	/* Rust file::Job */
+	volatile unsigned	rio_left;
+	size_t			rio_count;
+	struct buf		*rio_bps[];
+};
+
+static struct workqueue *carryfs_wq;
+
+static size_t
+carryfs_rio_size(size_t count)
+{
+	return sizeof(struct carryfs_rio) + count * sizeof(struct buf *);
+}
+
+static void
+carryfs_rio_done(struct buf *bp)
+{
+	struct carryfs_rio *rio = bp->b_private;
+
+	if (atomic_dec_uint_nv(&rio->rio_left) == 0)
+		workqueue_enqueue(carryfs_wq, &rio->rio_work, NULL);
+}
+
+static void
+carryfs_rio_work(struct work *work, void *arg)
+{
+	struct carryfs_rio *rio = (struct carryfs_rio *)work;
+	struct buf *parent = rio->rio_parent;
+	size_t i;
+	int error = 0;
+
+	for (i = 0; i < rio->rio_count; i++) {
+		if (error == 0)
+			error = rio->rio_bps[i]->b_error;
+		putiobuf(rio->rio_bps[i]);
+	}
+	error = carryfs_rust_read_done(rio->rio_mount, rio->rio_job, error);
+	parent->b_error = error;
+	parent->b_resid = error != 0 ? parent->b_bcount : 0;
+	kmem_free(rio, carryfs_rio_size(rio->rio_count));
+	biodone(parent);
+}
+
+void
+carryfs_read_async(struct carryfs_mount *cm, const struct carryfs_run *runs,
+    uint32_t count, void *job, struct buf *parent)
+{
+	struct vnode *devvp = cm->cm_devvp;
+	struct carryfs_rio *rio;
+	struct buf *bp;
+	size_t pieces = 0, issued = 0, chunk, done, len;
+	uint32_t i;
+
+	for (i = 0; i < count; i++)
+		pieces += howmany((size_t)runs[i].count * CARRYFS_BLOCK,
+		    MAXPHYS);
+	rio = kmem_alloc(carryfs_rio_size(pieces), KM_SLEEP);
+	rio->rio_mount = cm;
+	rio->rio_parent = parent;
+	rio->rio_job = job;
+	rio->rio_count = pieces;
+	/* One count for issuing, so no completion queues it early. */
+	rio->rio_left = pieces + 1;
+	for (i = 0; i < count; i++) {
+		len = (size_t)runs[i].count * CARRYFS_BLOCK;
+		for (done = 0; done < len; done += chunk) {
+			chunk = MIN(len - done, MAXPHYS);
+			bp = getiobuf(devvp, true);
+			bp->b_flags = B_READ | B_ASYNC;
+			bp->b_cflags |= BC_BUSY;
+			bp->b_iodone = carryfs_rio_done;
+			bp->b_private = rio;
+			bp->b_dev = devvp->v_rdev;
+			bp->b_data = runs[i].data + done;
+			bp->b_bufsize = bp->b_resid = bp->b_bcount = chunk;
+			bp->b_blkno = carryfs_dblkno(runs[i].block +
+			    done / CARRYFS_BLOCK);
+			BIO_SETPRIO(bp, BPRIO_TIMECRITICAL);
+			rio->rio_bps[issued++] = bp;
+			curlwp->l_ru.ru_inblock++;
+			VOP_STRATEGY(devvp, bp);
+		}
+	}
+	if (atomic_dec_uint_nv(&rio->rio_left) == 0)
+		workqueue_enqueue(carryfs_wq, &rio->rio_work, NULL);
+}
+
 int
 carryfs_write_runs(struct carryfs_mount *cm, const struct carryfs_run *runs,
     uint32_t count)
@@ -638,11 +778,15 @@ carryfs_mountfs(struct vnode *devvp, struct mount *mp, struct lwp *l,
 	cm->cm_uid = args->uid;
 	cm->cm_gid = args->gid;
 	cm->cm_ronly = ronly;
+	mutex_init(&cm->cm_io_lock, MUTEX_DEFAULT, IPL_NONE);
+	cv_init(&cm->cm_io_cv, "carryfsio");
 	mp->mnt_data = cm;
 
 	error = carryfs_rust_mount(cm, psize * secsize, secsize, !ronly, &info);
 	if (error != 0) {
 		mp->mnt_data = NULL;
+		cv_destroy(&cm->cm_io_cv);
+		mutex_destroy(&cm->cm_io_lock);
 		kmem_free(cm, sizeof(*cm));
 		return error;
 	}
@@ -758,6 +902,8 @@ carryfs_unmount(struct mount *mp, int mntflags)
 	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
 	(void)VOP_CLOSE(devvp, cm->cm_ronly ? FREAD : FREAD | FWRITE, NOCRED);
 	vput(devvp);
+	cv_destroy(&cm->cm_io_cv);
+	mutex_destroy(&cm->cm_io_lock);
 	kmem_free(cm, sizeof(*cm));
 	mp->mnt_data = NULL;
 	mp->mnt_flag &= ~MNT_LOCAL;
@@ -1280,8 +1426,9 @@ carryfs_read(void *v)
 }
 
 /*
- * Buffered writes into the page cache; strategy writes the pages back.
- * The vnode's times change now and reach the catalog with the data.
+ * Buffered writes into the page cache, a unit at a time as FFS writes a
+ * block at a time; strategy gathers the pages it writes back. The vnode's
+ * times change now and reach the catalog with the data.
  */
 static int
 carryfs_write(void *v)
@@ -1295,10 +1442,12 @@ carryfs_write(void *v)
 	struct vnode *vp = ap->a_vp;
 	struct uio *uio = ap->a_uio;
 	struct carryfs_node *node = VTOCN(vp);
+	const off_t unit = 1 << CARRYFS_UNIT_SHIFT;
 	int ioflag = ap->a_ioflag;
-	off_t oldoff, end, size;
-	size_t resid;
-	int error;
+	off_t oldoff, end, size, off, newoff, preallocoff, endallocoff;
+	size_t resid, bytelen;
+	bool overwrite;
+	int error = 0, flags;
 
 	switch (vp->v_type) {
 	case VREG:
@@ -1322,23 +1471,51 @@ carryfs_write(void *v)
 	resid = uio->uio_resid;
 	end = uio->uio_offset + uio->uio_resid;
 	size = vp->v_size;
-	if (end > size) {
-		/* Hint UVM not to read the extended part, and zero its tail. */
-		uvm_vnp_setwritesize(vp, end);
-		if (end % PAGE_SIZE != 0)
-			ubc_zerorange(&vp->v_uobj, end, round_page(end) - end,
-			    UBC_VNODE_FLAGS(vp));
+	/* Whole units past the old end hold nothing to read in. */
+	preallocoff = round_page(roundup(MAX(size, oldoff), unit));
+	endallocoff = MAX(size, end) - MAX(size, end) % unit;
+	while (uio->uio_resid > 0) {
+		off = uio->uio_offset;
+		bytelen = MIN((size_t)(unit - off % unit), uio->uio_resid);
+		/*
+		 * A write of a whole unit, or of new whole units past the
+		 * end, overwrites every byte of its pages: UBC need not read
+		 * them, and maps them only through the direct map, which
+		 * spares writeback a TLB shootdown per page.
+		 */
+		overwrite = (off >= preallocoff && off < endallocoff) ||
+		    ((vp->v_vflag & VV_MAPPED) == 0 && off % unit == 0 &&
+		    bytelen == (size_t)unit);
+		newoff = off + bytelen;
+		if (vp->v_size < newoff)
+			uvm_vnp_setwritesize(vp, newoff);
+		flags = UBC_WRITE | (overwrite ? UBC_FAULTBUSY : 0);
+		error = ubc_uiomove(&vp->v_uobj, uio, bytelen,
+		    IO_ADV_DECODE(ioflag), flags | UBC_VNODE_FLAGS(vp));
+		if (vp->v_size < newoff)
+			uvm_vnp_setsize(vp, newoff);
+		if (error != 0)
+			break;
+		/* Write back each unit once it is whole, without waiting. */
+		if (off >> CARRYFS_UNIT_SHIFT !=
+		    uio->uio_offset >> CARRYFS_UNIT_SHIFT) {
+			rw_enter(vp->v_uobj.vmobjlock, RW_WRITER);
+			error = VOP_PUTPAGES(vp,
+			    (off >> CARRYFS_UNIT_SHIFT) << CARRYFS_UNIT_SHIFT,
+			    (uio->uio_offset >> CARRYFS_UNIT_SHIFT) <<
+			    CARRYFS_UNIT_SHIFT, PGO_CLEANIT | PGO_LAZY);
+			if (error != 0)
+				break;
+		}
 	}
-	error = ubc_uiomove(&vp->v_uobj, uio, uio->uio_resid,
-	    IO_ADV_DECODE(ioflag), UBC_WRITE | UBC_VNODE_FLAGS(vp));
 	if (error != 0) {
-		uvm_vnp_setsize(vp, size);
+		/* Undo the growth: nothing past the old end was written. */
+		if (vp->v_size > size)
+			(void)carryfs_truncate(vp, size);
 		uio->uio_offset = oldoff;
 		uio->uio_resid = resid;
 		return error;
 	}
-	if (end > size)
-		uvm_vnp_setsize(vp, end);
 	carryfs_stamp(&node->cn_attr.modified);
 	node->cn_attr.changed = node->cn_attr.modified;
 	if (ioflag & IO_SYNC) {
@@ -1373,7 +1550,11 @@ carryfs_fsync(void *v)
 		    ((flags & FSYNC_WAIT) ? PGO_SYNCIO : 0) |
 		    (ap->a_offlo == 0 && ap->a_offhi == 0 ? PGO_ALLPAGES : 0));
 	}
-	if (error != 0 || (flags & FSYNC_LAZY) != 0)
+	/*
+	 * A lazy sync leaves publication to VFS_SYNC, and reclaim, through
+	 * vinvalbuf(V_SAVE), needs only this vnode's pages on their way.
+	 */
+	if (error != 0 || (flags & (FSYNC_LAZY | FSYNC_RECLAIM)) != 0)
 		return error;
 	/* One publication for every dirty file, which later fsyncs share. */
 	error = carryfs_flush_files(vp->v_mount);
@@ -1818,11 +1999,15 @@ carryfs_strategy(void *v)
 	struct buf *bp = ap->a_bp;
 	struct carryfs_node *node = VTOCN(vp);
 	uint64_t offset = (uint64_t)bp->b_blkno << DEV_BSHIFT, allocated;
+	bool async = false;
 	int error;
 
 	if (BUF_ISREAD(bp)) {
 		error = carryfs_rust_read(VTOCM(vp), node->cn_object, offset,
-		    bp->b_bcount, bp->b_data);
+		    bp->b_bcount, bp->b_data, bp, &async);
+		/* The read's completion ends the buffer. */
+		if (async)
+			return 0;
 	} else {
 		error = carryfs_rust_write(VTOCM(vp), node->cn_object, offset,
 		    bp->b_bcount, bp->b_data, vp->v_size,
@@ -1999,11 +2184,19 @@ carryfs_modcmd(modcmd_t cmd, void *arg)
 		error = carryfs_rust_init();
 		if (error != 0)
 			return error;
+		error = workqueue_create(&carryfs_wq, "carryfsio",
+		    carryfs_rio_work, NULL, PRI_BIO, IPL_BIO,
+		    WQ_MPSAFE | WQ_PERCPU);
+		if (error != 0) {
+			carryfs_rust_fini();
+			return error;
+		}
 		carryfs_bh_cache = pool_cache_init(sizeof(struct carryfs_bh), 0,
 		    0, 0, "carryfsbh", NULL, IPL_NONE, NULL, NULL, NULL);
 		error = vfs_attach(&carryfs_vfsops);
 		if (error != 0) {
 			pool_cache_destroy(carryfs_bh_cache);
+			workqueue_destroy(carryfs_wq);
 			carryfs_rust_fini();
 		}
 		return error;
@@ -2012,6 +2205,7 @@ carryfs_modcmd(modcmd_t cmd, void *arg)
 		if (error != 0)
 			return error;
 		pool_cache_destroy(carryfs_bh_cache);
+		workqueue_destroy(carryfs_wq);
 		carryfs_rust_fini();
 		return 0;
 	default:

@@ -15,6 +15,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/cpu.h>
 #include <sys/systm.h>
 #include <sys/buf.h>
 #include <sys/conf.h>
@@ -855,13 +856,27 @@ carryfs_rio_size(size_t count)
 	return sizeof(struct carryfs_rio) + count * sizeof(struct buf *);
 }
 
+/*
+ * Queue a finished read for verification, on each processor in turn:
+ * completions arrive on the processor that takes the disk's interrupts,
+ * and verifying every read there too held back the next ones.
+ */
+static void
+carryfs_rio_queue(struct carryfs_rio *rio)
+{
+	static volatile unsigned next;
+
+	workqueue_enqueue(carryfs_wq, &rio->rio_work,
+	    cpu_lookup(atomic_inc_uint_nv(&next) % ncpu));
+}
+
 static void
 carryfs_rio_done(struct buf *bp)
 {
 	struct carryfs_rio *rio = bp->b_private;
 
 	if (atomic_dec_uint_nv(&rio->rio_left) == 0)
-		workqueue_enqueue(carryfs_wq, &rio->rio_work, NULL);
+		carryfs_rio_queue(rio);
 }
 
 static void
@@ -925,7 +940,7 @@ carryfs_read_async(struct carryfs_mount *cm, const struct carryfs_run *runs,
 		}
 	}
 	if (atomic_dec_uint_nv(&rio->rio_left) == 0)
-		workqueue_enqueue(carryfs_wq, &rio->rio_work, NULL);
+		carryfs_rio_queue(rio);
 }
 
 int

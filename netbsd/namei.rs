@@ -514,6 +514,8 @@ unsafe extern "C" fn carryfs_rust_setattr(
 pub(crate) fn remove_object(sb: *mut super_block, object: u64) -> Result {
     loop {
         let done = mutate(sb, |state, disk| {
+            // Data the page cache wrote back for it has nowhere to go.
+            state.pending.discard(object);
             let done = crate::write::remove_data_step(sb, state, disk, object)?;
             if done {
                 txn(state).delete(disk, TreeKind::Catalog, &tree::prefix(object, tree::INODE))?;

@@ -5,17 +5,19 @@
 //!
 //! genfs's putpages hands `VOP_STRATEGY` dirty ranges of a file. Each
 //! touched 64 KiB unit is rewritten whole to new blocks: the new bytes over
-//! the old unit, read and verified, or zeros. The units are written and
-//! checksummed, then their extents and checksums replace the old ones in
-//! the open transaction, retiring the old blocks. The volume lock is held
-//! throughout, so no commit sees blocks allocated but unowned.
+//! the old unit, read and verified, or zeros. Strategy gathers the units in
+//! `Pending` and returns; once enough wait, or a sync asks, they are written
+//! in one wave of transfers and checksummed, then their extents and
+//! checksums replace the old ones in the open transaction, retiring the old
+//! blocks. The volume lock is held from allocation to recording, so no
+//! commit sees blocks allocated but unowned.
 
 use core::ffi::c_int;
 
 use kernel::bindings::super_block;
 use kernel::prelude::*;
 
-use crate::edit::Disk;
+use crate::edit::{Disk, Txn};
 use crate::file::{carryfs_write_runs, read_unit, unit_blocks, unit_valid, Run, UNIT_BLOCKS};
 use crate::namei::{begin, edit, now, read_record, set_time, set_u64, txn, write_record, ALLOCATED, CHANGED, MODIFIED, SIZE};
 use crate::node::Time;
@@ -212,65 +214,168 @@ fn mapped(sb: *mut super_block, state: &State, object: u64, first: u64, end: u64
         .sum())
 }
 
-/// Units to write: each one's index and its 64 KiB of new content.
-pub(crate) struct Units {
-    indices: KVec<u64>,
+/// Units the page cache wrote back that wait to be written together:
+/// 8 MiB, enough to keep a device busy in one wave of transfers.
+const PENDING_UNITS: usize = 128;
+
+/// One unit of file data waiting to be written: its 64 KiB of content.
+struct Unit {
+    object: u64,
+    index: u64,
     data: KVec<u8>,
 }
 
-impl Units {
-    fn new() -> Self {
-        Self {
-            indices: KVec::new(),
-            data: KVec::new(),
-        }
+/// An object with units waiting: the size and times to record with them.
+struct Owner {
+    object: u64,
+    size: u64,
+    times: (Time, Time),
+}
+
+/// File data the page cache wrote back and that is not yet on disk, units
+/// in (object, index) order. Strategy writes complete once their units are
+/// here; `flush` writes them all at once and records them. Reads find a
+/// unit here before its stored blocks, which still hold the old content.
+#[derive(Default)]
+pub(crate) struct Pending {
+    units: KVec<Unit>,
+    owners: KVec<Owner>,
+    /// Unit buffers kept from written batches: allocating and freeing
+    /// 64 KiB maps and unmaps kernel memory, a TLB shootdown each time.
+    spare: KVec<KVec<u8>>,
+}
+
+impl Pending {
+    fn position(&self, object: u64, index: u64) -> core::result::Result<usize, usize> {
+        self.units
+            .binary_search_by(|unit| (unit.object, unit.index).cmp(&(object, index)))
     }
 
-    /// Add unit `index`, after the last, filled with its stored content
-    /// for a file whose stored size is `stored`; its 64 KiB.
-    fn add(&mut self, sb: *mut super_block, state: &State, object: u64, stored: u64, index: u64, read: bool) -> Result<&mut [u8]> {
-        self.indices.push(index, GFP_KERNEL)?;
-        let at = self.data.len();
-        self.data.resize(at + UNIT_BYTES, 0, GFP_KERNEL)?;
-        let unit = &mut self.data[at..];
-        if read && index * (UNIT_BYTES as u64) < stored {
-            read_unit(sb, state, object, stored, index, unit)?;
-        }
-        Ok(unit)
+    /// The content of `object`'s unit `index`, if it waits here.
+    pub(crate) fn unit(&self, object: u64, index: u64) -> Option<&[u8]> {
+        self.position(object, index)
+            .ok()
+            .map(|at| &self.units[at].data[..])
+    }
+
+    /// The size `object`'s waiting units record, if any wait.
+    pub(crate) fn size(&self, object: u64) -> Option<u64> {
+        self.owners
+            .iter()
+            .find(|owner| owner.object == object)
+            .map(|owner| owner.size)
+    }
+
+    /// Drop `object`'s units: it is being removed.
+    pub(crate) fn discard(&mut self, object: u64) {
+        self.units.retain(|unit| unit.object != object);
+        self.owners.retain(|owner| owner.object != object);
     }
 }
 
-/// Write `units` as the content of `object` for a file of `size` bytes,
-/// replacing their extents and checksums and recording `size` and the
-/// times; the blocks the file then has. The caller holds the volume lock
-/// with a transaction open.
-fn write_units(
+/// What a unit newly added to the pending ones starts as.
+#[derive(Clone, Copy)]
+enum Start {
+    /// Its stored content, or zeros past the stored size: the new bytes
+    /// cover only part of it.
+    Stored,
+    /// The new bytes, this many from the unit's start, cover every valid
+    /// one: only the rest needs zeros, for growth later.
+    Covered(usize),
+}
+
+/// `object`'s unit `index` among the pending ones, added if missing as
+/// `start` says, for a file of `stored` bytes.
+fn pending_unit<'a>(
     sb: *mut super_block,
-    state: &mut Locked<'_>,
+    state: &'a mut State,
     object: u64,
-    units: &mut Units,
-    size: u64,
-    times: (Time, Time),
-) -> Result<u64> {
+    stored: u64,
+    index: u64,
+    start: Start,
+) -> Result<&'a mut [u8]> {
+    let at = match state.pending.position(object, index) {
+        Ok(at) => at,
+        Err(at) => {
+            let (mut data, zeroed) = match state.pending.spare.pop() {
+                Some(data) => (data, false),
+                None => {
+                    let mut data = KVec::new();
+                    data.resize(UNIT_BYTES, 0, GFP_KERNEL)?;
+                    (data, true)
+                }
+            };
+            match start {
+                Start::Stored if index * (UNIT_BYTES as u64) < stored => {
+                    read_unit(sb, state, object, stored, index, &mut data)?;
+                }
+                Start::Stored if !zeroed => data.fill(0),
+                Start::Covered(len) if !zeroed => data[len..].fill(0),
+                _ => {}
+            }
+            state.pending.units.insert(at, Unit { object, index, data }, GFP_KERNEL)?;
+            at
+        }
+    };
+    Ok(&mut state.pending.units[at].data[..])
+}
+
+/// Write the pending units and record them. The caller holds the lock.
+pub(crate) fn flush(sb: *mut super_block, state: &mut Locked<'_>) -> Result {
+    if state.pending.units.is_empty() {
+        return Ok(());
+    }
+    if state.faulted {
+        return Err(EIO);
+    }
+    commit::make_room(sb, state)?;
+    if state.txn.is_none() {
+        state.txn = Some(Txn::new(&state.root, state.hint)?);
+    }
+    let mut batch = Pending {
+        units: core::mem::take(&mut state.pending.units),
+        owners: core::mem::take(&mut state.pending.owners),
+        spare: KVec::new(),
+    };
+    let result = write_pending(sb, state, &mut batch);
+    for unit in batch.units {
+        if state.pending.spare.len() < PENDING_UNITS {
+            // Only a cache: a buffer that finds no room is freed.
+            let _ = state.pending.spare.push(unit.data, GFP_KERNEL);
+        }
+    }
+    result
+}
+
+/// Write `pending`'s units to new blocks, replacing their extents and
+/// checksums and recording each owner's size and times.
+fn write_pending(sb: *mut super_block, state: &mut Locked<'_>, pending: &mut Pending) -> Result {
+    let size_of = |owners: &[Owner], object: u64| {
+        owners
+            .iter()
+            .find(|owner| owner.object == object)
+            .map_or(0, |owner| owner.size)
+    };
     // Zero each unit past its valid bytes: a block's tail past EOF must be.
-    for (position, index) in units.indices.iter().copied().enumerate() {
-        let valid = unit_valid(size, index);
-        units.data[position * UNIT_BYTES + valid..(position + 1) * UNIT_BYTES].fill(0);
+    let Pending { units, owners, .. } = pending;
+    for unit in units.iter_mut() {
+        let valid = unit_valid(size_of(owners, unit.object), unit.index);
+        unit.data[valid..].fill(0);
     }
     // Replacing writes may borrow from the reserve up to the blocks they
     // retire (FORMAT.md section 6, "Work budgets").
     let mut needed = 0;
     let mut credit = 0;
-    for index in units.indices.iter().copied() {
-        needed += unit_blocks(size, index);
-        credit += mapped(sb, state, object, index * UNIT_BLOCKS, (index + 1) * UNIT_BLOCKS)?;
+    for unit in units.iter() {
+        needed += unit_blocks(size_of(owners, unit.object), unit.index);
+        credit += mapped(sb, state, unit.object, unit.index * UNIT_BLOCKS, (unit.index + 1) * UNIT_BLOCKS)?;
     }
     let enough = |state: &State| state.free_blocks() >= needed + MAINTENANCE_RESERVE.saturating_sub(credit.min(needed));
     if !enough(state) && state.reclaim_pending {
         // Retired blocks of earlier commits come back once one publishes.
         commit::commit(sb, state)?;
         if state.txn.is_none() {
-            state.txn = Some(crate::edit::Txn::new(&state.root, state.hint)?);
+            state.txn = Some(Txn::new(&state.root, state.hint)?);
         }
     }
     if !enough(state) {
@@ -280,8 +385,8 @@ fn write_units(
     edit(sb, state, |state, disk| {
         // Allocate each unit's blocks, as one run or a few.
         let mut runs: KVec<(usize, u64, u64)> = KVec::new();
-        for (position, index) in units.indices.iter().copied().enumerate() {
-            let blocks = unit_blocks(size, index);
+        for (position, unit) in units.iter().enumerate() {
+            let blocks = unit_blocks(size_of(owners, unit.object), unit.index);
             let mut done = 0;
             while done < blocks {
                 let (first, count) = txn(state).allocate_data(disk, blocks - done)?;
@@ -302,39 +407,48 @@ fn write_units(
                 Run {
                     block: first,
                     count: count as u32,
-                    data: units.data[position * UNIT_BYTES + done as usize * BLOCK_BYTES..].as_mut_ptr(),
+                    data: units[position].data[done as usize * BLOCK_BYTES..].as_mut_ptr(),
                 },
                 GFP_KERNEL,
             )?;
             done += count;
         }
-        // SAFETY: Each run points into `units.data`, which outlives the call.
+        // SAFETY: Each run points into a unit's data, which outlives the call.
         if unsafe { carryfs_write_runs(sb, transfers.as_ptr(), transfers.len() as u32) } != 0 {
-            pr_err!("data write failed in object {object}\n");
+            pr_err!("data write failed\n");
             return Err(EIO);
         }
-        record(sb, state, disk, object, units, &runs, size, &uuid, times)
+        // Each owner's units are consecutive.
+        let mut start = 0;
+        while start < units.len() {
+            let object = units[start].object;
+            let end = start + units[start..].iter().take_while(|unit| unit.object == object).count();
+            let owner = owners.iter().find(|owner| owner.object == object).ok_or(EIO)?;
+            record(sb, state, disk, &units[start..end], start, &runs, owner, &uuid)?;
+            start = end;
+        }
+        Ok(())
     })
 }
 
-/// Record the written units: extents, checksums, then the inode; the
-/// blocks the file then has.
+/// Record one owner's written units, `units`, at `base` among the batch's:
+/// extents, checksums, then the inode.
 #[allow(clippy::too_many_arguments)]
 fn record(
     sb: *mut super_block,
     state: &mut State,
     disk: &Disk,
-    object: u64,
-    units: &Units,
+    units: &[Unit],
+    base: usize,
     runs: &[(usize, u64, u64)],
-    size: u64,
+    owner: &Owner,
     uuid: &[u8; 16],
-    (modified, changed): (Time, Time),
-) -> Result<u64> {
+) -> Result {
+    let (object, size, (modified, changed)) = (owner.object, owner.size, owner.times);
     let mut record = read_record(sb, state, object)?;
     let mut allocated = le_u64(&record, ALLOCATED);
-    for (position, index) in units.indices.iter().copied().enumerate() {
-        let valid = unit_valid(size, index);
+    for (position, unit) in units.iter().enumerate() {
+        let (index, valid) = (unit.index, unit_valid(size, unit.index));
         let first_block = index * UNIT_BLOCKS;
         let end = first_block + UNIT_BLOCKS;
         let (floor, found) = read_extents(sb, state, object, first_block, end)?;
@@ -359,26 +473,26 @@ fn record(
             continue;
         }
         let mut logical = first_block;
-        for (_, first, count) in runs.iter().filter(|(owner, _, _)| *owner == position) {
+        for (_, first, count) in runs.iter().filter(|(owner, _, _)| *owner == base + position) {
             before = Some(put_after(state, disk, object, before, logical, *first, *count)?);
             logical += count;
             allocated += count;
         }
         let mut crc = DataUnitCrc::new(uuid, object, index, valid).map_err(errno)?;
-        crc.update(&units.data[position * UNIT_BYTES..position * UNIT_BYTES + valid]);
+        crc.update(&unit.data[..valid]);
         set_checksum(sb, state, disk, object, index, Some(crc.finish().map_err(errno)?))?;
     }
     set_u64(&mut record, SIZE, size);
     set_u64(&mut record, ALLOCATED, allocated);
     set_time(&mut record, MODIFIED, modified);
     set_time(&mut record, CHANGED, changed);
-    write_record(state, disk, object, &record)?;
-    Ok(allocated)
+    write_record(state, disk, object, &record)
 }
 
 /// `VOP_STRATEGY` write: `len` bytes at `data` are `object`'s from
 /// `offset`, page-aligned, of a file whose size in the page cache is
-/// `cached`. The times are the vnode's; `allocated` gets the file's blocks.
+/// `cached`. The times are the vnode's; `allocated` gets the file's
+/// recorded blocks.
 #[no_mangle]
 unsafe extern "C" fn carryfs_rust_write(
     sb: *mut super_block,
@@ -403,36 +517,46 @@ fn write(sb: *mut super_block, object: u64, offset: u64, data: &[u8], cached: u6
     let unit = UNIT_BYTES as u64;
     let end = offset.checked_add(data.len() as u64).ok_or(EFBIG)?;
     let mut state = begin(sb)?;
-    let stored = le_u64(&read_record(sb, &state, object)?, SIZE);
+    let record = read_record(sb, &state, object)?;
+    let (stored, allocated) = (le_u64(&record, SIZE), le_u64(&record, ALLOCATED));
     if data.is_empty() || offset >= cached {
-        return Ok(le_u64(&read_record(sb, &state, object)?, ALLOCATED));
+        return Ok(allocated);
     }
+    // The size the units already waiting record, else the stored one.
+    let base = state.pending.size(object).unwrap_or(stored);
     let (first, last) = (offset / unit, (end - 1) / unit);
     // Growth stops at the last unit written, so a later batch never takes an
     // unwritten hole for a backed partial tail.
-    let size = cached.min((last + 1) * unit).max(stored);
-    // A stored partial tail that the file grew past changes its valid
-    // length, and so its checksum and blocks ("Growing a file").
-    let tail = (size > stored && stored % unit != 0)
-        .then_some(stored / unit)
-        .filter(|tail| !(first..=last).contains(tail));
-    let mut units = Units::new();
-    if let Some(tail) = tail.filter(|tail| *tail < first) {
-        units.add(sb, &state, object, stored, tail, true)?;
+    let size = cached.min((last + 1) * unit).max(base);
+    // A partial tail that the file grew past changes its valid length, and
+    // so its checksum and blocks ("Growing a file").
+    if let Some(tail) = (size > base && base % unit != 0)
+        .then_some(base / unit)
+        .filter(|tail| !(first..=last).contains(tail))
+    {
+        pending_unit(sb, &mut state, object, stored, tail, Start::Stored)?;
     }
     for index in first..=last {
         let start = index * unit;
         let (low, high) = (offset.max(start), end.min(start + unit));
         // The old content matters unless the new bytes cover every valid one.
         let whole = low == start && high >= start + unit_valid(size, index) as u64;
-        let content = units.add(sb, &state, object, stored, index, !whole)?;
+        let begin = if whole { Start::Covered((high - start) as usize) } else { Start::Stored };
+        let content = pending_unit(sb, &mut state, object, stored, index, begin)?;
         content[(low - start) as usize..(high - start) as usize]
             .copy_from_slice(&data[(low - offset) as usize..(high - offset) as usize]);
     }
-    if let Some(tail) = tail.filter(|tail| *tail > last) {
-        units.add(sb, &state, object, stored, tail, true)?;
+    match state.pending.owners.iter_mut().find(|owner| owner.object == object) {
+        Some(owner) => {
+            owner.size = size;
+            owner.times = times;
+        }
+        None => state.pending.owners.push(Owner { object, size, times }, GFP_KERNEL)?,
     }
-    write_units(sb, &mut state, object, &mut units, size, times)
+    if state.pending.units.len() >= PENDING_UNITS {
+        flush(sb, &mut state)?;
+    }
+    Ok(allocated)
 }
 
 /// `VOP_SETATTR` of a size: change `object`'s size to `size` once glue.c
@@ -449,7 +573,12 @@ unsafe extern "C" fn carryfs_rust_truncate(sb: *mut super_block, object: u64, si
 
 fn truncate(sb: *mut super_block, object: u64, size: u64) -> Result<u64> {
     let unit = UNIT_BYTES as u64;
-    let old = le_u64(&read_record(sb, &*begin(sb)?, object)?, SIZE);
+    let old = {
+        // The written-back pages first: the catalog then holds all data.
+        let mut state = begin(sb)?;
+        flush(sb, &mut state)?;
+        le_u64(&read_record(sb, &state, object)?, SIZE)
+    };
     if size < old {
         // Whole units past the new size first, each step a valid file whose
         // size stays rounded up to the kept units.
@@ -467,11 +596,15 @@ fn truncate(sb: *mut super_block, object: u64, size: u64) -> Result<u64> {
     let time = now();
     let tail = if size < stored { size } else { stored };
     if size != stored && tail % unit != 0 {
-        let mut units = Units::new();
-        units.add(sb, &state, object, stored, tail / unit, true)?;
-        let allocated = write_units(sb, &mut state, object, &mut units, size, (time, time))?;
+        let mut rewrite = Pending::default();
+        let mut data = KVec::new();
+        data.resize(UNIT_BYTES, 0, GFP_KERNEL)?;
+        read_unit(sb, &state, object, stored, tail / unit, &mut data)?;
+        rewrite.units.push(Unit { object, index: tail / unit, data }, GFP_KERNEL)?;
+        rewrite.owners.push(Owner { object, size, times: (time, time) }, GFP_KERNEL)?;
+        write_pending(sb, &mut state, &mut rewrite)?;
         if size < stored {
-            return Ok(allocated);
+            return Ok(le_u64(&read_record(sb, &state, object)?, ALLOCATED));
         }
     }
     edit(sb, &mut state, |state, disk| {

@@ -12,28 +12,97 @@ pub(crate) fn available() -> bool {
     __cpuid(1).ecx & (1 << 20) != 0
 }
 
-/// The reflected CRC32C register after `len` bytes at `data`, without pre-
-/// or post-inversion: `ondisk::crc::extend` in a module build.
-#[no_mangle]
-extern "C" fn carryfs_crc32c(crc: u32, data: *const u8, len: usize) -> u32 {
-    // SAFETY: `ondisk::crc` passes a live slice's pointer and length.
-    let bytes = unsafe { core::slice::from_raw_parts(data, len) };
+/// The reflected CRC32C polynomial.
+const POLY: u32 = 0x82F6_3B78;
+
+/// Bytes in each of the three blocks a round checksums at once.
+const BLOCK: usize = 4096;
+
+/// `a * b` modulo the polynomial, in the reflected representation, where
+/// `1 << 31` is 1 (zlib's `multmodp`).
+const fn multiply(a: u32, mut b: u32) -> u32 {
+    let mut product = 0;
+    let mut bit = 1 << 31;
+    while bit != 0 {
+        if a & bit != 0 {
+            product ^= b;
+        }
+        bit >>= 1;
+        b = if b & 1 != 0 { (b >> 1) ^ POLY } else { b >> 1 };
+    }
+    product
+}
+
+/// `x^(8 * bytes)` modulo the polynomial: the factor that runs a CRC
+/// register over `bytes` zero bytes.
+const fn zeros(bytes: usize) -> u32 {
+    let (mut power, mut square, mut bits) = (1 << 31, 1 << 30, 8 * bytes);
+    while bits != 0 {
+        if bits & 1 != 0 {
+            power = multiply(power, square);
+        }
+        square = multiply(square, square);
+        bits >>= 1;
+    }
+    power
+}
+
+const ONE_BLOCK: u32 = zeros(BLOCK);
+const TWO_BLOCKS: u32 = zeros(2 * BLOCK);
+
+fn word(crc: u64, bytes: &[u8; 8]) -> u64 {
+    let mut crc = crc;
+    // SAFETY: `carryfs_rust_init` refuses processors without SSE4.2.
+    unsafe {
+        asm!("crc32 {crc}, {word}", crc = inout(reg) crc, word = in(reg) u64::from_le_bytes(*bytes),
+            options(pure, nomem, nostack));
+    }
+    crc
+}
+
+/// The CRC register after `bytes`, one instruction after another.
+fn serial(crc: u32, bytes: &[u8]) -> u32 {
     let (words, rest) = bytes.as_chunks::<8>();
     let mut wide = u64::from(crc);
-    for word in words {
-        // SAFETY: `carryfs_rust_init` refuses processors without SSE4.2.
-        unsafe {
-            asm!("crc32 {crc}, {word}", crc = inout(reg) wide, word = in(reg) u64::from_le_bytes(*word),
-                options(pure, nomem, nostack));
-        }
+    for chunk in words {
+        wide = word(wide, chunk);
     }
     let mut crc = wide as u32;
     for &byte in rest {
-        // SAFETY: As above.
+        // SAFETY: As in `word`.
         unsafe {
             asm!("crc32 {crc:e}, {byte}", crc = inout(reg) crc, byte = in(reg_byte) byte,
                 options(pure, nomem, nostack));
         }
     }
     crc
+}
+
+/// The reflected CRC32C register after `len` bytes at `data`, without pre-
+/// or post-inversion: `ondisk::crc::extend` in a module build.
+///
+/// Each `crc32` waits three cycles for the one before it but the processor
+/// starts one a cycle, so a round runs three blocks as independent chains,
+/// then joins them: the register is linear, so running it over `a || b`
+/// gives `run(a) * x^(8|b|) ^ run_from_zero(b)`. A 64 KiB data unit, which
+/// a read verifies before the reader may see it, takes about a third of the
+/// time it took serially.
+#[no_mangle]
+extern "C" fn carryfs_crc32c(crc: u32, data: *const u8, len: usize) -> u32 {
+    // SAFETY: `ondisk::crc` passes a live slice's pointer and length.
+    let bytes = unsafe { core::slice::from_raw_parts(data, len) };
+    let (rounds, rest) = bytes.as_chunks::<{ 3 * BLOCK }>();
+    let mut crc = crc;
+    for round in rounds {
+        let (a, b, c) = (&round[..BLOCK], &round[BLOCK..2 * BLOCK], &round[2 * BLOCK..]);
+        let (mut x, mut y, mut z) = (u64::from(crc), 0, 0);
+        let (a, b, c) = (a.as_chunks::<8>().0, b.as_chunks::<8>().0, c.as_chunks::<8>().0);
+        for i in 0..BLOCK / 8 {
+            x = word(x, &a[i]);
+            y = word(y, &b[i]);
+            z = word(z, &c[i]);
+        }
+        crc = multiply(x as u32, TWO_BLOCKS) ^ multiply(y as u32, ONE_BLOCK) ^ z as u32;
+    }
+    serial(crc, rest)
 }

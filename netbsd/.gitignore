@@ -1,0 +1,6 @@
+# bsd.kmodule.mk and cargo output
+*.o
+*.a
+*.kmod
+*.kmod.map
+target/

@@ -1,0 +1,23 @@
+# The Rust half of carryfs.kmod. `make` (netbsd/Makefile) builds it with
+# -Z build-std, so core and alloc share its kernel code generation flags.
+[package]
+name = "carryfs-netbsd"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+
+[lib]
+name = "carryfs"
+path = "lib.rs"
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 2
+debug = 1
+
+# Not a member of the root workspace: it builds only for the kernel target.
+[workspace]

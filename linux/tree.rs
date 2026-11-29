@@ -213,6 +213,23 @@ pub(crate) struct Position {
     pub(crate) level: Option<u8>,
 }
 
+/// The leaf a `floor_near` search ended in, with its first and last keys.
+pub(crate) struct Finger<'a> {
+    leaf: Option<(Page<'a>, Position)>,
+    first: KVec<u8>,
+    last: KVec<u8>,
+}
+
+impl Finger<'_> {
+    pub(crate) fn new() -> Self {
+        Self {
+            leaf: None,
+            first: KVec::new(),
+            last: KVec::new(),
+        }
+    }
+}
+
 pub(crate) struct Summary {
     first: KVec<u8>,
     last: KVec<u8>,
@@ -606,6 +623,89 @@ impl<'a> Tree<'a> {
                 }
             })?
             .flatten())
+    }
+
+    /// `floor`, answered in `finger`'s leaf when `key` lies within it, else
+    /// by a search from the root that leaves `finger` on the leaf it ends in.
+    /// A run of searches near one another, as the writable-mount check makes
+    /// beside its scan, skips the internal pages, which are scanned linearly.
+    pub(crate) fn floor_near<T>(
+        &self,
+        finger: &mut Finger<'a>,
+        key: &[u8],
+        f: impl FnOnce(&[u8], &[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let inside = finger.leaf.is_some()
+            && compare(key, &finger.first) != Ordering::Less
+            && compare(key, &finger.last) != Ordering::Greater;
+        if !inside {
+            finger.leaf = None;
+            let Some((page, at)) = self.leaf_for(key)? else {
+                return Ok(None);
+            };
+            let view = self.view(&page, at)?;
+            let mut records = view.records();
+            // Only an empty tree's root leaf has no records.
+            let Some((first, _)) = records.next() else {
+                return Ok(None);
+            };
+            let last = records.last().map_or(first, |(last, _)| last);
+            finger.first.clear();
+            append(&mut finger.first, first)?;
+            finger.last.clear();
+            append(&mut finger.last, last)?;
+            finger.leaf = Some((page, at));
+        }
+        let (page, at) = finger.leaf.as_ref().ok_or(EIO)?;
+        let view = self.view(page, *at)?;
+        let mut offsets = [0; SEARCH_RECORDS];
+        let Some((_, from)) = view.floor_record(key, compare, &mut offsets) else {
+            return Ok(None);
+        };
+        let Some((found, value)) = from.clone().next() else {
+            return Ok(None);
+        };
+        f(found, value).map(Some)
+    }
+
+    /// `get` by way of `floor_near`.
+    pub(crate) fn get_near<T>(
+        &self,
+        finger: &mut Finger<'a>,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        Ok(self
+            .floor_near(finger, key, |found, value| {
+                if found == key {
+                    f(value).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })?
+            .flatten())
+    }
+
+    /// The leaf that holds the last record whose key is at most `key`, as
+    /// `floor` descends to it; `None` when every key is greater.
+    fn leaf_for(&self, key: &[u8]) -> Result<Option<(Page<'a>, Position)>> {
+        let mut at = self.root_position();
+        let mut page = self.load(at, None)?;
+        loop {
+            let view = self.view(&page, at)?;
+            if view.level == 0 {
+                return Ok(Some((page, at)));
+            }
+            let Some((_, from)) = view.floor_record(key, compare, &mut []) else {
+                return Ok(None);
+            };
+            let Some((_, value)) = from.clone().next() else {
+                return Ok(None);
+            };
+            let child = self.child(at, view.level, value);
+            let next = self.load(child, Some(from))?;
+            (page, at) = (next, child);
+        }
     }
 
     /// Calls `f` with each record whose key is at least `start`, in key

@@ -4,3 +4,4 @@
 *.kmod
 *.kmod.map
 target/
+mount_carryfs_native

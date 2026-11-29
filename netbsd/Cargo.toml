@@ -12,6 +12,14 @@ name = "carryfs"
 path = "lib.rs"
 crate-type = ["staticlib"]
 
+[dependencies]
+kernel = { path = "kernel", package = "carryfs-netbsd-kernel" }
+
+# `ondisk/` calls the kernel's CRC32C in module builds, as in Linux's, and
+# tests its own crate's `std` feature, which this crate never has.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(MODULE)", 'cfg(feature, values("std"))'] }
+
 [profile.release]
 panic = "abort"
 lto = true

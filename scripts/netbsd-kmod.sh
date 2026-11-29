@@ -10,3 +10,4 @@ S=${S:-/usr/src/sys}
 rustup target list --installed | grep -qx x86_64-unknown-none ||
     { echo 'Missing Rust target: rustup target add x86_64-unknown-none' >&2; exit 1; }
 make S="$S" "$@"
+cc -std=c11 -O2 -Wall -Wextra -Werror -o mount_carryfs_native mount_native.c

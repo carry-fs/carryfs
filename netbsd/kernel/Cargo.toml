@@ -1,0 +1,12 @@
+# The subset of the Linux kernel crate's API the shared engine files use
+# (linux/{tree,edit,space,commit,check}.rs), over NetBSD kernel services.
+[package]
+name = "carryfs-netbsd-kernel"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+
+[lib]
+name = "kernel"
+path = "lib.rs"

@@ -20,7 +20,10 @@ RUST_TARGET=	x86_64-unknown-none
 # unstable flags on a stable compiler. Without the compiler-builtins `mem`
 # feature, memcpy and friends resolve to the kernel's.
 # x86_64-unknown-none is soft-float with no red zone.
-RUST_FLAGS=	-C relocation-model=static -C code-model=kernel -Z plt=yes
+RUST_FLAGS=	-C relocation-model=static -C code-model=kernel -Z plt=yes \
+		--cfg MODULE
+# Frame pointers, as the kernel's C has, so ddb(4) traces through Rust.
+RUST_FLAGS+=	-C force-frame-pointers=yes
 
 # Cargo decides whether the library is current.
 .PHONY: libcarryfs.a

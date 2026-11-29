@@ -11,7 +11,8 @@
 #   scripts/kernel-modules.sh SRC OUT [RELEASE_URL]
 #
 # With RELEASE_URL, the release's download URL, kernels that already have
-# a published module are skipped.
+# a published module are skipped. A kernel that fails to build does not stop
+# the others; the script then exits nonzero.
 set -euo pipefail
 
 fail() {
@@ -24,6 +25,7 @@ src=$(readlink -f "$1")
 mkdir -p "$2"
 out=$(readlink -f "$2")
 release_url=${3:-}
+failed=
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$src/Cargo.toml" | head -n 1)
 [[ -n $version ]] || fail "cannot read the version from $src/Cargo.toml"
 # shellcheck source=/dev/null
@@ -51,7 +53,11 @@ build() {
 	# A fresh tree per kernel, so no object from another kernel's build is reused.
 	tree=$(mktemp -d)
 	cp -a "$src/." "$tree"
-	"$tree/scripts/kernel-build.sh" "$kdir"
+	if ! "$tree/scripts/kernel-build.sh" "$kdir"; then
+		failed="$failed $kernel"
+		rm -rf "$tree"
+		return
+	fi
 	vermagic=$(modinfo -F vermagic "$tree/linux/carryfs.ko")
 	[[ ${vermagic%% *} == "$kernel" ]] || fail "built for ${vermagic%% *}, wanted $kernel"
 	cp "$tree/linux/carryfs.ko" "$out/$name"
@@ -75,6 +81,11 @@ case $ID in
 			apt-cache show "linux-lib-rust-$kernel" >/dev/null 2>&1 || continue
 			apt-get install -y -q --no-install-recommends "linux-headers-$kernel" "linux-lib-rust-$kernel"
 			kdir=/usr/src/linux-headers-$kernel
+			# Backported (HWE) headers link rust to a linux-hwe-*-lib-rust directory
+			# that no package installs; the libraries are in linux-lib-rust.
+			if [[ ! -e $kdir/rust ]]; then
+				ln -sfn "../linux-lib-rust-$kernel/rust" "$kdir/rust"
+			fi
 			# The rustc that built the kernel, which Ubuntu versions as rustc-1.NN.
 			rust=$(sed -n 's/^CONFIG_RUSTC_VERSION_TEXT="\{0,1\}rustc \([0-9]*\.[0-9]*\).*/\1/p' \
 				"$kdir/include/config/auto.conf")
@@ -106,3 +117,4 @@ case $ID in
 		;;
 	*) fail "unsupported distribution $ID" ;;
 esac
+[[ -z $failed ]] || fail "failed to build for:$failed"

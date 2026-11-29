@@ -83,7 +83,9 @@ jobs:
         run: |
           scripts/kernel-modules.sh release-source modules \
             "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+      # The modules that built are published even when another kernel failed.
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
           name: modules-${{ strategy.job-index }}
           path: modules
@@ -92,7 +94,7 @@ jobs:
 
   publish:
     needs: [release, build]
-    if: needs.release.outputs.tag != '' && !inputs.dry-run
+    if: always() && needs.release.outputs.tag != '' && !inputs.dry-run
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

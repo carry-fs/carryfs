@@ -104,16 +104,22 @@ fn unit_name(device: &Path) -> Result<String> {
 
 /// Mount `device` at `directory` and serve it until unmount.
 pub fn serve(device: &Path, directory: &Path, options: &str) -> Result<()> {
-    let options = parse_options(options, ROOT)?;
+    let mut options = parse_options(options, ROOT)?;
+    // Before any thread starts, so that every thread inherits the mask.
+    let signals = signals::block()?;
+    // Serialize startup with an earlier daemon that is still exiting.
+    let _lock = lock_device(device)?;
+    // A volume CarryFS 0.1.0 formatted mounts read-only until upgraded. The
+    // kernel mount below fixes the mode before the volume opens.
+    if !options.read_only {
+        let info = Volume::open(Disk::open(device, MountMode::ReadOnly)?)?.info()?;
+        options.read_only = info.revision < u32::from(carryfs_core::REVISION);
+    }
     let mode = if options.read_only {
         MountMode::ReadOnly
     } else {
         MountMode::ReadWrite
     };
-    // Before any thread starts, so that every thread inherits the mask.
-    let signals = signals::block()?;
-    // Serialize startup with an earlier daemon that is still exiting.
-    let _lock = lock_device(device)?;
     let fuse = OpenOptions::new()
         .read(true)
         .write(true)

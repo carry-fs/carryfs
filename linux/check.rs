@@ -6,7 +6,7 @@ use crate::ondisk::format::{
     self, checksum_slot, extra_links, link_hash, TreeKind, TreeRef,
 };
 use crate::namei::DIRECTORY;
-use crate::tree::{self, be_u64, le_u64, Link, Tree};
+use crate::tree::{self, be_u64, le_u64, Finger, Link, Tree};
 use crate::volume::State;
 use kernel::bindings::super_block;
 use kernel::prelude::*;
@@ -276,6 +276,10 @@ fn catalog(sb: *mut super_block, state: &State) -> Result {
     // The last parent whose chain reached the root: its other children need
     // no second walk. A directory's objects mostly follow one another.
     let mut rooted = 1;
+    // Entries mostly name objects created one after another, and an
+    // object's extents and checksums sit beside each other in the scan.
+    let mut targets = Finger::new();
+    let mut nearby = Finger::new();
     catalog.scan(&[], &mut |key, value| {
         let owner = be_u64(key, 0);
         if owner >= state.root.next_object {
@@ -354,11 +358,14 @@ fn catalog(sb: *mut super_block, state: &State) -> Result {
                 if target <= 1 || target >= state.root.next_object {
                     return Err(bad("invalid entry target"));
                 }
-                let inode = record(sb, state, target)?;
-                if inode[0] != value[8]
-                    || inode[1] & 1 != 0
-                    || (inode[0] == DIRECTORY && le_u64(&inode, 8) != owner)
-                {
+                let matches = catalog
+                    .get_near(&mut targets, &tree::prefix(target, tree::INODE), |inode| {
+                        Ok(inode[0] == value[8]
+                            && inode[1] & 1 == 0
+                            && (inode[0] != DIRECTORY || le_u64(inode, 8) == owner))
+                    })?
+                    .ok_or_else(|| bad("missing inode record"))?;
+                if !matches {
                     return Err(bad("directory target type or parent mismatch"));
                 }
                 current.children += 1;
@@ -382,7 +389,7 @@ fn catalog(sb: *mut super_block, state: &State) -> Result {
                 while unit < last {
                     let next = ((unit / 256 + 1) * 256).min(last);
                     let key = tree::numbered_key(owner, tree::CHECKSUMS, unit / 256);
-                    let present = catalog.get(&key, |group| {
+                    let present = catalog.get_near(&mut nearby, &key, |group| {
                         for unit in unit..next {
                             if checksum_slot(group, (unit % 256) as usize)
                                 .map_err(crate::errno)?
@@ -420,7 +427,8 @@ fn catalog(sb: *mut super_block, state: &State) -> Result {
                     while block < end {
                         if !(held.0..held.1).contains(&block) {
                             held = catalog
-                                .floor(
+                                .floor_near(
+                                    &mut nearby,
                                     &tree::numbered_key(owner, tree::EXTENT, block),
                                     |key, extent| {
                                         let start = be_u64(key, 9);

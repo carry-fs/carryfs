@@ -205,16 +205,98 @@ int (**carryfs_vnodeop_p)(void *);
  * Kernel services for Rust.
  */
 
+/*
+ * Rust's heap. kmem(9) maps an allocation larger than a page into kernel
+ * memory and unmaps it when freed, a TLB shootdown on every processor each
+ * time; read-ahead lists and data units are that large. Freed blocks of
+ * each power-of-two size above a page are kept for reuse, a few per size.
+ */
+#define CARRYFS_HEAP_MIN	13	/* 8 KiB */
+#define CARRYFS_HEAP_MAX	22	/* 4 MiB */
+#define CARRYFS_HEAP_KEEP	8
+
+struct carryfs_free_block {
+	struct carryfs_free_block *next;
+};
+
+static struct {
+	kmutex_t			lock;
+	struct carryfs_free_block	*blocks[CARRYFS_HEAP_MAX + 1];
+	unsigned			count[CARRYFS_HEAP_MAX + 1];
+} carryfs_heap;
+
+/* The size class of `size`, or 0 for kmem(9) as is. */
+static unsigned
+carryfs_heap_class(size_t size)
+{
+	unsigned class = CARRYFS_HEAP_MIN;
+
+	if (size <= PAGE_SIZE || size > (1UL << CARRYFS_HEAP_MAX))
+		return 0;
+	while ((1UL << class) < size)
+		class++;
+	return class;
+}
+
 void *
 carryfs_alloc(size_t size)
 {
-	return kmem_alloc(size, KM_SLEEP);
+	unsigned class = carryfs_heap_class(size);
+	struct carryfs_free_block *block = NULL;
+
+	if (class == 0)
+		return kmem_alloc(size, KM_SLEEP);
+	mutex_enter(&carryfs_heap.lock);
+	if ((block = carryfs_heap.blocks[class]) != NULL) {
+		carryfs_heap.blocks[class] = block->next;
+		carryfs_heap.count[class]--;
+	}
+	mutex_exit(&carryfs_heap.lock);
+	return block != NULL ? (void *)block : kmem_alloc(1UL << class, KM_SLEEP);
 }
 
 void
 carryfs_free(void *ptr, size_t size)
 {
-	kmem_free(ptr, size);
+	unsigned class = carryfs_heap_class(size);
+	struct carryfs_free_block *block = ptr;
+
+	if (class == 0) {
+		kmem_free(ptr, size);
+		return;
+	}
+	mutex_enter(&carryfs_heap.lock);
+	if (carryfs_heap.count[class] < CARRYFS_HEAP_KEEP) {
+		block->next = carryfs_heap.blocks[class];
+		carryfs_heap.blocks[class] = block;
+		carryfs_heap.count[class]++;
+		block = NULL;
+	}
+	mutex_exit(&carryfs_heap.lock);
+	if (block != NULL)
+		kmem_free(block, 1UL << class);
+}
+
+static void
+carryfs_heap_init(void)
+{
+	mutex_init(&carryfs_heap.lock, MUTEX_DEFAULT, IPL_NONE);
+}
+
+static void
+carryfs_heap_fini(void)
+{
+	struct carryfs_free_block *block;
+	unsigned class;
+
+	for (class = CARRYFS_HEAP_MIN; class <= CARRYFS_HEAP_MAX; class++) {
+		while ((block = carryfs_heap.blocks[class]) != NULL) {
+			carryfs_heap.blocks[class] = block->next;
+			kmem_free(block, 1UL << class);
+		}
+		carryfs_heap.count[class] = 0;
+	}
+	mutex_destroy(&carryfs_heap.lock);
 }
 
 void
@@ -2219,24 +2301,26 @@ carryfs_modcmd(modcmd_t cmd, void *arg)
 
 	switch (cmd) {
 	case MODULE_CMD_INIT:
+		carryfs_heap_init();
 		error = carryfs_rust_init();
 		if (error != 0)
-			return error;
+			goto heap;
 		error = workqueue_create(&carryfs_wq, "carryfsio",
 		    carryfs_rio_work, NULL, PRI_BIO, IPL_BIO,
 		    WQ_MPSAFE | WQ_PERCPU);
-		if (error != 0) {
-			carryfs_rust_fini();
-			return error;
-		}
+		if (error != 0)
+			goto rust;
 		carryfs_bh_cache = pool_cache_init(sizeof(struct carryfs_bh), 0,
 		    0, 0, "carryfsbh", NULL, IPL_NONE, NULL, NULL, NULL);
 		error = vfs_attach(&carryfs_vfsops);
-		if (error != 0) {
-			pool_cache_destroy(carryfs_bh_cache);
-			workqueue_destroy(carryfs_wq);
-			carryfs_rust_fini();
-		}
+		if (error == 0)
+			return 0;
+		pool_cache_destroy(carryfs_bh_cache);
+		workqueue_destroy(carryfs_wq);
+	rust:
+		carryfs_rust_fini();
+	heap:
+		carryfs_heap_fini();
 		return error;
 	case MODULE_CMD_FINI:
 		error = vfs_detach(&carryfs_vfsops);
@@ -2245,6 +2329,7 @@ carryfs_modcmd(modcmd_t cmd, void *arg)
 		pool_cache_destroy(carryfs_bh_cache);
 		workqueue_destroy(carryfs_wq);
 		carryfs_rust_fini();
+		carryfs_heap_fini();
 		return 0;
 	default:
 		return ENOTTY;

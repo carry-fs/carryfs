@@ -1,3 +1,4 @@
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -20,7 +21,6 @@ class NativeInstallTests(unittest.TestCase):
         self.payload.mkdir()
         for directory in ("bin", "var/run", "var/tmp", "usr/sbin", "etc/udisks2", f"lib/modules/{KERNEL}"):
             (self.host / directory).mkdir(parents=True, exist_ok=True)
-        self.kernel_config()
         for name, content in {
             "carryfs": "cli-v1", "carryfs-fuse": "fuse-v1", "VERSION": "0.1.0\n",
             "61-carryfs.rules": "CarryFS rule\n",
@@ -64,12 +64,6 @@ fi''')
     def module(self, kernel=KERNEL):
         return self.host / f"lib/modules/{kernel}/updates/carryfs.ko"
 
-    def kernel_config(self, kernel=KERNEL):
-        path = self.host / f"lib/modules/{kernel}/build/include/config/auto.conf"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("CONFIG_RUST=y\n")
-        return path
-
     def snapshot(self):
         result = {}
         for directory in ("usr", "etc", "lib"):
@@ -110,7 +104,6 @@ fi''')
                          str(self.host / "usr/libexec/carryfs/carryfs-fuse"))
         other = "7.3.0-test"
         (self.host / f"lib/modules/{other}").mkdir()
-        self.kernel_config(other)
         self.assert_success(self.install(expected="0.1.0", kernel=other))
         self.assertEqual(manifest.read_text(), f"{KERNEL}\n{other}\n")
         unrelated = self.module().with_name("other.ko")
@@ -208,7 +201,6 @@ exec "{real_mv}" "$@"''')
         self.assert_success(self.install())
         other = "7.3.0-test"
         (self.host / f"lib/modules/{other}").mkdir()
-        self.kernel_config(other)
         self.assert_success(self.install(expected="0.1.0", kernel=other))
         before = self.snapshot()
         for command in ("depmod", "udevadm"):
@@ -232,14 +224,22 @@ exec "{real_mv}" "$@"''')
         self.assertTrue(any(backups[0].iterdir()))
         self.assertFalse((self.host / "var/run/carryfs-install.lock").exists())
 
-    def test_loaded_module_blocks_install_and_uninstall(self):
+    def test_loaded_module_is_unloaded_unless_a_volume_uses_it(self):
         self.assert_success(self.install())
+        loaded = self.host / "sys/module/carryfs"
+        self.tool("rmmod", f'[ "$1" = carryfs ] && [ "${{RMMOD_STATUS:-0}}" = 0 ] && rmdir {loaded}')
+        loaded.mkdir(parents=True)
         before = self.snapshot()
-        (self.host / "sys/module/carryfs").mkdir(parents=True)
-        for result in (self.install(expected="0.1.0"), self.uninstall()):
+        for result in (self.install(expected="0.1.0", RMMOD_STATUS="1"), self.uninstall(RMMOD_STATUS="1")):
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("modprobe -r carryfs", result.stderr)
+            self.assertIn("Eject all CarryFS volumes", result.stderr)
             self.assertEqual(self.snapshot(), before)
+        self.assert_success(self.install(expected="0.1.0"))
+        self.assertFalse(loaded.exists())
+        loaded.mkdir()
+        self.assert_success(self.uninstall())
+        self.assertFalse(loaded.exists())
+        self.assertFalse(self.module().exists())
 
     def test_unmanaged_module_is_not_overwritten(self):
         self.module().parent.mkdir(parents=True)
@@ -257,25 +257,143 @@ exec "{real_mv}" "$@"''')
         self.assertIn("vermagic", result.stderr)
         self.assertEqual(self.snapshot(), before)
 
-    def test_enforced_signatures_and_lockdown_are_rejected(self):
-        for name, value in (("module/module/parameters/sig_enforce", "Y\n"),
-                            ("kernel/security/lockdown", "none [integrity] confidentiality\n")):
-            with self.subTest(policy=name):
+    def shell(self, script, **env):
+        """Run install.sh's functions, then SCRIPT."""
+        return subprocess.run(["sh", "-s"], input=self.functions + "\n" + script,
+                              env=dict(self.env, **env), capture_output=True, text=True)
+
+    def test_native_refusal_reads_lockdown_and_signature_enforcement(self):
+        for name, value, reason in (
+                ("module/module/parameters/sig_enforce", "N\n", ""),
+                ("module/module/parameters/sig_enforce", "Y\n", "requires signed modules"),
+                ("kernel/security/lockdown", "[none] integrity confidentiality\n", ""),
+                ("kernel/security/lockdown", "none [integrity] confidentiality\n", "Secure Boot")):
+            with self.subTest(policy=name, value=value):
                 policy = self.host / "sys" / name
-                policy.parent.mkdir(parents=True)
+                policy.parent.mkdir(parents=True, exist_ok=True)
                 policy.write_text(value)
-                before = self.snapshot()
-                result = self.install()
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("signed" if "lockdown" in name else "signatures", result.stderr)
-                self.assertEqual(self.snapshot(), before)
+                result = self.shell("native_refusal")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if reason:
+                    self.assertIn(reason, result.stdout)
+                else:
+                    self.assertEqual(result.stdout, "")
                 policy.unlink()
-        self.kernel_config().write_text("CONFIG_MODULE_SIG_FORCE=y\n")
+
+    def test_upgrade_drops_modules_of_other_kernels(self):
+        other = "7.3.0-test"
+        (self.host / f"lib/modules/{other}").mkdir()
+        manifest = self.host / "usr/libexec/carryfs/native-kernels"
+        self.assert_success(self.install())
+        self.assert_success(self.install(expected="0.1.0", kernel=other))
+        (self.payload / "VERSION").write_text("0.2.0\n")
+        self.assert_success(self.install(expected="0.1.0"))
+        self.assertEqual(self.module().read_text(), "native-v2")
+        self.assertFalse(self.module(other).parent.exists())
+        self.assertEqual(manifest.read_text(), KERNEL + "\n")
+        self.assertIn(f"depmod -a {other}", (self.work / "events").read_text())
+        (self.payload / "VERSION").write_text("0.3.0\n")
+        self.assert_success(self.install(expected="0.2.0", native=False))
+        self.assertFalse(self.module().exists())
+        self.assertFalse(manifest.exists())
+
+    def test_failed_upgrade_restores_modules_of_other_kernels(self):
+        other = "7.3.0-test"
+        (self.host / f"lib/modules/{other}").mkdir()
+        self.assert_success(self.install())
+        self.assert_success(self.install(expected="0.1.0", kernel=other))
+        (self.payload / "VERSION").write_text("0.2.0\n")
         before = self.snapshot()
-        result = self.install()
+        result = self.install(expected="0.1.0", FAIL_COMMAND="depmod", FAIL_KERNEL=other)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("requires trusted signatures", result.stderr)
+        self.assertIn("restoring the previous installation", result.stderr)
         self.assertEqual(self.snapshot(), before)
+
+    def fetch_native(self, assets, selected="0.3.0", **env):
+        """Run fetch_native against a release whose files are ASSETS."""
+        release = self.work / "release"
+        shutil.rmtree(release, ignore_errors=True)
+        release.mkdir()
+        for name, content in assets.items():
+            (release / name).write_bytes(content)
+        self.tool("curl", r'''while [ "$#" -gt 1 ]; do
+    [ "$1" = --output ] && output=$2
+    shift
+done
+[ "${CURL_STATUS:-0}" = 0 ] || exit "$CURL_STATUS"
+echo "curl $1" >> "$EVENT_LOG"
+file=$RELEASE/${1##*/}
+[ -f "$file" ] || exit 22
+cp "$file" "$output"''')
+        stage = self.work / "stage"
+        shutil.rmtree(stage, ignore_errors=True)
+        (stage / "payload").mkdir(parents=True)
+        script = (f"work={stage} selected={selected} system_id=ubuntu-26.04 base=https://example.invalid/v{selected}\n"
+                  "fetch_native\nprintf '%s\\n' \"$adapter\"\n")
+        return self.shell(script, RELEASE=str(release), **env), stage / "payload"
+
+    def test_fetch_native_stages_a_published_module(self):
+        name = f"carryfs-0.3.0-linux-module-ubuntu-26.04-{KERNEL}.ko"
+        module = b"native-module"
+        digest = hashlib.sha256(module).hexdigest()
+        published = {name: module, name + ".sha256": f"{digest}  {name}\n".encode()}
+        result, payload = self.fetch_native(published)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"native driver for ubuntu-26.04 {KERNEL}", result.stdout)
+        self.assertEqual((payload / "carryfs.ko").read_bytes(), module)
+        self.assertEqual((payload / "KERNEL_RELEASE").read_text(), KERNEL + "\n")
+        for assets, env, message in (
+                ({name: b"tampered", name + ".sha256": published[name + ".sha256"]}, {}, "Checksum mismatch"),
+                (published, {"MODULE_KERNEL": "7.1.0-other"}, "was not built for kernel")):
+            with self.subTest(message=message):
+                result, payload = self.fetch_native(assets, **env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse((payload / "carryfs.ko").exists())
+
+    def test_fetch_native_falls_back_to_fuse_with_a_reason(self):
+        for env, message in (({}, "No prebuilt native module for ubuntu-26.04"),
+                             ({"CURL_STATUS": "6"}, "Could not check for a native module (curl exit 6)")):
+            with self.subTest(message=message):
+                result, payload = self.fetch_native({}, **env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("FUSE. " + message, result.stdout)
+                self.assertIn("./install.sh --local --native", result.stdout)
+                self.assertFalse((payload / "carryfs.ko").exists())
+        lockdown = self.host / "sys/kernel/security/lockdown"
+        lockdown.parent.mkdir(parents=True)
+        lockdown.write_text("none [integrity] confidentiality\n")
+        (self.work / "events").unlink(missing_ok=True)
+        result, payload = self.fetch_native({})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("FUSE. Kernel lockdown (Secure Boot)", result.stdout)
+        self.assertFalse((self.work / "events").exists(), "lockdown must not download")
+
+    def test_fetch_native_starts_with_release_0_3_0(self):
+        result, payload = self.fetch_native({}, selected="0.2.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("they start with 0.3.0", result.stdout)
+        self.assertFalse((self.work / "events").exists(), "an earlier release must not download")
+        result, payload = self.fetch_native({}, selected="0.3.0-rc.1")
+        self.assertIn("No prebuilt native module", result.stdout)
+        self.assertIn("curl https://example.invalid/v0.3.0-rc.1/carryfs-0.3.0-rc.1-linux-module-ubuntu-26.04-",
+                      (self.work / "events").read_text())
+
+    def test_same_release_refreshes_only_a_missing_module(self):
+        manifest = self.host / "usr/libexec/carryfs/native-kernels"
+        manifest.parent.mkdir(parents=True)
+        script = ("platform=linux-x86_64 requested=0.3.0 installed=0.3.0 unpackaged_through= upgrade=0 refresh=0\n"
+                  "fuse_only=$FUSE_ONLY\nselect_release\necho \"refresh=$refresh\"\n")
+        for recorded, fuse_only, refreshed in (("", "0", True), (KERNEL + "\n", "0", False), ("", "1", False)):
+            with self.subTest(recorded=recorded, fuse_only=fuse_only):
+                manifest.write_text(recorded)
+                result = self.shell(script, FUSE_ONLY=fuse_only)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if refreshed:
+                    self.assertIn("refresh=1", result.stdout)
+                else:
+                    self.assertIn("already current", result.stdout)
+                    self.assertNotIn("refresh=", result.stdout)
 
     def test_corrupt_record_does_not_delete_files(self):
         self.assert_success(self.install())
@@ -294,6 +412,10 @@ exec "{real_mv}" "$@"''')
             result = subprocess.run(["sh", str(ROOT / "install.sh"), *args], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("--native requires --local", result.stderr)
+        result = subprocess.run(["sh", str(ROOT / "install.sh"), "--local", "--native", "--fuse"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--fuse and --native cannot be combined", result.stderr)
 
     def test_native_flag_rejects_macos_before_building(self):
         self.tool("uname", "echo Darwin")

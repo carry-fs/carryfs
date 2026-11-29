@@ -53,23 +53,51 @@ newer_version() {
         BEGIN { exit !(cmp(a, b) > 0) }'
 }
 
-download() {
+# curl exits 22 when the server answers 404 or another HTTP error.
+fetch() {
     curl --fail --silent --show-error --location --proto '=https' \
         --proto-redir '=https' --connect-timeout 15 --max-time 300 \
         --retry 2 \
-        -H 'User-Agent: carryfs-installer' --output "$2" "$1" ||
-        die "Download failed: $1. Check the connection and release availability."
+        -H 'User-Agent: carryfs-installer' --output "$2" "$1"
+}
+
+download() {
+    fetch "$1" "$2" || die "Download failed: $1. Check the connection and release availability."
+}
+
+# Why this kernel would refuse an unsigned module, if it would. A kernel
+# built with CONFIG_MODULE_SIG_FORCE reports sig_enforce as Y.
+native_refusal() {
+    if [ -r /sys/kernel/security/lockdown ] && ! grep -Fq '[none]' /sys/kernel/security/lockdown; then
+        echo 'Kernel lockdown (Secure Boot) requires signed modules, and CarryFS modules are not signed yet.'
+    elif [ -r /sys/module/module/parameters/sig_enforce ] && [ "$(cat /sys/module/module/parameters/sig_enforce)" = Y ]; then
+        echo 'This kernel requires signed modules, and CarryFS modules are not signed yet.'
+    fi
+}
+
+# Whether the selected release publishes native modules. Earlier packages
+# cannot install one without kernel headers.
+native_release() {
+    ! newer 0.3.0 "${selected%%-*}"
+}
+
+# Whether an installed release lacks a native module this kernel could load.
+native_missing() {
+    [ "$platform" = linux-x86_64 ] && [ "$fuse_only" = 0 ] && native_release && [ -z "$(native_refusal)" ] &&
+        ! grep -Fqx "$(uname -r)" /usr/libexec/carryfs/native-kernels 2>/dev/null
 }
 
 check_distribution() {
     [ -r "$1" ] || die 'Cannot identify the Linux distribution.'
     distribution=$(sed -n 's/^ID=//p' "$1" | tr -d '"')
     like=$(sed -n 's/^ID_LIKE=//p' "$1" | tr -d '"')
-    case " $distribution $like " in *' arch '*) return ;; esac
+    # Native modules are built per distribution release and kernel.
+    case " $distribution $like " in *' arch '*) system_id=arch; return ;; esac
     [ "$distribution" = ubuntu ] || die 'Linux packages currently support Ubuntu and Arch Linux with systemd only.'
     os_version=$(sed -n 's/^VERSION_ID=//p' "$1" | tr -d '"')
     awk -v version="$os_version" 'BEGIN { split(version,n,"."); exit !(n[1]+0>24 || (n[1]+0==24 && n[2]+0>=4)) }' ||
         die 'Linux packages require Ubuntu 24.04 or later.'
+    system_id=ubuntu-$os_version
 }
 
 prerequisites() {
@@ -104,6 +132,8 @@ prerequisites() {
                 for tool in bash make modinfo depmod; do
                     command -v "$tool" >/dev/null 2>&1 || die "Missing $tool for native installation."
                 done
+                refusal=$(native_refusal)
+                [ -z "$refusal" ] || die "$refusal Install without --native to use FUSE."
             fi
             ;;
         Darwin)
@@ -222,8 +252,13 @@ select_release() {
     selected=${tag#v}
     if [ -n "$installed" ]; then
         if [ "$selected" = "$installed" ] || { [ -z "$requested" ] && ! newer_version "$selected" "$installed"; }; then
-            printf 'CarryFS %s is already current for this selection.\n' "$installed"
-            exit 0
+            # The same release may have published a module for this kernel since.
+            if [ "$selected" = "$installed" ] && native_missing; then
+                refresh=1
+            else
+                printf 'CarryFS %s is already current for this selection.\n' "$installed"
+                exit 0
+            fi
         fi
     fi
 }
@@ -271,6 +306,45 @@ verify_package() {
     esac
 }
 
+# Stage the release's module for the running kernel into the payload, or
+# record in adapter why FUSE serves alone.
+fetch_native() {
+    kernel=$(uname -r)
+    build_hint='Rerun this installer later to switch to native, or build the module from a checkout with ./install.sh --local --native.'
+    if ! native_release; then
+        adapter="FUSE. CarryFS $selected publishes no native modules; they start with 0.3.0."
+        return
+    fi
+    refusal=$(native_refusal)
+    if [ -n "$refusal" ]; then
+        adapter="FUSE. $refusal"
+        return
+    fi
+    if ! command -v modinfo >/dev/null 2>&1 || ! command -v depmod >/dev/null 2>&1; then
+        adapter='FUSE. Install kmod (modinfo and depmod) to add the native driver.'
+        return
+    fi
+    module=carryfs-$selected-linux-module-$system_id-$kernel.ko
+    status=0
+    fetch "$base/$module.sha256" "$work/module.sha256" 2>/dev/null || status=$?
+    case $status in
+        0) ;;
+        22) adapter="FUSE. No prebuilt native module for $system_id $kernel yet. $build_hint"; return ;;
+        *) adapter="FUSE. Could not check for a native module (curl exit $status). $build_hint"; return ;;
+    esac
+    expected=$(awk 'NR == 1 { print tolower($1) }' "$work/module.sha256")
+    [ "${#expected}" = 64 ] || die "Invalid SHA-256 checksum for $module."
+    case $expected in *[!0-9a-f]*) die "Invalid SHA-256 checksum for $module." ;; esac
+    download "$base/$module" "$work/carryfs.ko"
+    actual=$(sha256sum "$work/carryfs.ko")
+    [ "${actual%% *}" = "$expected" ] || die "Checksum mismatch for $module; nothing was installed."
+    vermagic=$(modinfo -F vermagic "$work/carryfs.ko") || die "Cannot read $module."
+    [ "${vermagic%% *}" = "$kernel" ] || die "$module was not built for kernel $kernel; nothing was installed."
+    mv "$work/carryfs.ko" "$work/payload/carryfs.ko"
+    printf '%s\n' "$kernel" > "$work/payload/KERNEL_RELEASE"
+    adapter="native driver for $system_id $kernel. FUSE stays installed as the fallback."
+}
+
 build_local() {
     [ -f "$checkout/Cargo.toml" ] && [ -f "$checkout/packaging/install-unix.sh" ] ||
         die '--local needs a CarryFS checkout: run ./install.sh --local in the cloned repository.'
@@ -316,7 +390,11 @@ die() { printf 'carryfs: %s\n' "$*" >&2; exit 1; }
 validate_kernel() {
     case $1 in ''|.*|*[!a-zA-Z0-9._+~-]*) die 'Invalid kernel release in the native module record.' ;; esac
 }
-[ ! -d /sys/module/carryfs ] || die 'Unload the native module with modprobe -r carryfs before uninstalling.'
+# The kernel keeps a loaded module, which would go on serving the previous
+# files, until it is unloaded. Unloading fails while a volume uses it.
+if [ -d /sys/module/carryfs ]; then
+    rmmod carryfs || die 'A CarryFS volume uses the native driver. Eject all CarryFS volumes and retry.'
+fi
 mkdir /var/run/carryfs-install.lock || die 'Another installation is running, or the install lock needs cleanup.'
 backup=
 changed=0
@@ -416,7 +494,8 @@ UNINSTALL
 }
 
 main() {
-    requested='' upgrade=0 uninstall=0 local_build=0 native=0 installed='' assume_yes=0
+    requested='' upgrade=0 uninstall=0 local_build=0 native=0 fuse_only=0 installed='' assume_yes=0
+    refresh=0 adapter=''
     while [ "$#" -gt 0 ]; do
         case $1 in
             --version)
@@ -428,9 +507,10 @@ main() {
             --uninstall) uninstall=1; shift ;;
             --local) local_build=1; shift ;;
             --native) native=1; shift ;;
+            --fuse) fuse_only=1; shift ;;
             --yes) assume_yes=1; shift ;;
             --help|-h)
-                printf 'Usage: install.sh [--version X.Y.Z[-rc.N] | --upgrade | --local [--native] | --uninstall] [--yes]\nDefault: latest stable release within the installed major (same 0.MINOR before 1.0), or latest stable on first install.\n--version installs that exact release, prereleases included.\n--local builds the checkout holding this script and installs or reinstalls it.\n--native adds the native Linux module for the running kernel; requires --local.\n--uninstall also removes all native modules recorded by this installer.\n--yes installs without asking, for a caller that already confirmed it.\n'
+                printf 'Usage: install.sh [--version X.Y.Z[-rc.N] | --upgrade | --local [--native] | --uninstall] [--fuse] [--yes]\nDefault: latest stable release within the installed major (same 0.MINOR before 1.0), or latest stable on first install.\nOn Linux, a release also installs its native driver for the running kernel when one is published, with FUSE as the fallback. Rerun after a kernel update to fetch the module for the new kernel.\n--version installs that exact release, prereleases included.\n--local builds the checkout holding this script and installs or reinstalls it.\n--native builds the native Linux module for the running kernel too; requires --local.\n--fuse installs FUSE only.\n--uninstall also removes all native modules recorded by this installer.\n--yes installs without asking, for a caller that already confirmed it.\n'
                 return ;;
             *) die "Unknown argument: $1" ;;
         esac
@@ -438,6 +518,7 @@ main() {
     [ "$local_build" = 0 ] || { [ -z "$requested" ] && [ "$upgrade" = 0 ] && [ "$uninstall" = 0 ]; } ||
         die '--local cannot be combined with --version, --upgrade, or --uninstall.'
     [ "$native" = 0 ] || [ "$local_build" = 1 ] || die '--native requires --local.'
+    [ "$native" = 0 ] || [ "$fuse_only" = 0 ] || die '--fuse and --native cannot be combined.'
     if [ "$uninstall" = 1 ]; then
         [ -z "$requested" ] && [ "$upgrade" = 0 ] || die '--uninstall cannot be combined with --version or --upgrade.'
         system=$(uname -s)
@@ -521,17 +602,27 @@ main() {
         checkout=$(cd "$(dirname "$0")" && pwd)
         build_local
         origin="Built from $checkout."
+        if [ "$native" = 1 ]; then
+            adapter="native driver for $(cat "$work/payload/KERNEL_RELEASE"), built from this checkout. FUSE stays installed as the fallback."
+        elif [ "$platform" = linux-x86_64 ]; then
+            adapter='FUSE. Add --native to build the native driver too.'
+        fi
     else
         select_release
         verify_package
         origin='The package is verified.'
+        if [ "$platform" = linux-x86_64 ]; then
+            if [ "$fuse_only" = 1 ]; then adapter='FUSE (--fuse).'; else fetch_native; fi
+            if [ "$refresh" = 1 ] && [ ! -f "$work/payload/carryfs.ko" ]; then
+                printf 'CarryFS %s is already current for this selection.\nAdapter: %s\n' "$installed" "$adapter"
+                exit 0
+            fi
+        fi
     fi
     printf 'Install CarryFS %s for %s (current: %s).\n' "$selected" "$platform" "${installed:-unrecorded}"
     if [ -n "$installed" ] && newer_version "$installed" "$selected"; then printf 'This will downgrade CarryFS.\n'; fi
     printf 'Destination: /usr/local/bin/carryfs and %s. Eject all CarryFS volumes before continuing.\n' "${marker%/VERSION}"
-    if [ "$native" = 1 ]; then
-        printf 'Native module: /lib/modules/%s/updates/carryfs.ko. FUSE remains the default; the module will not be loaded.\n' "$(cat "$work/payload/KERNEL_RELEASE")"
-    fi
+    [ -z "$adapter" ] || printf 'Adapter: %s\n' "$adapter"
     printf '%s System installation requires administrator permission.\n' "$origin"
     if [ "$assume_yes" = 0 ]; then
         [ -r /dev/tty ] || die 'Confirmation needs a terminal; download the script and run it from an interactive shell.'

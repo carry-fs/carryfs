@@ -56,44 +56,58 @@ sudo pacman -S curl fuse3 udisks2 procps-ng coreutils
 
 #### FUSE adapter or native driver
 
-The install script sets up the FUSE adapter. From a Linux checkout, add the
-native module with:
+The install script always sets up the FUSE adapter. From CarryFS 0.3.0 on, it
+also installs the native driver for the running kernel when the release has a
+prebuilt module for it. It never compiles anything. The confirmation prompt
+names the adapter and, for FUSE, the reason:
+
+```text
+Adapter: native driver for ubuntu-26.04 7.0.0-38-generic. FUSE stays installed as the fallback.
+Adapter: FUSE. No prebuilt native module for ubuntu-26.04 7.0.0-41-generic yet. ...
+```
+
+UDisks and `mount -t carryfs` call `mount.carryfs`. It mounts with the native
+driver when the kernel can load it, and through FUSE otherwise. When you boot
+a kernel that has no module, your disks still mount, through FUSE. Run the
+install script again to fetch the module for the new kernel. At the installed
+version it installs only the module, and it says so when none is published
+yet. CI publishes modules daily for the kernels in Ubuntu's `-proposed` and
+Arch's `core-testing`, so most kernels have one before they reach you.
+
+`findmnt -t carryfs,fuseblk.carryfs` shows which adapter serves each volume.
+`mount.carryfs` uses FUSE for `sync` and `dirsync` mounts, which the driver
+rejects, and when you pass `-o fuse`. Install with `--fuse` to skip the native
+driver.
+
+| Distribution | Kernel | Prebuilt module | Builds from source |
+|---|---|---|---|
+| Ubuntu 26.04 and 24.04 | 7.0 or newer `-generic` | Yes | Yes |
+| Arch Linux | `linux` | Yes | Yes |
+| Fedora 45 | 7.2 | No | Yes |
+| Others | | No | If the kernel is 7.0 or newer and built with Rust support |
+
+The installer supports only Ubuntu and Arch, so on other distributions build
+and load the module by hand, as [linux/README.md](linux/README.md) describes.
+The driver needs 4 KiB kernel pages.
+
+Modules are unsigned for now. When Secure Boot lockdown or signature
+enforcement requires signed modules, the installer installs FUSE only and
+says why.
+
+To build the module for a kernel without a prebuilt one, run this from a
+checkout:
 
 ```sh
 ./install.sh --local --native
 ```
 
-You still need the FUSE and desktop prerequisites above, but no published
-release. The installer builds both adapters before it asks for confirmation.
-It installs the module at `/lib/modules/$(uname -r)/updates/carryfs.ko`,
-records that kernel version, and refreshes the module index. It does not load
-the module.
-
-UDisks and `mount -t carryfs` call `mount.carryfs`, which uses FUSE even when
-the native module is loaded. To mount with the native driver, load it and
-bypass the helper with `-i`:
-
-```sh
-sudo modprobe carryfs
-sudo mount -i -t carryfs DEVICE DIRECTORY
-```
-
-| Distribution | Kernel | Native driver |
-|---|---|---|
-| Ubuntu 26.04 | 7.0 | Yes |
-| Fedora 45 | 7.2 | Yes |
-| Arch Linux | 7.2 | Yes |
-| Others | | If the kernel is 7.0 or newer and built with Rust support |
-
-The table lists where the module builds. The installer supports only Ubuntu
-and Arch, so on other distributions build and load the module by hand, as
-[linux/README.md](linux/README.md) describes. The driver needs 4 KiB kernel
-pages and rejects `sync` and `dirsync` mounts.
-
-The installer builds unsigned modules. It refuses to install one when
-signature enforcement or kernel lockdown demands a trusted signature. Nothing
-rebuilds the module after a kernel upgrade, so boot the new kernel and run
-`./install.sh --local --native` again.
+You still need the FUSE and desktop prerequisites above, plus the kernel
+headers, its Rust libraries, and the exact `rustc` that built it. The
+installer builds both adapters before it asks for confirmation. It installs
+the module at `/lib/modules/$(uname -r)/updates/carryfs.ko`, records that
+kernel version, and refreshes the module index. A later release replaces the
+recorded modules: it installs its own module for the running kernel and
+removes the ones for other kernels.
 
 ### FreeBSD
 
@@ -363,12 +377,8 @@ On Linux, uninstalling also removes every native module the installer
 recorded, including modules for older kernels, and refreshes each affected
 module index. It leaves other modules and your UDisks settings alone. It
 doesn't know about a module you installed by hand, so it leaves that one in
-place. If the native module is loaded, unmount its volumes and unload it
-before you install or uninstall:
-
-```sh
-sudo modprobe -r carryfs
-```
+place. Installing and uninstalling unload the native module, so eject its
+volumes first.
 
 ## Limits and data safety
 

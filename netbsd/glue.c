@@ -124,8 +124,7 @@ struct carryfs_node {
 	/* The cursor's: listings take the vnode lock shared. */
 	krwlock_t		cn_cursor_lock;
 	struct lockf		*cn_lockf;
-	/* Hints for carryfs_readahead, unlocked: a sequential reader's next
-	 * offset, and where read-ahead was started up to. */
+	/* Sequential read-ahead hints, protected by the exclusive vnode lock. */
 	off_t			cn_next_read;
 	off_t			cn_ahead;
 };
@@ -1157,6 +1156,12 @@ carryfs_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 		vrele(devvp);
 		return error;
 	}
+	error = set_statvfs_info(path, UIO_USERSPACE, args->fspec, UIO_USERSPACE,
+	    mp->mnt_op->vfs_name, mp, l);
+	if (error != 0) {
+		vrele(devvp);
+		return error;
+	}
 	xflags = (mp->mnt_flag & MNT_RDONLY) ? FREAD : FREAD | FWRITE;
 	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
 	error = VOP_OPEN(devvp, xflags, FSCRED);
@@ -1173,8 +1178,7 @@ carryfs_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 		vrele(devvp);
 		return error;
 	}
-	return set_statvfs_info(path, UIO_USERSPACE, args->fspec, UIO_USERSPACE,
-	    mp->mnt_op->vfs_name, mp, l);
+	return 0;
 }
 
 static int
@@ -1748,6 +1752,7 @@ carryfs_read(void *v)
 	struct vnode *vp = ap->a_vp;
 	struct uio *uio = ap->a_uio;
 	const int advice = IO_ADV_DECODE(ap->a_ioflag);
+	const bool exclusive = VOP_ISLOCKED(vp) == LK_EXCLUSIVE;
 	vsize_t len;
 	int error = 0;
 
@@ -1757,7 +1762,9 @@ carryfs_read(void *v)
 		return EINVAL;
 	if (uio->uio_offset < 0)
 		return EINVAL;
-	carryfs_readahead(vp, uio->uio_offset, advice);
+	/* Positioned reads can hold the vnode lock shared. */
+	if (exclusive)
+		carryfs_readahead(vp, uio->uio_offset, advice);
 	while (uio->uio_resid > 0 && uio->uio_offset < vp->v_size) {
 		len = MIN((vsize_t)uio->uio_resid,
 		    (vsize_t)(vp->v_size - uio->uio_offset));
@@ -1766,7 +1773,8 @@ carryfs_read(void *v)
 		if (error != 0)
 			break;
 	}
-	VTOCN(vp)->cn_next_read = uio->uio_offset;
+	if (exclusive)
+		VTOCN(vp)->cn_next_read = uio->uio_offset;
 	return error;
 }
 
@@ -1789,6 +1797,7 @@ carryfs_write(void *v)
 	struct carryfs_node *node = VTOCN(vp);
 	const off_t unit = 1 << CARRYFS_UNIT_SHIFT;
 	int ioflag = ap->a_ioflag;
+	struct carryfs_time modified, changed;
 	off_t oldoff, end, size, off, newoff, preallocoff, endallocoff;
 	size_t resid, bytelen;
 	bool overwrite;
@@ -1819,6 +1828,11 @@ carryfs_write(void *v)
 	/* Whole units past the old end hold nothing to read in. */
 	preallocoff = round_page(roundup(MAX(size, oldoff), unit));
 	endallocoff = MAX(size, end) - MAX(size, end) % unit;
+	/* Strategy can write back a unit as soon as UBC dirties it. */
+	modified = node->cn_attr.modified;
+	changed = node->cn_attr.changed;
+	carryfs_stamp(&node->cn_attr.modified);
+	node->cn_attr.changed = node->cn_attr.modified;
 	while (uio->uio_resid > 0) {
 		off = uio->uio_offset;
 		bytelen = MIN((size_t)(unit - off % unit), uio->uio_resid);
@@ -1854,6 +1868,10 @@ carryfs_write(void *v)
 		}
 	}
 	if (error != 0) {
+		if (uio->uio_offset == oldoff) {
+			node->cn_attr.modified = modified;
+			node->cn_attr.changed = changed;
+		}
 		/* Undo the growth: nothing past the old end was written. */
 		if (vp->v_size > size)
 			(void)carryfs_truncate(vp, size);
@@ -1861,8 +1879,6 @@ carryfs_write(void *v)
 		uio->uio_resid = resid;
 		return error;
 	}
-	carryfs_stamp(&node->cn_attr.modified);
-	node->cn_attr.changed = node->cn_attr.modified;
 	if (ioflag & IO_SYNC) {
 		rw_enter(vp->v_uobj.vmobjlock, RW_WRITER);
 		error = VOP_PUTPAGES(vp, trunc_page(oldoff), round_page(end),

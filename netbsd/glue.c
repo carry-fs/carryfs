@@ -71,6 +71,9 @@ struct carryfs_mount {
 	kmutex_t	 cm_io_lock;
 	kcondvar_t	 cm_io_cv;
 	unsigned	 cm_reading;
+	/* Recently used metadata pages (carryfs_bread). */
+	kmutex_t	 cm_pages_lock;
+	struct carryfs_bh *cm_pages;
 };
 
 /* Mirrors of the Rust #[repr(C)] structs in node.rs and volume.rs. */
@@ -417,26 +420,108 @@ carryfs_getblk(struct carryfs_mount *cm, uint64_t block, bool async)
  * while reading it again, as a check walk does; a NetBSD buffer is an
  * exclusive lock, so holding one would deadlock against itself. Copying
  * releases the buffer at once.
+ *
+ * Each mount keeps the copies it made last in a table indexed by block
+ * number, which tree searches find again without the buffer cache or a
+ * copy: a search descends the same few internal pages each time. Pages
+ * change only by carryfs_write_blocks, and blocks become data only by
+ * carryfs_forget_blocks; both update or drop the table's copy. A slot that
+ * is referenced is never refilled: a read that would use it makes its own
+ * copy instead.
  */
+#define CARRYFS_PAGES	512
+#define CARRYFS_NOBLOCK	UINT64_MAX
+
 struct carryfs_bh {
 	uint8_t			bh_data[CARRYFS_BLOCK];
 	struct carryfs_mount	*bh_mount;
 	uint64_t		bh_block;
 	bool			bh_verified;
+	bool			bh_slot;	/* in cm_pages, not pooled */
+	unsigned		bh_refs;	/* of a slot */
 };
 
 static pool_cache_t carryfs_bh_cache;
 
 static struct carryfs_bh *
+carryfs_slot(struct carryfs_mount *cm, uint64_t block)
+{
+	return &cm->cm_pages[block % CARRYFS_PAGES];
+}
+
+static void
+carryfs_pages_init(struct carryfs_mount *cm)
+{
+	unsigned i;
+
+	mutex_init(&cm->cm_pages_lock, MUTEX_DEFAULT, IPL_NONE);
+	cm->cm_pages = kmem_zalloc(CARRYFS_PAGES * sizeof(*cm->cm_pages),
+	    KM_SLEEP);
+	for (i = 0; i < CARRYFS_PAGES; i++) {
+		cm->cm_pages[i].bh_mount = cm;
+		cm->cm_pages[i].bh_block = CARRYFS_NOBLOCK;
+		cm->cm_pages[i].bh_slot = true;
+	}
+}
+
+static void
+carryfs_pages_fini(struct carryfs_mount *cm)
+{
+	kmem_free(cm->cm_pages, CARRYFS_PAGES * sizeof(*cm->cm_pages));
+	mutex_destroy(&cm->cm_pages_lock);
+}
+
+/* The table's copy of `block`, referenced, or NULL. */
+static struct carryfs_bh *
+carryfs_pages_get(struct carryfs_mount *cm, uint64_t block)
+{
+	struct carryfs_bh *slot = carryfs_slot(cm, block);
+
+	mutex_enter(&cm->cm_pages_lock);
+	if (slot->bh_block != block)
+		slot = NULL;
+	else
+		slot->bh_refs++;
+	mutex_exit(&cm->cm_pages_lock);
+	return slot;
+}
+
+/* `block` no longer holds the page the table may have copied. */
+static void
+carryfs_pages_drop(struct carryfs_mount *cm, uint64_t block)
+{
+	struct carryfs_bh *slot = carryfs_slot(cm, block);
+
+	mutex_enter(&cm->cm_pages_lock);
+	if (slot->bh_block == block)
+		slot->bh_block = CARRYFS_NOBLOCK;
+	mutex_exit(&cm->cm_pages_lock);
+}
+
+/* A copy of `bp`, holding `block`, which is released. */
+static struct carryfs_bh *
 carryfs_copy(struct carryfs_mount *cm, uint64_t block, struct buf *bp)
 {
-	struct carryfs_bh *bh;
+	struct carryfs_bh *bh = carryfs_slot(cm, block);
+	const bool verified = bp->b_private == &carryfs_verified;
 
+	mutex_enter(&cm->cm_pages_lock);
+	if (bh->bh_refs == 0) {
+		memcpy(bh->bh_data, bp->b_data, CARRYFS_BLOCK);
+		bh->bh_block = block;
+		bh->bh_verified = verified;
+		bh->bh_refs = 1;
+		mutex_exit(&cm->cm_pages_lock);
+		brelse(bp, 0);
+		return bh;
+	}
+	mutex_exit(&cm->cm_pages_lock);
 	bh = pool_cache_get(carryfs_bh_cache, PR_WAITOK);
 	memcpy(bh->bh_data, bp->b_data, CARRYFS_BLOCK);
 	bh->bh_mount = cm;
 	bh->bh_block = block;
-	bh->bh_verified = bp->b_private == &carryfs_verified;
+	bh->bh_verified = verified;
+	bh->bh_slot = false;
 	brelse(bp, 0);
 	return bh;
 }
@@ -444,17 +529,24 @@ carryfs_copy(struct carryfs_mount *cm, uint64_t block, struct buf *bp)
 struct carryfs_bh *
 carryfs_bread(struct carryfs_mount *cm, uint64_t block)
 {
-	struct buf *bp = carryfs_getblk(cm, block, false);
+	struct carryfs_bh *bh = carryfs_pages_get(cm, block);
+	struct buf *bp;
 
+	if (bh != NULL)
+		return bh;
+	bp = carryfs_getblk(cm, block, false);
 	return bp != NULL ? carryfs_copy(cm, block, bp) : NULL;
 }
 
 struct carryfs_bh *
 carryfs_bread_cached(struct carryfs_mount *cm, uint64_t block)
 {
+	struct carryfs_bh *bh = carryfs_pages_get(cm, block);
 	struct buf *bp;
 	bool cached;
 
+	if (bh != NULL)
+		return bh;
 	mutex_enter(&bufcache_lock);
 	bp = incore(cm->cm_devvp, carryfs_dblkno(block));
 	cached = bp != NULL && ISSET(bp->b_oflags, BO_DONE);
@@ -466,8 +558,18 @@ carryfs_bread_cached(struct carryfs_mount *cm, uint64_t block)
 void
 carryfs_brelse(struct carryfs_bh *bh)
 {
-	if (bh != NULL)
+	struct carryfs_mount *cm;
+
+	if (bh == NULL)
+		return;
+	if (!bh->bh_slot) {
 		pool_cache_put(carryfs_bh_cache, bh);
+		return;
+	}
+	cm = bh->bh_mount;
+	mutex_enter(&cm->cm_pages_lock);
+	bh->bh_refs--;
+	mutex_exit(&cm->cm_pages_lock);
 }
 
 const uint8_t *
@@ -488,17 +590,23 @@ carryfs_bh_set_verified(struct carryfs_bh *bh)
 {
 	struct carryfs_mount *cm = bh->bh_mount;
 	struct buf *bp;
+	uint64_t block;
 	bool cached;
 
+	/* A slot's block is dropped when the block changes. */
+	mutex_enter(&cm->cm_pages_lock);
 	bh->bh_verified = true;
+	block = bh->bh_block;
+	mutex_exit(&cm->cm_pages_lock);
+	if (block == CARRYFS_NOBLOCK)
+		return;
 	mutex_enter(&bufcache_lock);
-	bp = incore(cm->cm_devvp, carryfs_dblkno(bh->bh_block));
+	bp = incore(cm->cm_devvp, carryfs_dblkno(block));
 	cached = bp != NULL && ISSET(bp->b_oflags, BO_DONE);
 	mutex_exit(&bufcache_lock);
 	if (!cached)
 		return;
-	bp = getblk(cm->cm_devvp, carryfs_dblkno(bh->bh_block), CARRYFS_BLOCK,
-	    0, 0);
+	bp = getblk(cm->cm_devvp, carryfs_dblkno(block), CARRYFS_BLOCK, 0, 0);
 	if (bp == NULL)
 		return;
 	/* Evicted in between: getblk made an empty buffer. */
@@ -756,6 +864,7 @@ carryfs_forget_blocks(struct carryfs_mount *cm, uint64_t block,
 	uint64_t i;
 
 	for (i = block; i < block + count; i++) {
+		carryfs_pages_drop(cm, i);
 		mutex_enter(&bufcache_lock);
 		bp = incore(cm->cm_devvp, carryfs_dblkno(i));
 		mutex_exit(&bufcache_lock);
@@ -820,6 +929,9 @@ carryfs_write_blocks(struct carryfs_mount *cm, const uint64_t *blocks,
 		bp->b_private = &carryfs_verified;
 		brelse(bp, 0);
 	}
+	/* The table's copies are old now, written or failed part way. */
+	for (i = 0; i < count; i++)
+		carryfs_pages_drop(cm, blocks[i]);
 	kmem_free(runs, count * sizeof(*runs));
 	kmem_free(staging, (size_t)count * CARRYFS_BLOCK);
 	return error;
@@ -865,11 +977,13 @@ carryfs_mountfs(struct vnode *devvp, struct mount *mp, struct lwp *l,
 	cm->cm_ronly = ronly;
 	mutex_init(&cm->cm_io_lock, MUTEX_DEFAULT, IPL_NONE);
 	cv_init(&cm->cm_io_cv, "carryfsio");
+	carryfs_pages_init(cm);
 	mp->mnt_data = cm;
 
 	error = carryfs_rust_mount(cm, psize * secsize, secsize, !ronly, &info);
 	if (error != 0) {
 		mp->mnt_data = NULL;
+		carryfs_pages_fini(cm);
 		cv_destroy(&cm->cm_io_cv);
 		mutex_destroy(&cm->cm_io_lock);
 		kmem_free(cm, sizeof(*cm));
@@ -990,6 +1104,7 @@ carryfs_unmount(struct mount *mp, int mntflags)
 	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
 	(void)VOP_CLOSE(devvp, cm->cm_ronly ? FREAD : FREAD | FWRITE, NOCRED);
 	vput(devvp);
+	carryfs_pages_fini(cm);
 	cv_destroy(&cm->cm_io_cv);
 	mutex_destroy(&cm->cm_io_lock);
 	kmem_free(cm, sizeof(*cm));

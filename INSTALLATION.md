@@ -56,7 +56,7 @@ sudo pacman -S curl fuse3 udisks2 procps-ng coreutils
 
 #### FUSE adapter or native driver
 
-The install script always sets up the FUSE adapter. From CarryFS 0.3.0 on, it
+The install script always sets up the FUSE adapter. From CarryFS 0.2.0 on, it
 also installs the native driver for the running kernel when the release has a
 prebuilt module for it. It never compiles anything. The confirmation prompt
 names the adapter and, for FUSE, the reason:

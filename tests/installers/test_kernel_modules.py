@@ -43,7 +43,7 @@ elif args[0] == "api":
     print(42)
     sys.exit(0)
 else:
-    assert args[:3] == ["release", "upload", "v0.3.0"], args
+    assert args[:3] == ["release", "upload", "v0.2.0"], args
     name = args[3]
     assert name not in assets, f"duplicate upload for {name}"
     if name.endswith(".sha256"):
@@ -53,7 +53,7 @@ else:
     assets[name] = Path(name).read_bytes().hex()
 state.write_text(json.dumps(assets))
 """)
-        name = "carryfs-0.3.0-linux-module-arch-7.3.0-arch1-1.ko"
+        name = "carryfs-0.2.0-linux-module-arch-7.3.0-arch1-1.ko"
         checksum = name + ".sha256"
         for existing, staged, binary in (
                 ({}, True, b"rebuilt"),
@@ -73,7 +73,7 @@ state.write_text(json.dumps(assets))
                     (out / name).unlink(missing_ok=True)
                     (out / checksum).unlink(missing_ok=True)
                 command = ["bash", str(ROOT / "scripts/publish-kernel-modules.sh"),
-                           "carry-fs/carryfs", "v0.3.0", str(out)]
+                           "carry-fs/carryfs", "v0.2.0", str(out)]
                 for _ in range(2):
                     result = subprocess.run(command, env=dict(self.env, ASSETS=str(assets)),
                                             capture_output=True, text=True)
@@ -102,7 +102,7 @@ state.write_text(json.dumps(assets))
         source = self.work / "source"
         (source / "scripts").mkdir(parents=True)
         (source / "linux").mkdir()
-        (source / "Cargo.toml").write_text('version = "0.3.0"\n')
+        (source / "Cargo.toml").write_text('version = "0.2.0"\n')
         self.tool("source/scripts/kernel-build.sh",
                   '#!/bin/sh\ncd "$(dirname "$0")/.." && printf "module" > linux/carryfs.ko\n')
         build = (ROOT / "scripts/kernel-modules.sh").read_text()
@@ -113,5 +113,5 @@ state.write_text(json.dumps(assets))
         result = subprocess.run(["bash", script, source, out], env=self.env, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"failed to build for: {kernels[0]}", result.stderr)
-        name = f"carryfs-0.3.0-linux-module-ubuntu-26.04-{kernels[1]}.ko"
+        name = f"carryfs-0.2.0-linux-module-ubuntu-26.04-{kernels[1]}.ko"
         self.assertEqual(sorted(path.name for path in out.iterdir()), [name, name + ".sha256"])

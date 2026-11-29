@@ -78,7 +78,7 @@ native_refusal() {
 # Whether the selected release publishes native modules. Earlier packages
 # cannot install one without kernel headers.
 native_release() {
-    ! newer 0.3.0 "${selected%%-*}"
+    ! newer 0.2.0 "${selected%%-*}"
 }
 
 # Whether an installed release lacks a native module this kernel could load.
@@ -324,7 +324,7 @@ fetch_native() {
     kernel=$(uname -r)
     build_hint='Rerun this installer later to switch to native, or build the module from a checkout with ./install.sh --local --native.'
     if ! native_release; then
-        adapter="FUSE. CarryFS $selected publishes no native modules; they start with 0.3.0."
+        adapter="FUSE. CarryFS $selected publishes no prebuilt native modules. Prebuilt modules start with 0.2.0."
         return
     fi
     refusal=$(native_refusal)

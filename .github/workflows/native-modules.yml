@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, such as v0.3.0; the newest stable release when empty
+        description: Release tag, such as v0.2.0; the newest stable release when empty
         required: false
         type: string
       dry-run:
@@ -53,9 +53,9 @@ jobs:
           if [ -z "$tag" ]; then
             tag=v$(curl -fsSL https://carryfs.com/releases.txt | tr -d '\r' | sort -V | tail -n 1)
           fi
-          # Packages before 0.3.0 cannot install a module without kernel headers.
+          # Packages before 0.2.0 cannot install a module without kernel headers.
           case $tag in
-            v0.[0-2].*) echo "$tag predates native modules"; exit 0 ;;
+            v0.[01].*) echo "$tag predates native modules"; exit 0 ;;
           esac
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 

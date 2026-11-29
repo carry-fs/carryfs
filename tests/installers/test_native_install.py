@@ -321,7 +321,7 @@ exec "{real_mv}" "$@"''')
         self.assertIn("restoring the previous installation", result.stderr)
         self.assertEqual(self.snapshot(), before)
 
-    def fetch_native(self, assets, selected="0.3.0", **env):
+    def fetch_native(self, assets, selected="0.2.0", **env):
         """Run fetch_native against a release whose files are ASSETS."""
         release = self.work / "release"
         shutil.rmtree(release, ignore_errors=True)
@@ -345,7 +345,7 @@ cp "$file" "$output"''')
         return self.shell(script, RELEASE=str(release), **env), stage / "payload"
 
     def test_fetch_native_stages_a_published_module(self):
-        name = f"carryfs-0.3.0-linux-module-ubuntu-26.04-{KERNEL}.ko"
+        name = f"carryfs-0.2.0-linux-module-ubuntu-26.04-{KERNEL}.ko"
         module = b"native-module"
         digest = hashlib.sha256(module).hexdigest()
         published = {name: module, name + ".sha256": f"{digest}  {name}\n".encode()}
@@ -372,7 +372,7 @@ cp "$file" "$output"''')
                 self.assertIn("FUSE. " + message, result.stdout)
                 self.assertIn("./install.sh --local --native", result.stdout)
                 self.assertFalse((payload / "carryfs.ko").exists())
-        name = f"carryfs-0.3.0-linux-module-ubuntu-26.04-{KERNEL}.ko"
+        name = f"carryfs-0.2.0-linux-module-ubuntu-26.04-{KERNEL}.ko"
         result, payload = self.fetch_native({name + ".sha256": b"0" * 64 + b"\n"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("FUSE. Could not download", result.stdout)
@@ -386,20 +386,20 @@ cp "$file" "$output"''')
         self.assertIn("FUSE. Kernel lockdown (Secure Boot)", result.stdout)
         self.assertFalse((self.work / "events").exists(), "lockdown must not download")
 
-    def test_fetch_native_starts_with_release_0_3_0(self):
-        result, payload = self.fetch_native({}, selected="0.2.0")
+    def test_fetch_native_starts_with_release_0_2_0(self):
+        result, payload = self.fetch_native({}, selected="0.1.0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("they start with 0.3.0", result.stdout)
+        self.assertIn("Prebuilt modules start with 0.2.0", result.stdout)
         self.assertFalse((self.work / "events").exists(), "an earlier release must not download")
-        result, payload = self.fetch_native({}, selected="0.3.0-rc.1")
+        result, payload = self.fetch_native({}, selected="0.2.0-rc.1")
         self.assertIn("No prebuilt native module", result.stdout)
-        self.assertIn("curl https://example.invalid/v0.3.0-rc.1/carryfs-0.3.0-rc.1-linux-module-ubuntu-26.04-",
+        self.assertIn("curl https://example.invalid/v0.2.0-rc.1/carryfs-0.2.0-rc.1-linux-module-ubuntu-26.04-",
                       (self.work / "events").read_text())
 
     def test_same_release_refreshes_only_a_missing_module(self):
         manifest = self.host / "usr/libexec/carryfs/native-kernels"
         manifest.parent.mkdir(parents=True)
-        script = ("platform=linux-x86_64 requested=0.3.0 installed=0.3.0 unpackaged_through= upgrade=0 refresh=0\n"
+        script = ("platform=linux-x86_64 requested=0.2.0 installed=0.2.0 unpackaged_through= upgrade=0 refresh=0\n"
                   "fuse_only=$FUSE_ONLY\nselect_release\necho \"refresh=$refresh\"\n")
         for recorded, present, fuse_only, expected in (
                 ("", False, "0", "refresh=1"), (KERNEL + "\n", False, "0", "refresh=1"),

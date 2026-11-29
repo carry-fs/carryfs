@@ -394,6 +394,14 @@ cp "$file" "$output"''')
                 else:
                     self.assertIn("already current", result.stdout)
                     self.assertNotIn("refresh=", result.stdout)
+        lockdown = self.host / "sys/kernel/security/lockdown"
+        lockdown.parent.mkdir(parents=True)
+        lockdown.write_text("none [integrity] confidentiality\n")
+        manifest.write_text("")
+        result = self.shell(script, FUSE_ONLY="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already current", result.stdout)
+        self.assertIn("Adapter: FUSE. Kernel lockdown (Secure Boot)", result.stdout)
 
     def test_corrupt_record_does_not_delete_files(self):
         self.assert_success(self.install())

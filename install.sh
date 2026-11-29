@@ -257,6 +257,10 @@ select_release() {
                 refresh=1
             else
                 printf 'CarryFS %s is already current for this selection.\n' "$installed"
+                if [ "$platform" = linux-x86_64 ]; then
+                    refusal=$(native_refusal)
+                    [ -z "$refusal" ] || printf 'Adapter: FUSE. %s\n' "$refusal"
+                fi
                 exit 0
             fi
         fi

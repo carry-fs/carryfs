@@ -29,6 +29,7 @@
 #include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/mount.h>
+#include <sys/pool.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
 #include <sys/rwlock.h>
@@ -165,12 +166,13 @@ void	carryfs_lock_exit(void *);
 void	carryfs_now(int64_t *, uint32_t *);
 void	*carryfs_volume(struct carryfs_mount *);
 void	carryfs_set_volume(struct carryfs_mount *, void *);
-struct buf *carryfs_bread(struct carryfs_mount *, uint64_t);
-struct buf *carryfs_bread_cached(struct carryfs_mount *, uint64_t);
-void	carryfs_brelse(struct buf *);
-const uint8_t *carryfs_bh_data(struct buf *);
-bool	carryfs_bh_verified(struct buf *);
-void	carryfs_bh_set_verified(struct buf *);
+struct carryfs_bh;
+struct carryfs_bh *carryfs_bread(struct carryfs_mount *, uint64_t);
+struct carryfs_bh *carryfs_bread_cached(struct carryfs_mount *, uint64_t);
+void	carryfs_brelse(struct carryfs_bh *);
+const uint8_t *carryfs_bh_data(struct carryfs_bh *);
+bool	carryfs_bh_verified(struct carryfs_bh *);
+void	carryfs_bh_set_verified(struct carryfs_bh *);
 void	carryfs_readahead_blocks(struct carryfs_mount *, const uint64_t *,
 	    uint32_t);
 int	carryfs_write_blocks(struct carryfs_mount *, const uint64_t *,
@@ -181,10 +183,6 @@ int	carryfs_read_runs(struct carryfs_mount *, const struct carryfs_run *,
 int	carryfs_write_runs(struct carryfs_mount *, const struct carryfs_run *,
 	    uint32_t);
 void	carryfs_forget_blocks(struct carryfs_mount *, uint64_t, uint64_t);
-int	carryfs_read_device(struct carryfs_mount *, uint64_t, uint32_t,
-	    uint8_t *);
-int	carryfs_write_device(struct carryfs_mount *, uint64_t, uint32_t,
-	    const uint8_t *);
 
 int (**carryfs_vnodeop_p)(void *);
 
@@ -316,13 +314,45 @@ carryfs_getblk(struct carryfs_mount *cm, uint64_t block, bool async)
 	return bp;
 }
 
-struct buf *
-carryfs_bread(struct carryfs_mount *cm, uint64_t block)
+/*
+ * A metadata page the Rust engine holds: a copy of its cached buffer.
+ * Linux buffer heads are shared references, so the engine may hold a page
+ * while reading it again, as a check walk does; a NetBSD buffer is an
+ * exclusive lock, so holding one would deadlock against itself. Copying
+ * releases the buffer at once.
+ */
+struct carryfs_bh {
+	uint8_t			bh_data[CARRYFS_BLOCK];
+	struct carryfs_mount	*bh_mount;
+	uint64_t		bh_block;
+	bool			bh_verified;
+};
+
+static pool_cache_t carryfs_bh_cache;
+
+static struct carryfs_bh *
+carryfs_copy(struct carryfs_mount *cm, uint64_t block, struct buf *bp)
 {
-	return carryfs_getblk(cm, block, false);
+	struct carryfs_bh *bh;
+
+	bh = pool_cache_get(carryfs_bh_cache, PR_WAITOK);
+	memcpy(bh->bh_data, bp->b_data, CARRYFS_BLOCK);
+	bh->bh_mount = cm;
+	bh->bh_block = block;
+	bh->bh_verified = bp->b_private == &carryfs_verified;
+	brelse(bp, 0);
+	return bh;
 }
 
-struct buf *
+struct carryfs_bh *
+carryfs_bread(struct carryfs_mount *cm, uint64_t block)
+{
+	struct buf *bp = carryfs_getblk(cm, block, false);
+
+	return bp != NULL ? carryfs_copy(cm, block, bp) : NULL;
+}
+
+struct carryfs_bh *
 carryfs_bread_cached(struct carryfs_mount *cm, uint64_t block)
 {
 	struct buf *bp;
@@ -332,33 +362,55 @@ carryfs_bread_cached(struct carryfs_mount *cm, uint64_t block)
 	bp = incore(cm->cm_devvp, carryfs_dblkno(block));
 	cached = bp != NULL && ISSET(bp->b_oflags, BO_DONE);
 	mutex_exit(&bufcache_lock);
-	return cached ? carryfs_getblk(cm, block, false) : NULL;
+	return cached ? carryfs_bread(cm, block) : NULL;
 }
 
 /* NULL is ignored, as Linux's brelse() does: tree.rs relies on it. */
 void
-carryfs_brelse(struct buf *bp)
+carryfs_brelse(struct carryfs_bh *bh)
 {
-	if (bp != NULL)
-		brelse(bp, 0);
+	if (bh != NULL)
+		pool_cache_put(carryfs_bh_cache, bh);
 }
 
 const uint8_t *
-carryfs_bh_data(struct buf *bp)
+carryfs_bh_data(struct carryfs_bh *bh)
 {
-	return bp->b_data;
+	return bh->bh_data;
 }
 
 bool
-carryfs_bh_verified(struct buf *bp)
+carryfs_bh_verified(struct carryfs_bh *bh)
 {
-	return bp->b_private == &carryfs_verified;
+	return bh->bh_verified;
 }
 
+/* Mark the cached buffer too, if it still holds the page. */
 void
-carryfs_bh_set_verified(struct buf *bp)
+carryfs_bh_set_verified(struct carryfs_bh *bh)
 {
+	struct carryfs_mount *cm = bh->bh_mount;
+	struct buf *bp;
+	bool cached;
+
+	bh->bh_verified = true;
+	mutex_enter(&bufcache_lock);
+	bp = incore(cm->cm_devvp, carryfs_dblkno(bh->bh_block));
+	cached = bp != NULL && ISSET(bp->b_oflags, BO_DONE);
+	mutex_exit(&bufcache_lock);
+	if (!cached)
+		return;
+	bp = getblk(cm->cm_devvp, carryfs_dblkno(bh->bh_block), CARRYFS_BLOCK,
+	    0, 0);
+	if (bp == NULL)
+		return;
+	/* Evicted in between: getblk made an empty buffer. */
+	if (!ISSET(bp->b_oflags, BO_DONE)) {
+		brelse(bp, BC_INVAL);
+		return;
+	}
 	bp->b_private = &carryfs_verified;
+	brelse(bp, 0);
 }
 
 void
@@ -489,24 +541,6 @@ carryfs_forget_blocks(struct carryfs_mount *cm, uint64_t block,
 		if (bp != NULL)
 			brelse(bp, BC_INVAL);
 	}
-}
-
-int
-carryfs_read_device(struct carryfs_mount *cm, uint64_t block, uint32_t count,
-    uint8_t *data)
-{
-	struct carryfs_run run = { block, count, data };
-
-	return carryfs_transfer(cm, &run, 1, B_READ);
-}
-
-int
-carryfs_write_device(struct carryfs_mount *cm, uint64_t block, uint32_t count,
-    const uint8_t *data)
-{
-	struct carryfs_run run = { block, count, __UNCONST(data) };
-
-	return carryfs_transfer(cm, &run, 1, B_WRITE);
 }
 
 /*
@@ -1965,14 +1999,19 @@ carryfs_modcmd(modcmd_t cmd, void *arg)
 		error = carryfs_rust_init();
 		if (error != 0)
 			return error;
+		carryfs_bh_cache = pool_cache_init(sizeof(struct carryfs_bh), 0,
+		    0, 0, "carryfsbh", NULL, IPL_NONE, NULL, NULL, NULL);
 		error = vfs_attach(&carryfs_vfsops);
-		if (error != 0)
+		if (error != 0) {
+			pool_cache_destroy(carryfs_bh_cache);
 			carryfs_rust_fini();
+		}
 		return error;
 	case MODULE_CMD_FINI:
 		error = vfs_detach(&carryfs_vfsops);
 		if (error != 0)
 			return error;
+		pool_cache_destroy(carryfs_bh_cache);
 		carryfs_rust_fini();
 		return 0;
 	default:

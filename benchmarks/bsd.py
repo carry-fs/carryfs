@@ -93,7 +93,16 @@ def preflight(config, args):
         for target in disk["filesystems"]:
             required.append((tuple(Path(target["bin_dir"]) / name for name in ("carryfs", "carryfs-fuse")),
                              f"{disk['name']}/{target['name']} formatter and checker; run build first and pass --bin-dir"))
+            if target["fs"] == "carryfs-kernel":
+                required.append(((Path(target["bin_dir"]) / "mount_carryfs_native",),
+                                 f"{disk['name']}/{target['name']} mount helper; run scripts/netbsd-kmod.sh and "
+                                 "copy netbsd/mount_carryfs_native into --bin-dir"))
     full.require_commands(required)
+    if "carryfs-kernel" in systems:
+        if HOST != "netbsd":
+            raise ValueError("carryfs-kernel on the BSDs is the NetBSD driver in netbsd/")
+        if "carryfs " not in full.capture(["modstat", "carryfs"]):
+            raise ValueError("the carryfs kernel module is not loaded; run scripts/netbsd-kmod.sh and modload netbsd/carryfs.kmod")
     if "carryfs" in systems:
         if HOST == "freebsd" and subprocess.run(["kldstat", "-q", "-m", "fusefs"]).returncode:
             raise ValueError("fusefs is not loaded; run kldload fusefs")
@@ -139,7 +148,7 @@ class Sample(full.Sample):
             os.fsync(fd)
         finally:
             os.close(fd)
-        if fs == "carryfs":
+        if fs in ("carryfs", "carryfs-kernel"):
             self.command(Path(self.target["bin_dir"]) / "carryfs-fuse", "mkfs", self.device)
         elif fs == "exfat":
             # exfat-utils writes partial sectors, which NetBSD raw disks refuse.
@@ -170,6 +179,9 @@ class Sample(full.Sample):
             # the mount can hold the vnode the FUSE handshake needs.
             if not select.select([self.daemon.stdout], [], [], 60)[0] or self.daemon.stdout.readline().strip() != "ready":
                 raise RuntimeError(f"daemon mount failed or timed out; see {self.folder / 'daemon.log'}")
+        elif fs == "carryfs-kernel":
+            self.command(Path(self.target["bin_dir"]) / "mount_carryfs_native", *(["-r"] if mode == "ro" else []),
+                         "-u", os.getuid(), "-g", os.getgid(), block_device(self.device), self.point, timeout=60)
         elif fs == "exfat":
             self.command("mount.exfat", "-o", f"{native_mode},noatime,uid={os.getuid()},gid={os.getgid()}",
                          block_device(self.device), self.point, timeout=60)
@@ -182,7 +194,9 @@ class Sample(full.Sample):
         mounted = next((entry for entry in mounts() if entry["target"] == str(self.point)), None)
         if mounted is None:
             raise RuntimeError(f"{self.point}: not in the mount table after mounting")
-        if fs in ("ufs", "ffs") and (os.path.realpath(mounted["source"]) != block_device(self.device) or mounted["fstype"] != fs):
+        fstype = "carryfs" if fs == "carryfs-kernel" else fs
+        if fs in ("ufs", "ffs", "carryfs-kernel") and (os.path.realpath(mounted["source"]) != block_device(self.device)
+                                                      or mounted["fstype"] != fstype):
             raise ValueError("mounted source/filesystem differs from the selected target")
         key = f"{self.disk}/{self.target['name']}/{mode}"
         setting = {field: mounted[field] for field in ("fstype", "options")}
@@ -194,7 +208,7 @@ class Sample(full.Sample):
 
     def check(self):
         fs = self.target["fs"]
-        if fs == "carryfs":
+        if fs in ("carryfs", "carryfs-kernel"):
             size = self.runner.devices[f"{self.disk}/{self.target['name']}"]["size"]
             for action in ("check", "scrub"):
                 self.command(Path(self.target["bin_dir"]) / "carryfs", action, "--bytes", size, self.device)

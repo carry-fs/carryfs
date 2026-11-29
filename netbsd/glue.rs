@@ -7,15 +7,11 @@
 use core::ffi::{c_int, c_void};
 use kernel::bindings::super_block;
 
-/// A `struct buf` of the device's buffer cache, holding one 4 KiB block.
+/// A metadata page read through the device's buffer cache: glue.c's
+/// private copy, `struct carryfs_bh`, since a held NetBSD buffer is an
+/// exclusive lock and the engine may read a page it holds.
 #[repr(C)]
 pub(crate) struct BufferHead {
-    _opaque: [u8; 0],
-}
-
-/// A data transfer `glue.c` builds for one file request: `struct buf`.
-#[repr(C)]
-pub(crate) struct Buf {
     _opaque: [u8; 0],
 }
 
@@ -38,11 +34,6 @@ unsafe extern "C" {
         count: u32,
     ) -> c_int;
     pub(crate) fn carryfs_flush(sb: *mut super_block) -> c_int;
-
-    /// Read `count` blocks from `block` into `data`, waiting; an errno.
-    pub(crate) fn carryfs_read_device(sb: *mut super_block, block: u64, count: u32, data: *mut u8) -> c_int;
-    /// Write `count` blocks from `data` at `block`, waiting; an errno.
-    pub(crate) fn carryfs_write_device(sb: *mut super_block, block: u64, count: u32, data: *const u8) -> c_int;
 
     /// The current UTC time: seconds and nanoseconds.
     pub(crate) fn carryfs_now(seconds: *mut i64, nanos: *mut u32);

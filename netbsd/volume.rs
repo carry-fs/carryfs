@@ -199,10 +199,6 @@ fn mount(sb: *mut super_block, bytes: u64, sector: u32, writable: bool) -> Resul
         pr_err!("CarryFS 0.1.0 formatted this volume; mount it read-only or upgrade it\n");
         return Err(EROFS);
     }
-    if writable {
-        pr_err!("writable mounts are not supported yet; mount with -r\n");
-        return Err(EROFS);
-    }
     let volume = KBox::new(
         Volume {
             writable,
@@ -225,6 +221,16 @@ fn mount(sb: *mut super_block, bytes: u64, sector: u32, writable: bool) -> Resul
         let state = of(sb).lock();
         for kind in [TreeKind::Catalog, TreeKind::Allocation, TreeKind::Cleanup] {
             Tree::new(sb, &state, kind).check_root()?;
+        }
+    }
+    if writable {
+        // The workspace list, a whole-volume check, and mirroring of the
+        // selected root, before any allocation; then objects a crash left
+        // unlinked but not yet removed.
+        commit::open(sb, &mut of(sb).lock(), [a, b])?;
+        let orphans = commit::orphans(sb, &of(sb).lock())?;
+        for object in orphans.iter() {
+            namei::remove_object(sb, *object)?;
         }
     }
     let record = namei::read_record(sb, &of(sb).lock(), namei::ROOT)?;

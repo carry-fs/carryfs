@@ -106,7 +106,9 @@ unsafe extern "C" fn carryfs_rust_getattr(sb: *mut super_block, object: u64, att
     }))
 }
 
-/// `VOP_LOOKUP`: the object `name` names in `dir`; `ENOENT` when none.
+/// `VOP_LOOKUP`: the object `name` names in `dir`, and whether the entry
+/// is spelled exactly so rather than as another spelling with the same
+/// comparison key; `ENOENT` when none.
 #[no_mangle]
 unsafe extern "C" fn carryfs_rust_lookup(
     sb: *mut super_block,
@@ -114,14 +116,22 @@ unsafe extern "C" fn carryfs_rust_lookup(
     name: *const u8,
     len: usize,
     object: *mut u64,
+    exact: *mut bool,
 ) -> c_int {
     // SAFETY: glue.c passes the component name's bytes.
     let name = unsafe { core::slice::from_raw_parts(name, len) };
     status((|| {
         let key = names::entry_key(dir, name)?.ok_or(ENOENT)?;
-        let entry = namei::read_entry(sb, &volume::of(sb).lock(), &key)?.ok_or(ENOENT)?;
-        // SAFETY: glue.c passes its result.
-        unsafe { *object = entry.target };
+        let state = volume::of(sb).lock();
+        let found = crate::tree::Tree::catalog(sb, &state).get(&key, |value| {
+            Ok((le_u64(value, 0), value.get(12..) == Some(name)))
+        })?;
+        let (target, spelled) = found.ok_or(ENOENT)?;
+        // SAFETY: glue.c passes its results.
+        unsafe {
+            *object = target;
+            *exact = spelled;
+        }
         Ok(())
     })())
 }

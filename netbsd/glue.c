@@ -128,7 +128,7 @@ void	carryfs_rust_statvfs(struct carryfs_mount *, struct carryfs_space *);
 int	carryfs_rust_getattr(struct carryfs_mount *, uint64_t,
 	    struct carryfs_attr *);
 int	carryfs_rust_lookup(struct carryfs_mount *, uint64_t, const char *,
-	    size_t, uint64_t *);
+	    size_t, uint64_t *, bool *);
 int	carryfs_rust_readlink(struct carryfs_mount *, uint64_t, char *, size_t,
 	    size_t *);
 int	carryfs_rust_readdir(struct carryfs_mount *, uint64_t, uint64_t *,
@@ -136,6 +136,22 @@ int	carryfs_rust_readdir(struct carryfs_mount *, uint64_t, uint64_t *,
 void	carryfs_rust_free_cursor(void *);
 int	carryfs_rust_read(struct carryfs_mount *, uint64_t, uint64_t, size_t,
 	    void *);
+int	carryfs_rust_write(struct carryfs_mount *, uint64_t, uint64_t, size_t,
+	    const void *, uint64_t, const struct carryfs_time *,
+	    const struct carryfs_time *, uint64_t *);
+int	carryfs_rust_truncate(struct carryfs_mount *, uint64_t, uint64_t,
+	    uint64_t *);
+int	carryfs_rust_create(struct carryfs_mount *, uint64_t, const char *,
+	    size_t, uint8_t, uint32_t, const char *, size_t, uint64_t *);
+int	carryfs_rust_link(struct carryfs_mount *, uint64_t, const char *,
+	    size_t, uint64_t);
+int	carryfs_rust_remove(struct carryfs_mount *, uint64_t, const char *,
+	    size_t, bool, uint32_t *);
+int	carryfs_rust_rename(struct carryfs_mount *, uint64_t, const char *,
+	    size_t, uint64_t, const char *, size_t, uint64_t *);
+int	carryfs_rust_setattr(struct carryfs_mount *, uint64_t, uint32_t,
+	    uint32_t, const struct carryfs_time *, const struct carryfs_time *);
+int	carryfs_rust_remove_object(struct carryfs_mount *, uint64_t);
 
 /* Helpers the Rust code calls. */
 void	*carryfs_alloc(size_t);
@@ -162,6 +178,9 @@ int	carryfs_write_blocks(struct carryfs_mount *, const uint64_t *,
 int	carryfs_flush(struct carryfs_mount *);
 int	carryfs_read_runs(struct carryfs_mount *, const struct carryfs_run *,
 	    uint32_t);
+int	carryfs_write_runs(struct carryfs_mount *, const struct carryfs_run *,
+	    uint32_t);
+void	carryfs_forget_blocks(struct carryfs_mount *, uint64_t, uint64_t);
 int	carryfs_read_device(struct carryfs_mount *, uint64_t, uint32_t,
 	    uint8_t *);
 int	carryfs_write_device(struct carryfs_mount *, uint64_t, uint32_t,
@@ -442,6 +461,34 @@ carryfs_read_runs(struct carryfs_mount *cm, const struct carryfs_run *runs,
     uint32_t count)
 {
 	return carryfs_transfer(cm, runs, count, B_READ);
+}
+
+int
+carryfs_write_runs(struct carryfs_mount *cm, const struct carryfs_run *runs,
+    uint32_t count)
+{
+	return carryfs_transfer(cm, runs, count, B_WRITE);
+}
+
+/* Drop cached copies of blocks that now hold file data. */
+void
+carryfs_forget_blocks(struct carryfs_mount *cm, uint64_t block,
+    uint64_t count)
+{
+	struct buf *bp;
+	uint64_t i;
+
+	for (i = block; i < block + count; i++) {
+		mutex_enter(&bufcache_lock);
+		bp = incore(cm->cm_devvp, carryfs_dblkno(i));
+		mutex_exit(&bufcache_lock);
+		if (bp == NULL)
+			continue;
+		bp = getblk(cm->cm_devvp, carryfs_dblkno(i), CARRYFS_BLOCK, 0,
+		    0);
+		if (bp != NULL)
+			brelse(bp, BC_INVAL);
+	}
 }
 
 int
@@ -727,11 +774,54 @@ carryfs_statvfs(struct mount *mp, struct statvfs *sbp)
 	return 0;
 }
 
+static bool
+carryfs_dirty_selector(void *cl, struct vnode *vp)
+{
+	KASSERT(mutex_owned(vp->v_interlock));
+	return vp->v_type == VREG && vp->v_data != NULL &&
+	    (vp->v_iflag & VI_ONWORKLST) != 0;
+}
+
+/*
+ * Write back every file of the mount with dirty pages, so that one
+ * publication covers them all and later fsyncs find nothing to publish.
+ * Putpages needs the object's lock, not the vnode's, so no vnode lock is
+ * taken here.
+ */
+static int
+carryfs_flush_files(struct mount *mp)
+{
+	struct vnode_iterator *marker;
+	struct vnode *vp;
+	int error = 0, status;
+
+	vfs_vnode_iterator_init(mp, &marker);
+	while ((vp = vfs_vnode_iterator_next(marker, carryfs_dirty_selector,
+	    NULL)) != NULL) {
+		rw_enter(vp->v_uobj.vmobjlock, RW_WRITER);
+		status = VOP_PUTPAGES(vp, 0, 0,
+		    PGO_ALLPAGES | PGO_CLEANIT | PGO_SYNCIO);
+		if (error == 0)
+			error = status;
+		vrele(vp);
+	}
+	vfs_vnode_iterator_destroy(marker);
+	return error;
+}
+
 static int
 carryfs_sync(struct mount *mp, int waitfor, kauth_cred_t cred)
 {
+	int error;
+
 	if (VFSTOCARRYFS(mp)->cm_ronly)
 		return 0;
+	/* A lazy sync leaves file data to each vnode's syncer entry. */
+	if (waitfor != MNT_LAZY) {
+		error = carryfs_flush_files(mp);
+		if (error != 0)
+			return error;
+	}
 	return carryfs_rust_sync(VFSTOCARRYFS(mp));
 }
 
@@ -838,6 +928,7 @@ carryfs_lookup(void *v)
 	struct carryfs_node *dnode = VTOCN(dvp);
 	const bool lastcn = (cnp->cn_flags & ISLASTCN) != 0;
 	uint64_t object;
+	bool exact;
 	int error, iswhiteout;
 
 	*vpp = NULL;
@@ -865,7 +956,17 @@ carryfs_lookup(void *v)
 		return 0;
 	} else {
 		error = carryfs_rust_lookup(VTOCM(dvp), dnode->cn_object,
-		    cnp->cn_nameptr, cnp->cn_namelen, &object);
+		    cnp->cn_nameptr, cnp->cn_namelen, &object, &exact);
+		/*
+		 * A rename target spelled otherwise than its entry, such as
+		 * "README" for "readme", is reported absent: rename(2) treats
+		 * a target vnode equal to the source as nothing to do, and a
+		 * case-only rename must change the spelling. VOP_RENAME then
+		 * replaces or respells the entry itself.
+		 */
+		if (error == 0 && !exact && lastcn &&
+		    cnp->cn_nameiop == RENAME)
+			error = ENOENT;
 		if (error == ENOENT) {
 			if (lastcn && (cnp->cn_nameiop == CREATE ||
 			    cnp->cn_nameiop == RENAME)) {
@@ -964,10 +1065,152 @@ carryfs_getattr(void *v)
 	return 0;
 }
 
+/* Reload a vnode's attributes after a change to its object. */
+static void
+carryfs_refresh(struct vnode *vp)
+{
+	struct carryfs_mount *cm = VTOCM(vp);
+	struct carryfs_node *node = VTOCN(vp);
+	struct carryfs_attr attr;
+
+	if (carryfs_rust_getattr(cm, node->cn_object, &attr) != 0)
+		return;
+	node->cn_attr = attr;
+	cache_enter_id(vp, carryfs_vmode(&attr) & ALLPERMS, cm->cm_uid,
+	    cm->cm_gid, true);
+}
+
+static void
+carryfs_stamp(struct carryfs_time *time)
+{
+	struct timespec ts;
+
+	getnanotime(&ts);
+	time->seconds = ts.tv_sec;
+	time->nanos = (uint32_t)ts.tv_nsec;
+}
+
+/* Change a regular file's size, as truncate(2) and O_TRUNC do. */
+static int
+carryfs_truncate(struct vnode *vp, off_t size)
+{
+	struct carryfs_node *node = VTOCN(vp);
+	uint64_t allocated;
+	off_t old = vp->v_size;
+	int error;
+
+	if (size < 0)
+		return EINVAL;
+	/*
+	 * Bytes past the old or new end in the cached last page must read as
+	 * zeros once the file grows over them.
+	 */
+	if (old % PAGE_SIZE != 0 && size > old)
+		ubc_zerorange(&vp->v_uobj, old, round_page(old) - old,
+		    UBC_VNODE_FLAGS(vp));
+	/* Write dirty pages first, so the catalog holds all data to keep. */
+	rw_enter(vp->v_uobj.vmobjlock, RW_WRITER);
+	error = VOP_PUTPAGES(vp, 0, 0, PGO_ALLPAGES | PGO_CLEANIT | PGO_SYNCIO);
+	if (error != 0)
+		return error;
+	error = carryfs_rust_truncate(VTOCM(vp), node->cn_object, size,
+	    &allocated);
+	if (error != 0)
+		return error;
+	if (size < old && size % PAGE_SIZE != 0)
+		ubc_zerorange(&vp->v_uobj, size, round_page(size) - size,
+		    UBC_VNODE_FLAGS(vp));
+	uvm_vnp_setsize(vp, size);
+	return 0;
+}
+
+#define CARRYFS_SET_MODE	1
+#define CARRYFS_SET_MODIFIED	2
+#define CARRYFS_SET_CREATED	4
+
 static int
 carryfs_setattr(void *v)
 {
-	return EROFS;
+	struct vop_setattr_args /* {
+		struct vnode *a_vp;
+		struct vattr *a_vap;
+		kauth_cred_t a_cred;
+	} */ *ap = v;
+	struct vnode *vp = ap->a_vp;
+	struct vattr *vap = ap->a_vap;
+	kauth_cred_t cred = ap->a_cred;
+	struct carryfs_mount *cm = VTOCM(vp);
+	struct carryfs_time modified = { 0, 0 }, created = { 0, 0 };
+	uint32_t fields = 0, mode = 0;
+	uid_t uid;
+	gid_t gid;
+	int error;
+
+	if (vap->va_type != VNON || vap->va_nlink != (nlink_t)VNOVAL ||
+	    vap->va_fsid != (dev_t)VNOVAL || vap->va_fileid != (ino_t)VNOVAL ||
+	    vap->va_blocksize != (long)VNOVAL || vap->va_rdev != (dev_t)VNOVAL ||
+	    vap->va_bytes != (u_quad_t)VNOVAL || vap->va_gen != (u_long)VNOVAL)
+		return EINVAL;
+	if (cm->cm_ronly)
+		return EROFS;
+	if (vap->va_flags != (u_long)VNOVAL && vap->va_flags != 0)
+		return EOPNOTSUPP;
+	/* Owners are not stored: only a change to the mount's owner passes. */
+	if (vap->va_uid != (uid_t)VNOVAL || vap->va_gid != (gid_t)VNOVAL) {
+		uid = vap->va_uid == (uid_t)VNOVAL ? cm->cm_uid : vap->va_uid;
+		gid = vap->va_gid == (gid_t)VNOVAL ? cm->cm_gid : vap->va_gid;
+		if (uid != cm->cm_uid || gid != cm->cm_gid)
+			return EPERM;
+	}
+	if (vap->va_size != (u_quad_t)VNOVAL) {
+		switch (vp->v_type) {
+		case VDIR:
+			return EISDIR;
+		case VREG:
+			error = carryfs_truncate(vp, vap->va_size);
+			if (error != 0)
+				return error;
+			break;
+		default:
+			return EINVAL;
+		}
+	}
+	if (vap->va_mode != (mode_t)VNOVAL) {
+		error = kauth_authorize_vnode(cred, KAUTH_VNODE_WRITE_SECURITY,
+		    vp, NULL, genfs_can_chmod(vp, cred, cm->cm_uid, cm->cm_gid,
+		    vap->va_mode));
+		if (error != 0)
+			return error;
+		fields |= CARRYFS_SET_MODE;
+		mode = vap->va_mode & ALLPERMS;
+	}
+	if (vap->va_mtime.tv_sec != VNOVAL || vap->va_atime.tv_sec != VNOVAL ||
+	    vap->va_birthtime.tv_sec != VNOVAL) {
+		error = kauth_authorize_vnode(cred, KAUTH_VNODE_WRITE_TIMES, vp,
+		    NULL, genfs_can_chtimes(vp, cred, cm->cm_uid,
+		    vap->va_vaflags));
+		if (error != 0)
+			return error;
+		/* No access time is stored. */
+		if (vap->va_mtime.tv_sec != VNOVAL) {
+			fields |= CARRYFS_SET_MODIFIED;
+			modified.seconds = vap->va_mtime.tv_sec;
+			modified.nanos = vap->va_mtime.tv_nsec;
+		}
+		if (vap->va_birthtime.tv_sec != VNOVAL) {
+			fields |= CARRYFS_SET_CREATED;
+			created.seconds = vap->va_birthtime.tv_sec;
+			created.nanos = vap->va_birthtime.tv_nsec;
+		}
+	}
+	if (fields != 0) {
+		error = carryfs_rust_setattr(cm, VTOCN(vp)->cn_object, fields,
+		    mode, &modified, &created);
+		if (error != 0)
+			return error;
+	}
+	carryfs_refresh(vp);
+	return 0;
 }
 
 static int
@@ -1002,16 +1245,337 @@ carryfs_read(void *v)
 	return error;
 }
 
+/*
+ * Buffered writes into the page cache; strategy writes the pages back.
+ * The vnode's times change now and reach the catalog with the data.
+ */
 static int
 carryfs_write(void *v)
 {
-	return EROFS;
+	struct vop_write_args /* {
+		struct vnode *a_vp;
+		struct uio *a_uio;
+		int a_ioflag;
+		kauth_cred_t a_cred;
+	} */ *ap = v;
+	struct vnode *vp = ap->a_vp;
+	struct uio *uio = ap->a_uio;
+	struct carryfs_node *node = VTOCN(vp);
+	int ioflag = ap->a_ioflag;
+	off_t oldoff, end, size;
+	size_t resid;
+	int error;
+
+	switch (vp->v_type) {
+	case VREG:
+		break;
+	case VDIR:
+		return EISDIR;
+	default:
+		return EINVAL;
+	}
+	if (VTOCM(vp)->cm_ronly)
+		return EROFS;
+	if (ioflag & IO_APPEND)
+		uio->uio_offset = vp->v_size;
+	if (uio->uio_offset < 0)
+		return EINVAL;
+	if (uio->uio_resid == 0)
+		return 0;
+	if (uio->uio_offset > INT64_MAX - (off_t)uio->uio_resid)
+		return EFBIG;
+	oldoff = uio->uio_offset;
+	resid = uio->uio_resid;
+	end = uio->uio_offset + uio->uio_resid;
+	size = vp->v_size;
+	if (end > size) {
+		/* Hint UVM not to read the extended part, and zero its tail. */
+		uvm_vnp_setwritesize(vp, end);
+		if (end % PAGE_SIZE != 0)
+			ubc_zerorange(&vp->v_uobj, end, round_page(end) - end,
+			    UBC_VNODE_FLAGS(vp));
+	}
+	error = ubc_uiomove(&vp->v_uobj, uio, uio->uio_resid,
+	    IO_ADV_DECODE(ioflag), UBC_WRITE | UBC_VNODE_FLAGS(vp));
+	if (error != 0) {
+		uvm_vnp_setsize(vp, size);
+		uio->uio_offset = oldoff;
+		uio->uio_resid = resid;
+		return error;
+	}
+	if (end > size)
+		uvm_vnp_setsize(vp, end);
+	carryfs_stamp(&node->cn_attr.modified);
+	node->cn_attr.changed = node->cn_attr.modified;
+	if (ioflag & IO_SYNC) {
+		rw_enter(vp->v_uobj.vmobjlock, RW_WRITER);
+		error = VOP_PUTPAGES(vp, trunc_page(oldoff), round_page(end),
+		    PGO_CLEANIT | PGO_SYNCIO);
+		if (error == 0)
+			error = carryfs_rust_sync(VTOCM(vp));
+	}
+	return error;
 }
 
 static int
 carryfs_fsync(void *v)
 {
+	struct vop_fsync_args /* {
+		struct vnode *a_vp;
+		kauth_cred_t a_cred;
+		int a_flags;
+		off_t offlo;
+		off_t offhi;
+	} */ *ap = v;
+	struct vnode *vp = ap->a_vp;
+	int flags = ap->a_flags, error = 0;
+
+	if (VTOCM(vp)->cm_ronly)
+		return 0;
+	if (vp->v_type == VREG) {
+		rw_enter(vp->v_uobj.vmobjlock, RW_WRITER);
+		error = VOP_PUTPAGES(vp, trunc_page(ap->a_offlo),
+		    round_page(ap->a_offhi), PGO_CLEANIT |
+		    ((flags & FSYNC_WAIT) ? PGO_SYNCIO : 0) |
+		    (ap->a_offlo == 0 && ap->a_offhi == 0 ? PGO_ALLPAGES : 0));
+	}
+	if (error != 0 || (flags & FSYNC_LAZY) != 0)
+		return error;
+	/* One publication for every dirty file, which later fsyncs share. */
+	error = carryfs_flush_files(vp->v_mount);
+	if (error != 0)
+		return error;
+	return carryfs_rust_sync(VTOCM(vp));
+}
+
+/* Make an object of `kind` named `cnp` in `dvp`; its vnode, unlocked. */
+static int
+carryfs_make(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
+    struct vattr *vap, uint8_t kind, const char *target)
+{
+	struct carryfs_mount *cm = VTOCM(dvp);
+	uint64_t object;
+	int error;
+
+	*vpp = NULL;
+	if (cm->cm_ronly)
+		return EROFS;
+	error = carryfs_rust_create(cm, VTOCN(dvp)->cn_object,
+	    cnp->cn_nameptr, cnp->cn_namelen, kind, vap->va_mode & ALLPERMS,
+	    target, target != NULL ? strlen(target) : 0, &object);
+	if (error != 0)
+		return error;
+	carryfs_refresh(dvp);
+	error = vcache_get(dvp->v_mount, &object, sizeof(object), vpp);
+	if (error != 0)
+		return error;
+	cache_enter(dvp, *vpp, cnp->cn_nameptr, cnp->cn_namelen,
+	    cnp->cn_flags);
 	return 0;
+}
+
+static int
+carryfs_create(void *v)
+{
+	struct vop_create_v3_args /* {
+		struct vnode *a_dvp;
+		struct vnode **a_vpp;
+		struct componentname *a_cnp;
+		struct vattr *a_vap;
+	} */ *ap = v;
+
+	/* Sockets, FIFOs, and devices cannot be stored. */
+	if (ap->a_vap->va_type != VREG)
+		return EOPNOTSUPP;
+	return carryfs_make(ap->a_dvp, ap->a_vpp, ap->a_cnp, ap->a_vap,
+	    CARRYFS_FILE, NULL);
+}
+
+static int
+carryfs_mkdir(void *v)
+{
+	struct vop_mkdir_v3_args /* {
+		struct vnode *a_dvp;
+		struct vnode **a_vpp;
+		struct componentname *a_cnp;
+		struct vattr *a_vap;
+	} */ *ap = v;
+
+	return carryfs_make(ap->a_dvp, ap->a_vpp, ap->a_cnp, ap->a_vap,
+	    CARRYFS_DIRECTORY, NULL);
+}
+
+static int
+carryfs_symlink(void *v)
+{
+	struct vop_symlink_v3_args /* {
+		struct vnode *a_dvp;
+		struct vnode **a_vpp;
+		struct componentname *a_cnp;
+		struct vattr *a_vap;
+		char *a_target;
+	} */ *ap = v;
+
+	return carryfs_make(ap->a_dvp, ap->a_vpp, ap->a_cnp, ap->a_vap,
+	    CARRYFS_SYMLINK, ap->a_target);
+}
+
+static int
+carryfs_link(void *v)
+{
+	struct vop_link_v2_args /* {
+		struct vnode *a_dvp;
+		struct vnode *a_vp;
+		struct componentname *a_cnp;
+	} */ *ap = v;
+	struct vnode *dvp = ap->a_dvp, *vp = ap->a_vp;
+	struct componentname *cnp = ap->a_cnp;
+	int error;
+
+	if (vp->v_type == VDIR)
+		return EPERM;
+	if (dvp->v_mount != vp->v_mount)
+		return EXDEV;
+	if (VTOCM(dvp)->cm_ronly)
+		return EROFS;
+	error = vn_lock(vp, LK_EXCLUSIVE);
+	if (error != 0)
+		return error;
+	error = carryfs_rust_link(VTOCM(dvp), VTOCN(dvp)->cn_object,
+	    cnp->cn_nameptr, cnp->cn_namelen, VTOCN(vp)->cn_object);
+	if (error == 0) {
+		carryfs_refresh(vp);
+		carryfs_refresh(dvp);
+		cache_enter(dvp, vp, cnp->cn_nameptr, cnp->cn_namelen,
+		    cnp->cn_flags);
+	}
+	VOP_UNLOCK(vp);
+	return error;
+}
+
+static int
+carryfs_remove(void *v)
+{
+	struct vop_remove_v3_args /* {
+		struct vnode *a_dvp;
+		struct vnode *a_vp;
+		struct componentname *a_cnp;
+		nlink_t ctx_vp_new_nlink;
+	} */ *ap = v;
+	struct vnode *dvp = ap->a_dvp, *vp = ap->a_vp;
+	struct componentname *cnp = ap->a_cnp;
+	uint32_t links;
+	int error;
+
+	if (vp->v_type == VDIR) {
+		error = EPERM;
+	} else {
+		error = carryfs_rust_remove(VTOCM(dvp), VTOCN(dvp)->cn_object,
+		    cnp->cn_nameptr, cnp->cn_namelen, false, &links);
+	}
+	if (error == 0) {
+		ap->ctx_vp_new_nlink = links;
+		/* Other spellings of the name may be cached too. */
+		cache_purge(vp);
+		carryfs_refresh(dvp);
+		carryfs_refresh(vp);
+	}
+	if (dvp == vp)
+		vrele(vp);
+	else
+		vput(vp);
+	return error;
+}
+
+static int
+carryfs_rmdir(void *v)
+{
+	struct vop_rmdir_v2_args /* {
+		struct vnode *a_dvp;
+		struct vnode *a_vp;
+		struct componentname *a_cnp;
+	} */ *ap = v;
+	struct vnode *dvp = ap->a_dvp, *vp = ap->a_vp;
+	struct componentname *cnp = ap->a_cnp;
+	uint32_t links;
+	int error;
+
+	if (dvp == vp) {
+		vrele(vp);
+		return EINVAL;
+	}
+	error = carryfs_rust_remove(VTOCM(dvp), VTOCN(dvp)->cn_object,
+	    cnp->cn_nameptr, cnp->cn_namelen, true, &links);
+	if (error == 0) {
+		cache_purge(vp);
+		carryfs_refresh(dvp);
+		carryfs_refresh(vp);
+	}
+	vput(vp);
+	return error;
+}
+
+static int
+carryfs_rename(void *v)
+{
+	struct vop_rename_args /* {
+		struct vnode *a_fdvp;
+		struct vnode *a_fvp;
+		struct componentname *a_fcnp;
+		struct vnode *a_tdvp;
+		struct vnode *a_tvp;
+		struct componentname *a_tcnp;
+	} */ *ap = v;
+	struct vnode *fdvp = ap->a_fdvp, *fvp = ap->a_fvp;
+	struct vnode *tdvp = ap->a_tdvp, *tvp = ap->a_tvp;
+	struct componentname *fcnp = ap->a_fcnp, *tcnp = ap->a_tcnp;
+	struct vnode *rvp;
+	uint64_t replaced = 0;
+	int error;
+
+	if (fvp->v_mount != tdvp->v_mount ||
+	    (tvp != NULL && fvp->v_mount != tvp->v_mount)) {
+		error = EXDEV;
+	} else if (VTOCM(tdvp)->cm_ronly) {
+		error = EROFS;
+	} else {
+		/* The engine checks types, emptiness, and directory loops. */
+		error = carryfs_rust_rename(VTOCM(tdvp),
+		    VTOCN(fdvp)->cn_object, fcnp->cn_nameptr, fcnp->cn_namelen,
+		    VTOCN(tdvp)->cn_object, tcnp->cn_nameptr,
+		    tcnp->cn_namelen, &replaced);
+	}
+	if (error == 0) {
+		cache_purge(fvp);
+		if (tvp != NULL)
+			cache_purge(tvp);
+		carryfs_refresh(fdvp);
+		carryfs_refresh(fvp);
+		carryfs_refresh(tdvp);
+		if (tvp != NULL)
+			carryfs_refresh(tvp);
+		/*
+		 * A target lookup reported absent (carryfs_lookup) can still
+		 * have been replaced: forget its names, and release it, so
+		 * that its last reference removes it once it has no links.
+		 */
+		if (tvp == NULL && replaced != 0 &&
+		    vcache_get(tdvp->v_mount, &replaced, sizeof(replaced),
+		    &rvp) == 0) {
+			cache_purge(rvp);
+			carryfs_refresh(rvp);
+			vrele(rvp);
+		}
+	}
+	if (tdvp == tvp)
+		vrele(tdvp);
+	else
+		vput(tdvp);
+	if (tvp != NULL)
+		vput(tvp);
+	vrele(fdvp);
+	vrele(fvp);
+	return error;
 }
 
 struct carryfs_dirctx {
@@ -1156,8 +1720,18 @@ carryfs_inactive(void *v)
 		struct vnode *a_vp;
 		bool *a_recycle;
 	} */ *ap = v;
+	struct vnode *vp = ap->a_vp;
+	struct carryfs_node *node = VTOCN(vp);
 
 	*ap->a_recycle = false;
+	if (node->cn_attr.links != 0 || VTOCM(vp)->cm_ronly)
+		return 0;
+	/* The last reference to an unlinked object: drop its pages, unwritten,
+	 * and its records. */
+	if (vp->v_type == VREG)
+		uvm_vnp_setsize(vp, 0);
+	(void)carryfs_rust_remove_object(VTOCM(vp), node->cn_object);
+	*ap->a_recycle = true;
 	return 0;
 }
 
@@ -1208,14 +1782,21 @@ carryfs_strategy(void *v)
 	} */ *ap = v;
 	struct vnode *vp = ap->a_vp;
 	struct buf *bp = ap->a_bp;
+	struct carryfs_node *node = VTOCN(vp);
+	uint64_t offset = (uint64_t)bp->b_blkno << DEV_BSHIFT, allocated;
 	int error;
 
-	if (BUF_ISREAD(bp))
-		error = carryfs_rust_read(VTOCM(vp), VTOCN(vp)->cn_object,
-		    (uint64_t)bp->b_blkno << DEV_BSHIFT, bp->b_bcount,
-		    bp->b_data);
-	else
-		error = EROFS;
+	if (BUF_ISREAD(bp)) {
+		error = carryfs_rust_read(VTOCM(vp), node->cn_object, offset,
+		    bp->b_bcount, bp->b_data);
+	} else {
+		error = carryfs_rust_write(VTOCM(vp), node->cn_object, offset,
+		    bp->b_bcount, bp->b_data, vp->v_size,
+		    &node->cn_attr.modified, &node->cn_attr.changed,
+		    &allocated);
+		if (error == 0)
+			node->cn_attr.allocated = allocated;
+	}
 	bp->b_error = error;
 	bp->b_resid = error != 0 ? bp->b_bcount : 0;
 	biodone(bp);
@@ -1295,7 +1876,7 @@ static const struct vnodeopv_entry_desc carryfs_vnodeop_entries[] = {
 	{ &vop_default_desc, vn_default_error },
 	{ &vop_parsepath_desc, genfs_parsepath },
 	{ &vop_lookup_desc, carryfs_lookup },
-	{ &vop_create_desc, genfs_eopnotsupp },
+	{ &vop_create_desc, carryfs_create },
 	{ &vop_mknod_desc, genfs_eopnotsupp },
 	{ &vop_open_desc, genfs_nullop },
 	{ &vop_close_desc, genfs_nullop },
@@ -1315,12 +1896,12 @@ static const struct vnodeopv_entry_desc carryfs_vnodeop_entries[] = {
 	{ &vop_mmap_desc, genfs_mmap },
 	{ &vop_fsync_desc, carryfs_fsync },
 	{ &vop_seek_desc, genfs_seek },
-	{ &vop_remove_desc, genfs_eopnotsupp },
-	{ &vop_link_desc, genfs_eopnotsupp },
-	{ &vop_rename_desc, genfs_eopnotsupp },
-	{ &vop_mkdir_desc, genfs_eopnotsupp },
-	{ &vop_rmdir_desc, genfs_eopnotsupp },
-	{ &vop_symlink_desc, genfs_eopnotsupp },
+	{ &vop_remove_desc, carryfs_remove },
+	{ &vop_link_desc, carryfs_link },
+	{ &vop_rename_desc, carryfs_rename },
+	{ &vop_mkdir_desc, carryfs_mkdir },
+	{ &vop_rmdir_desc, carryfs_rmdir },
+	{ &vop_symlink_desc, carryfs_symlink },
 	{ &vop_readdir_desc, carryfs_readdir },
 	{ &vop_readlink_desc, carryfs_readlink },
 	{ &vop_abortop_desc, genfs_abortop },

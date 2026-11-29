@@ -114,6 +114,9 @@ struct carryfs_node {
 	uint64_t		cn_object;	/* the vcache key */
 	struct carryfs_attr	cn_attr;
 	void			*cn_cursor;	/* Rust dir::Cursor */
+	uint64_t		cn_version;	/* changes to a directory's entries */
+	/* The cursor's: listings take the vnode lock shared. */
+	krwlock_t		cn_cursor_lock;
 	struct lockf		*cn_lockf;
 };
 
@@ -138,7 +141,7 @@ int	carryfs_rust_lookup(struct carryfs_mount *, uint64_t, const char *,
 	    size_t, uint64_t *, bool *);
 int	carryfs_rust_readlink(struct carryfs_mount *, uint64_t, char *, size_t,
 	    size_t *);
-int	carryfs_rust_readdir(struct carryfs_mount *, uint64_t, uint64_t *,
+int	carryfs_rust_readdir(struct carryfs_mount *, uint64_t, uint64_t, uint64_t *,
 	    void **, carryfs_emit_t, void *, bool *);
 void	carryfs_rust_free_cursor(void *);
 int	carryfs_rust_read(struct carryfs_mount *, uint64_t, uint64_t, size_t,
@@ -796,7 +799,8 @@ carryfs_mountfs(struct vnode *devvp, struct mount *mp, struct lwp *l,
 	mp->mnt_stat.f_fsid = mp->mnt_stat.f_fsidx.__fsid_val[0];
 	mp->mnt_stat.f_namemax = 255;
 	mp->mnt_flag |= MNT_LOCAL;
-	mp->mnt_iflag |= IMNT_MPSAFE | IMNT_SHRLOOKUP;
+	/* Lock-free name lookups rely on cache_enter_id for every vnode. */
+	mp->mnt_iflag |= IMNT_MPSAFE | IMNT_SHRLOOKUP | IMNT_NCLOOKUP;
 	mp->mnt_dev_bshift = DEV_BSHIFT;
 	mp->mnt_fs_bshift = CARRYFS_UNIT_SHIFT;
 	spec_node_setmountedfs(devvp, mp);
@@ -894,6 +898,8 @@ carryfs_unmount(struct mount *mp, int mntflags)
 	if (error != 0)
 		return error;
 	error = carryfs_rust_unmount(cm);
+	/* Data reads may still be in flight; they use the device and `cm`. */
+	carryfs_reads_wait(cm);
 	if (error != 0 && (mntflags & MNT_FORCE) == 0)
 		printf("carryfs: unmount could not publish changes: %d\n",
 		    error);
@@ -1053,6 +1059,7 @@ carryfs_loadvnode(struct mount *mp, struct vnode *vp, const void *key,
 	}
 	node->cn_vnode = vp;
 	node->cn_object = object;
+	rw_init(&node->cn_cursor_lock);
 
 	vp->v_tag = VT_NON;
 	vp->v_op = carryfs_vnodeop_p;
@@ -1253,6 +1260,10 @@ carryfs_refresh(struct vnode *vp)
 	struct carryfs_node *node = VTOCN(vp);
 	struct carryfs_attr attr;
 
+	/* Every change to a directory's entries refreshes it: its kept
+	 * listing (dir.rs) is stale. */
+	if (vp->v_type == VDIR)
+		node->cn_version++;
 	if (carryfs_rust_getattr(cm, node->cn_object, &attr) != 0)
 		return;
 	node->cn_attr = attr;
@@ -1793,6 +1804,9 @@ carryfs_rename(void *v)
 	return error;
 }
 
+/* Entries are staged in `buf` and copied out a buffer at a time. */
+#define CARRYFS_DIRBUF	4096
+
 struct carryfs_dirctx {
 	struct uio	*uio;
 	off_t		*cookies;	/* NFS's, or NULL */
@@ -1800,7 +1814,22 @@ struct carryfs_dirctx {
 	int		maxcookies;
 	uint64_t	pos;
 	int		error;
+	char		*buf;
+	size_t		used;		/* staged bytes */
+	size_t		room;		/* the caller's room left, staged too */
 };
+
+/* Copy the staged entries out; uiomove counts bytes, positions entries. */
+static void
+carryfs_dirflush(struct carryfs_dirctx *ctx)
+{
+	off_t offset = ctx->uio->uio_offset;
+
+	if (ctx->used > 0 && ctx->error == 0)
+		ctx->error = uiomove(ctx->buf, ctx->used, ctx->uio);
+	ctx->uio->uio_offset = offset;
+	ctx->used = 0;
+}
 
 static uint8_t
 carryfs_dtype(uint8_t kind)
@@ -1815,14 +1844,13 @@ carryfs_dtype(uint8_t kind)
 	}
 }
 
-/* Copy one entry to the caller; false when its buffer is full. */
+/* Stage one entry for the caller; false when its buffer is full. */
 static bool
 carryfs_emit(void *context, const uint8_t *name, size_t len, uint64_t target,
     uint8_t kind)
 {
 	struct carryfs_dirctx *ctx = context;
 	struct dirent d;
-	off_t offset;
 
 	if (len > MAXNAMLEN || ctx->error != 0)
 		return false;
@@ -1832,15 +1860,17 @@ carryfs_emit(void *context, const uint8_t *name, size_t len, uint64_t target,
 	memcpy(d.d_name, name, len);
 	d.d_name[len] = '\0';
 	d.d_reclen = _DIRENT_SIZE(&d);
-	if (d.d_reclen > ctx->uio->uio_resid ||
+	if (d.d_reclen > ctx->room ||
 	    (ctx->cookies != NULL && ctx->ncookies == ctx->maxcookies))
 		return false;
-	/* uiomove advances the offset by bytes; positions count entries. */
-	offset = ctx->uio->uio_offset;
-	ctx->error = uiomove(&d, d.d_reclen, ctx->uio);
-	ctx->uio->uio_offset = offset;
-	if (ctx->error != 0)
-		return false;
+	if (ctx->used + d.d_reclen > CARRYFS_DIRBUF) {
+		carryfs_dirflush(ctx);
+		if (ctx->error != 0)
+			return false;
+	}
+	memcpy(ctx->buf + ctx->used, &d, d.d_reclen);
+	ctx->used += d.d_reclen;
+	ctx->room -= d.d_reclen;
 	ctx->pos++;
 	if (ctx->cookies != NULL)
 		ctx->cookies[ctx->ncookies++] = ctx->pos;
@@ -1872,6 +1902,8 @@ carryfs_readdir(void *v)
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.uio = uio;
 	ctx.pos = uio->uio_offset;
+	ctx.room = uio->uio_resid;
+	ctx.buf = kmem_alloc(CARRYFS_DIRBUF, KM_SLEEP);
 	if (ap->a_ncookies != NULL) {
 		ctx.maxcookies = uio->uio_resid / _DIRENT_MINSIZE((struct dirent *)0) + 1;
 		ctx.cookies = malloc(ctx.maxcookies * sizeof(off_t), M_TEMP,
@@ -1885,9 +1917,14 @@ carryfs_readdir(void *v)
 	    carryfs_emit(&ctx, (const uint8_t *)"..", 2, node->cn_attr.parent,
 	    CARRYFS_DIRECTORY) == false)
 		goto out;
-	error = carryfs_rust_readdir(VTOCM(vp), node->cn_object, &ctx.pos,
-	    &node->cn_cursor, carryfs_emit, &ctx, &eof);
+	rw_enter(&node->cn_cursor_lock, RW_WRITER);
+	error = carryfs_rust_readdir(VTOCM(vp), node->cn_object,
+	    node->cn_version, &ctx.pos, &node->cn_cursor, carryfs_emit, &ctx,
+	    &eof);
+	rw_exit(&node->cn_cursor_lock);
 out:
+	carryfs_dirflush(&ctx);
+	kmem_free(ctx.buf, CARRYFS_DIRBUF);
 	if (error == 0)
 		error = ctx.error;
 	uio->uio_offset = ctx.pos;
@@ -1961,6 +1998,7 @@ carryfs_reclaim(void *v)
 
 	VOP_UNLOCK(vp);
 	carryfs_rust_free_cursor(node->cn_cursor);
+	rw_destroy(&node->cn_cursor_lock);
 	genfs_node_destroy(vp);
 	vp->v_data = NULL;
 	kmem_free(node, sizeof(*node));

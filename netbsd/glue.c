@@ -2319,8 +2319,22 @@ carryfs_gop_alloc(struct vnode *vp, off_t off, off_t len, int flags,
 	return 0;
 }
 
+/*
+ * The page cache ends at the last page, not the last 64 KiB unit as
+ * genfs_size has it: a small file would hold 16 pages, and each one costs a
+ * TLB shootdown when it is freed. Disk I/O still covers whole units.
+ */
+static void
+carryfs_gop_size(struct vnode *vp, off_t size, off_t *eobp, int flags)
+{
+	if (flags & GOP_SIZE_MEM)
+		*eobp = round_page(size);
+	else
+		genfs_size(vp, size, eobp, flags);
+}
+
 static const struct genfs_ops carryfs_genfsops = {
-	.gop_size = genfs_size,
+	.gop_size = carryfs_gop_size,
 	.gop_alloc = carryfs_gop_alloc,
 	.gop_write = genfs_gop_write,
 	.gop_putrange = genfs_gop_putrange,

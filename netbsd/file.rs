@@ -45,32 +45,84 @@ pub(crate) fn unit_blocks(size: u64, index: u64) -> u64 {
     unit_valid(size, index).div_ceil(BLOCK_BYTES) as u64
 }
 
+/// The extent and checksum group a read last looked up, for the state its
+/// stamp names: a sequential read finds both again for most units, which
+/// spares it two catalog searches each.
+#[derive(Default)]
+pub(crate) struct MapCache {
+    stamp: (u64, u64),
+    object: u64,
+    /// Logical start, physical start, count, and whether unwritten.
+    extent: Option<(u64, u64, u64, bool)>,
+    /// Group index and stored value, empty for a group with no record.
+    group: Option<(u64, KVec<u8>)>,
+}
+
+impl MapCache {
+    /// Forget everything unless it was found in `stamp`'s state for `object`.
+    fn check(&mut self, stamp: (u64, u64), object: u64) {
+        if (self.stamp, self.object) != (stamp, object) {
+            *self = Self {
+                stamp,
+                object,
+                ..Default::default()
+            };
+        }
+    }
+}
+
 /// The stored checksum of `object`'s `unit`, or `None` for a hole.
-pub(crate) fn checksum(sb: *mut super_block, state: &State, object: u64, unit: u64) -> Result<Option<u32>> {
-    let key = tree::numbered_key(object, tree::CHECKSUMS, unit / 256);
-    let slot = (unit % 256) as usize;
-    Ok(Tree::catalog(sb, state)
-        .get(&key, |group| checksum_slot(group, slot).map_err(errno))?
-        .flatten())
+pub(crate) fn checksum(sb: *mut super_block, state: &mut State, object: u64, unit: u64) -> Result<Option<u32>> {
+    let (group, slot) = (unit / 256, (unit % 256) as usize);
+    state.map.check(state.stamp(), object);
+    if let Some((cached, value)) = &state.map.group {
+        if *cached == group {
+            return if value.is_empty() {
+                Ok(None)
+            } else {
+                checksum_slot(value, slot).map_err(errno)
+            };
+        }
+    }
+    let key = tree::numbered_key(object, tree::CHECKSUMS, group);
+    let mut value = KVec::new();
+    Tree::catalog(sb, state).get(&key, |found| tree::append(&mut value, found))?;
+    let crc = if value.is_empty() {
+        None
+    } else {
+        checksum_slot(&value, slot).map_err(errno)?
+    };
+    state.map.group = Some((group, value));
+    Ok(crc)
 }
 
 /// The physical block of `object`'s logical `block`, how many blocks after
 /// it stay contiguous in its extent, and whether the extent is unwritten.
-fn map(sb: *mut super_block, state: &State, object: u64, block: u64) -> Result<(u64, u64, bool)> {
+fn map(sb: *mut super_block, state: &mut State, object: u64, block: u64) -> Result<(u64, u64, bool)> {
+    state.map.check(state.stamp(), object);
+    let within = |(start, physical, count, unwritten): (u64, u64, u64, bool)| {
+        (block >= start && block - start < count)
+            .then(|| (physical + (block - start), count - (block - start), unwritten))
+    };
+    if let Some(found) = state.map.extent.and_then(within) {
+        return Ok(found);
+    }
     let key = tree::numbered_key(object, tree::EXTENT, block);
-    let found = Tree::catalog(sb, state).floor(&key, |found, value| {
-        let owner = found.get(..9) == Some(&tree::prefix(object, tree::EXTENT)[..]);
-        let start = tree::be_u64(found, 9);
-        let count = le_u64(value, 8) & u64::from(u32::MAX);
-        Ok((owner && block >= start && block - start < count).then(|| {
-            (
-                le_u64(value, 0) + (block - start),
-                count - (block - start),
-                le_u64(value, 8) >> 32 != 0,
-            )
-        }))
-    })?;
-    found.flatten().ok_or_else(|| {
+    let extent = Tree::catalog(sb, state)
+        .floor(&key, |found, value| {
+            let owner = found.get(..9) == Some(&tree::prefix(object, tree::EXTENT)[..]);
+            Ok(owner.then(|| {
+                (
+                    tree::be_u64(found, 9),
+                    le_u64(value, 0),
+                    le_u64(value, 8) & u64::from(u32::MAX),
+                    le_u64(value, 8) >> 32 != 0,
+                )
+            }))
+        })?
+        .flatten();
+    state.map.extent = extent;
+    extent.and_then(within).ok_or_else(|| {
         corrupt(
             state.root.catalog.block,
             Encoding::Corrupt("backed checksum unit has unmapped blocks"),
@@ -89,7 +141,7 @@ pub(crate) struct Located {
 
 /// Where unit `index` of a file whose stored size is `size` is, or `None`
 /// for a hole.
-fn locate(sb: *mut super_block, state: &State, object: u64, size: u64, index: u64) -> Result<Option<Located>> {
+fn locate(sb: *mut super_block, state: &mut State, object: u64, size: u64, index: u64) -> Result<Option<Located>> {
     let valid = unit_valid(size, index);
     let expected = if valid == 0 { None } else { checksum(sb, state, object, index)? };
     let Some(expected) = expected else {
@@ -118,7 +170,7 @@ fn locate(sb: *mut super_block, state: &State, object: u64, size: u64, index: u6
 /// blocks meanwhile.
 pub(crate) fn read_unit(
     sb: *mut super_block,
-    state: &State,
+    state: &mut State,
     object: u64,
     size: u64,
     index: u64,
@@ -264,7 +316,7 @@ fn read(sb: *mut super_block, object: u64, offset: u64, out: &mut [u8], bp: *mut
         GFP_KERNEL,
     )?;
     {
-        let state = volume::of(sb).lock();
+        let mut state = volume::of(sb).lock();
         let size = le_u64(&namei::read_record(sb, &state, object)?, 16);
         job.uuid = state.root.uuid;
         let mut bounces = 0;
@@ -276,7 +328,7 @@ fn read(sb: *mut super_block, object: u64, offset: u64, out: &mut [u8], bp: *mut
                     .copy_from_slice(&pending[(from - start) as usize..(to - start) as usize]);
                 continue;
             }
-            let Some(unit) = locate(sb, &state, object, size, index)? else {
+            let Some(unit) = locate(sb, &mut state, object, size, index)? else {
                 continue;
             };
             let held = start + (unit.valid.div_ceil(BLOCK_BYTES) * BLOCK_BYTES) as u64;

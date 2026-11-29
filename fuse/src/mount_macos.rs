@@ -127,13 +127,22 @@ fn log_file() -> Result<(std::fs::File, PathBuf)> {
 pub fn serve(device: &Path, directory: &Path, options: &str) -> Result<()> {
     // Before any thread starts, so that every thread inherits the mask.
     let signals = signals::block()?;
-    let options = parse_options(options, default_owner())?;
+    let mut options = parse_options(options, default_owner())?;
+    let node = raw_node(device)?;
     let mode = if options.read_only {
         MountMode::ReadOnly
     } else {
         MountMode::ReadWrite
     };
-    let mut volume = Volume::open(Disk::open(&raw_node(device)?, mode)?)?;
+    let (mode, mut volume) = match Volume::open(Disk::open(&node, mode)?) {
+        // A volume CarryFS 0.1.0 formatted mounts read-only until upgraded.
+        Err(carryfs_core::Error::NeedsUpgrade) => {
+            options.read_only = true;
+            let disk = Disk::open(&node, MountMode::ReadOnly)?;
+            (MountMode::ReadOnly, Volume::open(disk)?)
+        }
+        volume => (mode, volume?),
+    };
     if options.read_only {
         volume.enable_readonly_metadata_cache()?;
     }

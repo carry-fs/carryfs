@@ -1,7 +1,8 @@
 //! `mount.carryfs` helper, `serve` daemon, and udev `probe`.
 //!
 //! udisks runs mount(8) as root, which runs `mount.carryfs DEVICE DIR -o OPTIONS`.
-//! The helper starts `serve` as a transient systemd service and waits for its
+//! The helper mounts with the native driver when the kernel can load it.
+//! Otherwise it starts `serve` as a transient systemd service and waits for its
 //! readiness. That gives the daemon a journal and its own cgroup, outside
 //! udisks. `serve` claims the device with a `fuseblk` mount, opens the volume
 //! behind that claim, and answers FUSE requests until unmount.
@@ -59,8 +60,13 @@ pub fn helper(args: &[OsString]) -> Result<()> {
         return Err("usage: mount.carryfs DEVICE DIRECTORY [-o OPTIONS]".into());
     };
     let text = options.to_str().ok_or("mount options must be UTF-8")?;
-    parse_options(text, ROOT)?;
+    let parsed = parse_options(text, ROOT)?;
     if fake {
+        return Ok(());
+    }
+    // The native driver rejects `sync` and `dirsync`; `fuse` asks for FUSE.
+    let native = !parsed.sync && !text.split(',').any(|option| option == "fuse");
+    if native && mount_native(Path::new(device), Path::new(directory), &parsed)? {
         return Ok(());
     }
     let unit = unit_name(Path::new(device))?;
@@ -105,6 +111,13 @@ fn unit_name(device: &Path) -> Result<String> {
 /// Mount `device` at `directory` and serve it until unmount.
 pub fn serve(device: &Path, directory: &Path, options: &str) -> Result<()> {
     let mut options = parse_options(options, ROOT)?;
+    if !native_loaded() {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        eprintln!(
+            "carryfs: native driver not loaded on kernel {}; serving through FUSE",
+            kernel.trim()
+        );
+    }
     // Before any thread starts, so that every thread inherits the mask.
     let signals = signals::block()?;
     // Serialize startup with an earlier daemon that is still exiting.
@@ -276,6 +289,56 @@ fn mount_fuseblk(device: &Path, directory: &Path, fuse: &File, options: &Options
         return Err(format!("mount: {}", std::io::Error::last_os_error()).into());
     }
     Ok(())
+}
+
+/// Mount with the native driver, which the kernel loads on demand. `false`
+/// when it is unavailable: no module for this kernel, a module the kernel
+/// refused to load, or a page size the driver does not support.
+fn mount_native(device: &Path, directory: &Path, options: &Options) -> Result<bool> {
+    let source = CString::new(device.as_os_str().as_bytes())?;
+    let target = CString::new(directory.as_os_str().as_bytes())?;
+    // FUSE-only options, such as strict and readdirplus, tune FUSE caching.
+    let data = CString::new(format!(
+        "uid={},gid={}",
+        options.owner.uid, options.owner.gid
+    ))?;
+    let mut flags = libc::MS_NOSUID | libc::MS_NODEV;
+    if options.read_only {
+        flags |= libc::MS_RDONLY;
+    }
+    if options.noexec {
+        flags |= libc::MS_NOEXEC;
+    }
+    loop {
+        // SAFETY: as in mount_fuseblk.
+        let status = unsafe {
+            libc::mount(
+                source.as_ptr(),
+                target.as_ptr(),
+                c"carryfs".as_ptr(),
+                flags,
+                data.as_ptr().cast(),
+            )
+        };
+        if status == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENODEV | libc::EOPNOTSUPP) => return Ok(false),
+            // A volume CarryFS 0.1.0 formatted mounts read-only, as on FUSE.
+            Some(libc::EROFS) if flags & libc::MS_RDONLY == 0 => flags |= libc::MS_RDONLY,
+            _ => return Err(format!("native mount: {error}").into()),
+        }
+    }
+}
+
+/// Whether the kernel has the native driver loaded.
+fn native_loaded() -> bool {
+    std::fs::read_to_string("/proc/filesystems").is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.split_whitespace().last() == Some("carryfs"))
+    })
 }
 
 /// Detach the mount, which ends the session once nothing uses it. Callers

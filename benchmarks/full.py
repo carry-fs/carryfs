@@ -29,13 +29,13 @@ REPO = Path(__file__).resolve().parents[1]
 from benchmarks.workloads import bench
 from benchmarks.workloads import listing
 
-# carryfs-kernel is the native Linux driver in linux/; carryfs is FUSE.
+# carryfs-kernel is the native driver, linux/ or netbsd/; carryfs is FUSE.
 SYSTEMS = ("carryfs", "carryfs-kernel", "ext4", "exfat", "btrfs", "apfs", "ntfs", "ufs", "ffs")
 SUPPORTED = {"linux": ("carryfs", "carryfs-kernel", "ext4", "exfat", "btrfs"),
              "darwin": ("carryfs", "exfat", "apfs"),
              "win32": ("carryfs", "exfat", "ntfs"),
              "freebsd": ("carryfs", "ufs", "exfat"),
-             "netbsd": ("carryfs", "ffs", "exfat")}
+             "netbsd": ("carryfs", "carryfs-kernel", "ffs", "exfat")}
 # sys.platform carries the major version on the BSDs, such as freebsd15.
 HOST = next((name for name in ("freebsd", "netbsd") if sys.platform.startswith(name)), sys.platform)
 DEFAULTS = dict(seq_mib=512, files=1000, dirs=20, per_dir=50,

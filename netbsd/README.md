@@ -49,17 +49,25 @@ the roots and tree roots.
 
 ## Test
 
-The tests run in the guest as root, on a scratch disk they destroy:
+Load the module and run the tests as root. `BIN_DIR` must contain `carryfs`,
+`carryfs-fuse`, and `mount_carryfs_native`. Use a disposable scratch disk for
+`check.py` and an unused vnode disk unit for `runtime.py`.
 
 ```sh
 python3 netbsd/tests/check.py BIN_DIR /dev/rld2d /dev/ld2d /mnt/test
+python3 netbsd/tests/runtime.py BIN_DIR vnd3
 ```
 
-`check.py` corrupts records that block ownership cannot see and checks that
-each corruption fails the writable mount without writes, then that the
-intact volume mounts and passes `carryfs check`. `benchmarks/run.py` with
-the `carryfs-kernel` system verifies a SHA-256 manifest after every remount
-and ends each round with `carryfs check` and `scrub`.
+`check.py` verifies that writable mounts reject inconsistent catalog records
+before writing any repairs. `runtime.py` exercises concurrent writes,
+memory-mapped I/O, and positioned reads. It also mounts a copy of an fsynced
+image taken while an unlinked file was still open, verifies the saved files,
+and checks that the writable mount reclaimed the orphan. Run `runtime.py`
+from a disk-backed filesystem with room for two 256 MiB images.
+
+`benchmarks/run.py` with the `carryfs-kernel` system verifies a SHA-256
+manifest after every remount and ends each round with `carryfs check` and
+`scrub`.
 
 ## Design
 

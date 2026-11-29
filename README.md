@@ -68,7 +68,8 @@ damaged metadata, see [offline diagnosis, repair, and recovery](RECOVERY.md).
 
 CarryFS runs in user space through FUSE on Linux and FreeBSD, macFUSE on
 macOS, WinFsp on Windows, and perfused and PUFFS on NetBSD. Linux also has a
-native kernel driver. On Android, an app reads the USB drive itself.
+native kernel driver. A [native NetBSD module](netbsd/README.md) is available
+to build from source. On Android, an app reads the USB drive itself.
 [Platform support](INSTALLATION.md#platform-support) ranks each platform by
 tier. Read the [limits and data safety notes](INSTALLATION.md#limits-and-data-safety)
 before you keep backups on CarryFS.

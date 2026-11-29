@@ -45,6 +45,7 @@
 #include <miscfs/specfs/specdev.h>
 
 #include <uvm/uvm_extern.h>
+#include <uvm/uvm_readahead.h>
 
 #include "carryfs_mount.h"
 
@@ -123,6 +124,10 @@ struct carryfs_node {
 	/* The cursor's: listings take the vnode lock shared. */
 	krwlock_t		cn_cursor_lock;
 	struct lockf		*cn_lockf;
+	/* Hints for carryfs_readahead, unlocked: a sequential reader's next
+	 * offset, and where read-ahead was started up to. */
+	off_t			cn_next_read;
+	off_t			cn_ahead;
 };
 
 #define VFSTOCARRYFS(mp)	((struct carryfs_mount *)(mp)->mnt_data)
@@ -1698,6 +1703,39 @@ carryfs_setattr(void *v)
 	return 0;
 }
 
+/*
+ * UVM reads ahead at most 1 MiB, but a data read completes only after its
+ * 64 KiB units are verified, and verifying data the device just wrote
+ * reads it from memory for the first time: the reader caught up with the
+ * window and waited. Keep a sequential reader's read-ahead further ahead,
+ * a megabyte at a time.
+ */
+#define CARRYFS_AHEAD		(8 << 20)
+#define CARRYFS_AHEAD_STEP	(1 << 20)
+
+static void
+carryfs_readahead(struct vnode *vp, off_t offset, int advice)
+{
+	struct carryfs_node *node = VTOCN(vp);
+	off_t from, to;
+
+	if (offset != node->cn_next_read || advice == UVM_ADV_RANDOM) {
+		node->cn_ahead = 0;
+		return;
+	}
+	/* UVM's own window covers the first megabyte, and small files. */
+	if (offset < CARRYFS_AHEAD_STEP)
+		return;
+	from = MAX(node->cn_ahead, offset);
+	to = MIN(offset + CARRYFS_AHEAD, vp->v_size);
+	if (to - from < CARRYFS_AHEAD_STEP && to < vp->v_size)
+		return;
+	for (; from < to; from += CARRYFS_AHEAD_STEP)
+		(void)uvm_readahead(&vp->v_uobj, from,
+		    MIN(CARRYFS_AHEAD_STEP, to - from));
+	node->cn_ahead = to;
+}
+
 static int
 carryfs_read(void *v)
 {
@@ -1719,6 +1757,7 @@ carryfs_read(void *v)
 		return EINVAL;
 	if (uio->uio_offset < 0)
 		return EINVAL;
+	carryfs_readahead(vp, uio->uio_offset, advice);
 	while (uio->uio_resid > 0 && uio->uio_offset < vp->v_size) {
 		len = MIN((vsize_t)uio->uio_resid,
 		    (vsize_t)(vp->v_size - uio->uio_offset));
@@ -1727,6 +1766,7 @@ carryfs_read(void *v)
 		if (error != 0)
 			break;
 	}
+	VTOCN(vp)->cn_next_read = uio->uio_offset;
 	return error;
 }
 

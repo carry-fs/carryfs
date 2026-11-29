@@ -42,6 +42,7 @@ mod namei;
 mod names;
 mod node;
 mod volume;
+mod write;
 
 use core::ffi::c_int;
 use kernel::prelude::*;

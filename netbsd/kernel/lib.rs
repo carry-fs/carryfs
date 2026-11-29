@@ -216,6 +216,12 @@ impl<T: Clone> KVec<T> {
     }
 }
 
+impl<T: PartialEq> PartialEq for KVec<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
 impl<T> Default for KVec<T> {
     fn default() -> Self {
         Self::new()

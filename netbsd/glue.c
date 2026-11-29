@@ -74,6 +74,7 @@ struct carryfs_mount {
 	/* Recently used metadata pages (carryfs_bread). */
 	kmutex_t	 cm_pages_lock;
 	struct carryfs_bh *cm_pages;
+	bool		 cm_mounting;	/* in carryfs_rust_mount */
 };
 
 /* Mirrors of the Rust #[repr(C)] structs in node.rs and volume.rs. */
@@ -618,6 +619,81 @@ carryfs_bh_set_verified(struct carryfs_bh *bh)
 	brelse(bp, 0);
 }
 
+/*
+ * A mount's prefetch of whole tree levels, in block order with short gaps
+ * filled. NetBSD's disk queues do not merge adjacent buffers, as Linux's
+ * block layer does, and in a VM each transfer is an exit to the host: read
+ * each run of contiguous blocks with one transfer, then enter the pages in
+ * the buffer cache. It waits for the transfers, as the mount reads every
+ * page next anyway. Read-ahead after the mount stays asynchronous, a page
+ * at a time: listings measured slower with merged reads.
+ */
+#define CARRYFS_BULK_BLOCKS	1024	/* 4 MiB of staging */
+
+static int carryfs_transfer(struct carryfs_mount *, const struct carryfs_run *,
+    uint32_t, int);
+
+static void
+carryfs_bulk_read(struct carryfs_mount *cm, const uint64_t *blocks,
+    uint32_t count)
+{
+	uint8_t *staging, *at;
+	struct carryfs_run *runs;
+	uint64_t *wanted;
+	uint32_t i = 0, n, nruns, j;
+	struct buf *bp;
+	bool cached;
+
+	/* The module heap keeps freed blocks; kmem(9) would unmap these. */
+	staging = carryfs_alloc(CARRYFS_BULK_BLOCKS * CARRYFS_BLOCK);
+	runs = carryfs_alloc(CARRYFS_BULK_BLOCKS * sizeof(*runs));
+	wanted = carryfs_alloc(CARRYFS_BULK_BLOCKS * sizeof(*wanted));
+	while (i < count) {
+		for (n = 0, nruns = 0; i < count && n < CARRYFS_BULK_BLOCKS; i++) {
+			mutex_enter(&bufcache_lock);
+			cached = incore(cm->cm_devvp,
+			    carryfs_dblkno(blocks[i])) != NULL;
+			mutex_exit(&bufcache_lock);
+			if (cached)
+				continue;
+			at = staging + (size_t)n * CARRYFS_BLOCK;
+			if (nruns > 0 && runs[nruns - 1].block +
+			    runs[nruns - 1].count == blocks[i] &&
+			    runs[nruns - 1].data + (size_t)runs[nruns - 1].count *
+			    CARRYFS_BLOCK == at) {
+				runs[nruns - 1].count++;
+			} else {
+				runs[nruns].block = blocks[i];
+				runs[nruns].count = 1;
+				runs[nruns].data = at;
+				nruns++;
+			}
+			wanted[n++] = blocks[i];
+		}
+		/* Only a cache warms or not: the reads that need a page fail. */
+		if (n == 0 || carryfs_transfer(cm, runs, nruns, B_READ) != 0)
+			continue;
+		for (j = 0; j < n; j++) {
+			bp = getblk(cm->cm_devvp, carryfs_dblkno(wanted[j]),
+			    CARRYFS_BLOCK, 0, 0);
+			if (bp == NULL)
+				continue;
+			if (!ISSET(bp->b_oflags, BO_DONE | BO_DELWRI)) {
+				memcpy(bp->b_data, staging +
+				    (size_t)j * CARRYFS_BLOCK, CARRYFS_BLOCK);
+				bp->b_private = NULL;
+				mutex_enter(bp->b_objlock);
+				SET(bp->b_oflags, BO_DONE);
+				mutex_exit(bp->b_objlock);
+			}
+			brelse(bp, 0);
+		}
+	}
+	carryfs_free(wanted, CARRYFS_BULK_BLOCKS * sizeof(*wanted));
+	carryfs_free(runs, CARRYFS_BULK_BLOCKS * sizeof(*runs));
+	carryfs_free(staging, CARRYFS_BULK_BLOCKS * CARRYFS_BLOCK);
+}
+
 void
 carryfs_readahead_blocks(struct carryfs_mount *cm, const uint64_t *blocks,
     uint32_t count)
@@ -625,6 +701,10 @@ carryfs_readahead_blocks(struct carryfs_mount *cm, const uint64_t *blocks,
 	uint32_t i;
 	bool cached;
 
+	if (cm->cm_mounting && count > 1) {
+		carryfs_bulk_read(cm, blocks, count);
+		return;
+	}
 	for (i = 0; i < count; i++) {
 		mutex_enter(&bufcache_lock);
 		cached = incore(cm->cm_devvp, carryfs_dblkno(blocks[i])) != NULL;
@@ -980,7 +1060,9 @@ carryfs_mountfs(struct vnode *devvp, struct mount *mp, struct lwp *l,
 	carryfs_pages_init(cm);
 	mp->mnt_data = cm;
 
+	cm->cm_mounting = true;
 	error = carryfs_rust_mount(cm, psize * secsize, secsize, !ronly, &info);
+	cm->cm_mounting = false;
 	if (error != 0) {
 		mp->mnt_data = NULL;
 		carryfs_pages_fini(cm);

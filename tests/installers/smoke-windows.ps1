@@ -51,10 +51,13 @@ try {
 
     @('n', 'n') | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Version $env:CARRYFS_VERSION | Tee-Object smoke-logs/reinstall.log
     if ($LASTEXITCODE -ne 0) { throw "Reinstall failed with exit code $LASTEXITCODE." }
-    if (-not (Select-String -Path smoke-logs/reinstall.log -SimpleMatch "Reinstall CarryFS $($env:CARRYFS_VERSION)?")) {
+    if (-not (Select-String -Path smoke-logs/reinstall.log -SimpleMatch "CarryFS $env:CARRYFS_VERSION is already current")) {
         throw 'Reinstall did not detect the installed release.'
     }
-    if ((Get-Service CarryFS).Status -ne 'Running') { throw 'Reinstall stopped the adapter service.' }
+    $afterDecline = Get-CimInstance Win32_Service -Filter "Name='CarryFS'"
+    if ($afterDecline.State -ne 'Running' -or $afterDecline.ProcessId -ne $service.ProcessId) {
+        throw 'Declining a reinstall restarted or stopped the adapter service.'
+    }
 
     'y' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Uninstall
     if ($LASTEXITCODE -ne 0) { throw "Uninstall failed with exit code $LASTEXITCODE." }

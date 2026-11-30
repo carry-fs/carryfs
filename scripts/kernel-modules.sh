@@ -59,12 +59,31 @@ prepare_ubuntu() {
 }
 
 prepare_arch() {
-	local kdir=$2 rust
+	local kdir=$2 rust package dependencies dependency name
+	local archive=https://archive.archlinux.org/packages
+	local toolchain
 	# The exact rust build that built the kernel is in the Arch package archive.
 	rust=$(sed -n '/^CONFIG_RUSTC_VERSION_TEXT=/s/.*(Arch Linux rust \([^)]*\)).*/\1/p' \
 		"$kdir/include/config/auto.conf") || return 1
 	[[ -n $rust ]] || return 1
-	pacman -U --noconfirm "https://archive.archlinux.org/packages/r/rust/rust-$rust-x86_64.pkg.tar.zst"
+	package=rust-$rust-x86_64.pkg.tar.zst
+	toolchain=("$archive/r/rust/$package")
+	if pacman -U --needed --noconfirm "${toolchain[@]}" && rustc --version; then
+		return
+	fi
+	# Recover the compiler's matching LLVM packages from its build metadata when
+	# the current packages cannot satisfy an older Rust build.
+	dependencies=$(bsdtar -xqOf "/var/cache/pacman/pkg/$package" .BUILDINFO |
+		sed -nE 's/^installed = ((compiler-rt|lld|llvm-libs)-[0-9][^[:space:]]*-x86_64)$/\1/p') || return 1
+	for dependency in $dependencies; do
+		name=${dependency%%-[0-9]*}
+		toolchain+=("$archive/${name:0:1}/$name/$dependency.pkg.tar.zst")
+	done
+	if [[ ${#toolchain[@]} != 4 ]]; then
+		echo "kernel-modules: incomplete LLVM package metadata in $package" >&2
+		return 1
+	fi
+	pacman -U --needed --noconfirm "${toolchain[@]}" && rustc --version
 }
 
 build() {

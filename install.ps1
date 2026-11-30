@@ -1,6 +1,6 @@
-# -Yes answers the confirmation prompts, for CarryFS Manager and other tools.
+# -Yes confirms the adapter install. Use -Manager to select the optional Manager.
 [CmdletBinding()]
-param([string]$Version, [switch]$Upgrade, [switch]$Local, [switch]$Uninstall, [switch]$Yes)
+param([string]$Version, [switch]$Upgrade, [switch]$Local, [switch]$Uninstall, [switch]$Yes, [switch]$Manager)
 
 $ErrorActionPreference = 'Stop'
 $CarryFSRepository = 'carry-fs/carryfs'
@@ -115,6 +115,23 @@ function Expand-CarryFSPackage([string]$Archive, [string]$Destination) {
     [IO.Compression.ZipFile]::ExtractToDirectory($Archive, $Destination)
 }
 
+function Get-CarryFSArchiveChecksum([string]$Base, [string]$Asset, [string]$Work) {
+    $checksums = Join-Path $Work 'SHA256SUMS'
+    if (-not (Test-Path $checksums -PathType Leaf)) { Save-CarryFSDownload "$Base/SHA256SUMS" $checksums }
+    $pattern = '^([0-9a-fA-F]{64}) [ *]' + [regex]::Escape($Asset) + '$'
+    $lines = @(Get-Content $checksums | Where-Object { $_ -cmatch $pattern })
+    if ($lines.Count -gt 1) { throw "Duplicate SHA-256 checksum for $Asset." }
+    if ($lines.Count -eq 1) { return [regex]::Match($lines[0], $pattern).Groups[1].Value }
+}
+
+function Receive-CarryFSPackage([string]$Base, [string]$Asset, [string]$Work, [string]$Payload, [string]$Checksum) {
+    if (-not $Checksum) { throw "Missing SHA-256 checksum for $Asset." }
+    $archive = Join-Path $Work $Asset
+    Save-CarryFSDownload "$Base/$Asset" $archive
+    if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $Checksum) { throw "Checksum mismatch for $Asset; nothing was installed." }
+    Expand-CarryFSPackage $archive $Payload
+}
+
 function Get-CarryFSCheckoutVersion([string]$Checkout) {
     $manifest = Join-Path $Checkout 'Cargo.toml'
     if (-not (Test-Path $manifest -PathType Leaf) -or
@@ -159,6 +176,52 @@ function Confirm-CarryFS([string]$Prompt, [switch]$Yes) {
     return (Read-Host $Prompt) -match '^(y|yes)$'
 }
 
+function Install-CarryFSManager([string]$Payload, [string]$Version) {
+    $install = {
+        param([string]$Payload, [string]$Version)
+        $ErrorActionPreference = 'Stop'
+        $target = Join-Path $env:ProgramFiles 'CarryFS Manager'
+        $mutex = New-Object Threading.Mutex($false, 'Global\CarryFSManagerInstaller')
+        $locked = $false
+        try {
+            try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
+            if (-not $locked) { throw 'Another CarryFS Manager installation is running.' }
+            if (Test-Path $target) {
+                if (((Get-Item -LiteralPath $target -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    -not (Test-Path (Join-Path $target '.carryfs-installed') -PathType Leaf)) {
+                    throw "Manager destination is already in use: $target"
+                }
+            }
+            $stage = Join-Path $env:ProgramFiles ('.CarryFS-Manager-' + [guid]::NewGuid().ToString('N'))
+            $ready = Join-Path $stage 'ready'
+            $previous = Join-Path $stage 'previous'
+            try {
+                New-Item -ItemType Directory -Path $stage | Out-Null
+                Copy-Item -LiteralPath $Payload -Destination $ready -Recurse
+                Set-Content -LiteralPath (Join-Path $ready '.carryfs-installed') -Value $Version -Encoding Ascii
+                if (Test-Path $target) { [IO.Directory]::Move($target, $previous) }
+                try {
+                    [IO.Directory]::Move($ready, $target)
+                } catch {
+                    if (Test-Path $previous) { [IO.Directory]::Move($previous, $target) }
+                    throw
+                }
+                if (Test-Path $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
+            } finally {
+                if ((Test-Path $stage) -and -not (Test-Path $previous)) { Remove-Item -LiteralPath $stage -Recurse -Force }
+            }
+        } finally {
+            if ($locked) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+        }
+    }
+    $command = "& { $install } '$($Payload.Replace("'", "''"))' '$Version'"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $code = Invoke-CarryFSElevated "-NoProfile -EncodedCommand $encoded"
+    if ($code -ne 0) { throw "Manager installation failed with exit code $code. Close CarryFS Manager and retry." }
+    Write-Host "Installed CarryFS Manager $Version in $(Join-Path $env:ProgramFiles 'CarryFS Manager')."
+}
+
 function Invoke-CarryFSUninstall([switch]$Yes) {
     $target = Join-Path $env:ProgramFiles 'CarryFS'
     $service = Get-CimInstance Win32_Service -Filter "Name='CarryFS'"
@@ -188,9 +251,10 @@ function Invoke-CarryFSUninstall([switch]$Yes) {
     Write-Host 'Uninstalled CarryFS. WinFsp and disk contents were left alone.'
 }
 
-function Invoke-CarryFSInstall([string]$Version, [switch]$Upgrade, [switch]$Local, [switch]$Uninstall, [switch]$Yes) {
+function Invoke-CarryFSInstall([string]$Version, [switch]$Upgrade, [switch]$Local, [switch]$Uninstall, [switch]$Yes, [switch]$Manager) {
     if ($Version -and $Upgrade) { throw '-Version and -Upgrade cannot be combined.' }
     if ($Local -and ($Version -or $Upgrade -or $Uninstall)) { throw '-Local cannot be combined with -Version, -Upgrade, or -Uninstall.' }
+    if ($Manager -and ($Local -or $Uninstall)) { throw '-Manager requires a release install.' }
     if ($Uninstall) {
         if ($Version -or $Upgrade) { throw '-Uninstall cannot be combined with -Version or -Upgrade.' }
         Invoke-CarryFSUninstall -Yes:$Yes
@@ -204,6 +268,7 @@ function Invoke-CarryFSInstall([string]$Version, [switch]$Upgrade, [switch]$Loca
     $marker = Join-Path $target 'VERSION'
     $installed = $null
     $expected = 'unrecorded'
+    $current = $false
     if (Test-Path $marker -PathType Leaf) {
         $expected = (Get-Content $marker -Raw).Trim()
         $installed = ConvertTo-CarryFSVersion $expected
@@ -221,8 +286,12 @@ function Invoke-CarryFSInstall([string]$Version, [switch]$Upgrade, [switch]$Loca
         }
         if ($installed -and ((Compare-CarryFSVersion $selected $installed) -eq 0 -or (-not $requested -and (Compare-CarryFSVersion $selected $installed) -lt 0))) {
             Write-Host "CarryFS $($installed.Text) is already current for this selection."
-            return
+            $current = $true
+            $selected = $installed
+            if ($Yes -and -not $Manager) { return }
         }
+        if ($Manager -and $selected.Core -lt [version]'0.2.0') { throw "Manager is unavailable for CarryFS $($selected.Text)." }
+        $base = "https://github.com/$CarryFSRepository/releases/download/v$($selected.Text)"
     }
     $work = Join-Path ([IO.Path]::GetTempPath()) ('carryfs-install-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory $work | Out-Null
@@ -231,34 +300,43 @@ function Invoke-CarryFSInstall([string]$Version, [switch]$Upgrade, [switch]$Loca
         if ($Local) {
             Build-CarryFSCheckout $PSScriptRoot $selected $payload
             $origin = "Built from $PSScriptRoot."
-        } else {
+        } elseif (-not $current) {
             $asset = "carryfs-$($selected.Text)-windows-x86_64.zip"
-            $base = "https://github.com/$CarryFSRepository/releases/download/v$($selected.Text)"
-            $archive = Join-Path $work $asset
-            $checksums = Join-Path $work 'SHA256SUMS'
-            Save-CarryFSDownload "$base/$asset" $archive
-            Save-CarryFSDownload "$base/SHA256SUMS" $checksums
-            $pattern = '^([0-9a-fA-F]{64}) [ *]' + [regex]::Escape($asset) + '$'
-            $lines = @(Get-Content $checksums | Where-Object { $_ -cmatch $pattern })
-            if ($lines.Count -ne 1) { throw "Missing or duplicate SHA-256 checksum for $asset." }
-            $checksum = [regex]::Match($lines[0], $pattern).Groups[1].Value
-            if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $checksum) { throw "Checksum mismatch for $asset; nothing was installed." }
-            Expand-CarryFSPackage $archive $payload
+            Receive-CarryFSPackage $base $asset $work $payload (Get-CarryFSArchiveChecksum $base $asset $work)
             foreach ($file in @('carryfs.exe', 'carryfs-windows.exe', 'install-system.ps1', 'VERSION')) {
                 if (-not (Test-Path (Join-Path $payload $file) -PathType Leaf)) { throw "The release package is missing $file." }
             }
             if ((Get-Content (Join-Path $payload 'VERSION') -Raw).Trim() -cne $selected.Text) { throw 'The package version does not match its release tag.' }
             $origin = 'The package is verified.'
         }
-        Write-Host "Install CarryFS $($selected.Text) to $target."
-        if ($installed) { Write-Host "Current version: $($installed.Text)." }
-        if ($installed -and (Compare-CarryFSVersion $selected $installed) -lt 0) { Write-Host 'This will downgrade CarryFS.' }
-        Write-Host "Eject all CarryFS volumes before continuing. $origin System installation requires administrator permission."
-        if (-not (Confirm-CarryFS 'Install? [y/N]' -Yes:$Yes)) { Write-Host 'Installation cancelled.'; return }
-        $installer = Join-Path $payload 'install-system.ps1'
-        $code = Invoke-CarryFSElevated ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -ExpectedVersion "{1}"' -f $installer, $expected)
-        if ($code -ne 0) { throw "System installation failed with exit code $code." }
-        Write-Host "Installed CarryFS $($selected.Text)."
+        if (-not $current) {
+            Write-Host "Install CarryFS $($selected.Text) to $target."
+            if ($installed) { Write-Host "Current version: $($installed.Text)." }
+            if ($installed -and (Compare-CarryFSVersion $selected $installed) -lt 0) { Write-Host 'This will downgrade CarryFS.' }
+            Write-Host "Eject all CarryFS volumes before continuing. $origin System installation requires administrator permission."
+            if (-not (Confirm-CarryFS 'Install? [y/N]' -Yes:$Yes)) { Write-Host 'Installation cancelled.'; return }
+        }
+        $managerPayload = $null
+        if (-not $Local -and (-not $Yes -or $Manager) -and $selected.Core -ge [version]'0.2.0') {
+            $asset = "carryfs-manager-$($selected.Text)-windows-x86_64.zip"
+            $checksum = Get-CarryFSArchiveChecksum $base $asset $work
+            if (-not $checksum -and $Manager) { throw "Manager is unavailable for CarryFS $($selected.Text)." }
+            $location = Join-Path $env:ProgramFiles 'CarryFS Manager'
+            if ($checksum -and (Confirm-CarryFS "Also install CarryFS Manager in ${location}? [y/N]" -Yes:$Manager)) {
+                $managerPayload = Join-Path $work 'manager'
+                Receive-CarryFSPackage $base $asset $work $managerPayload $checksum
+                foreach ($file in @('carryfs-manager.exe', 'carryfs.exe')) {
+                    if (-not (Test-Path (Join-Path $managerPayload $file) -PathType Leaf)) { throw "The Manager package is missing $file." }
+                }
+            }
+        }
+        if (-not $current) {
+            $installer = Join-Path $payload 'install-system.ps1'
+            $code = Invoke-CarryFSElevated ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -ExpectedVersion "{1}"' -f $installer, $expected)
+            if ($code -ne 0) { throw "System installation failed with exit code $code." }
+            Write-Host "Installed CarryFS $($selected.Text)."
+        }
+        if ($managerPayload) { Install-CarryFSManager $managerPayload $selected.Text }
     } finally { Remove-Item -LiteralPath $work -Recurse -Force }
 }
 

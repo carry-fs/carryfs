@@ -40,3 +40,62 @@ foreach ($invalid in @('<html>unavailable</html>', '0.1.1-rc.1', 'v0.1.1', '01.1
     Must-Fail { Get-CarryFSVersions } 'Invalid release index'
 }
 'PowerShell release-index selection checks passed.'
+
+# Use real ZIP extraction and Manager placement with an isolated Program Files.
+$fixture = Join-Path ([IO.Path]::GetTempPath()) ('carryfs-manager-test-' + [guid]::NewGuid().ToString('N'))
+$programFiles = $env:ProgramFiles
+function Test-CarryFSPrerequisites([switch]$Local) {}
+function Save-CarryFSDownload([string]$Uri, [string]$Path) {
+    $name = ($Uri -split '/')[-1]
+    $script:downloads += $name
+    Copy-Item -LiteralPath (Join-Path $fixture $name) -Destination $Path
+}
+function Confirm-CarryFS([string]$Prompt, [switch]$Yes) {
+    if ($Yes) { return $true }
+    $script:prompts += $Prompt
+    return $script:answer
+}
+function Invoke-CarryFSElevated([string]$Arguments) {
+    if ($Arguments -notmatch '^-NoProfile -EncodedCommand (.+)$') { throw 'Current adapter should not be reinstalled.' }
+    $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Matches[1]))
+    & ([scriptblock]::Create($command))
+    return 0
+}
+try {
+    $env:ProgramFiles = Join-Path $fixture 'Program Files'
+    $adapter = Join-Path $env:ProgramFiles 'CarryFS'
+    $target = Join-Path $env:ProgramFiles 'CarryFS Manager'
+    $inputFiles = Join-Path $fixture 'input'
+    New-Item -ItemType Directory -Path $adapter, $inputFiles | Out-Null
+    Set-Content -LiteralPath (Join-Path $adapter 'VERSION') -Value '0.2.0' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $inputFiles 'carryfs.exe') -Value 'companion' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $inputFiles 'carryfs-manager.exe') -Value 'manager' -Encoding Ascii
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $asset = 'carryfs-manager-0.2.0-windows-x86_64.zip'
+    $archive = Join-Path $fixture $asset
+    $checksums = Join-Path $fixture 'SHA256SUMS'
+    [IO.Compression.ZipFile]::CreateFromDirectory($inputFiles, $archive)
+    $hash = (Get-FileHash $archive -Algorithm SHA256).Hash
+    Set-Content -LiteralPath $checksums -Value "$hash  $asset" -Encoding Ascii
+
+    $script:downloads = @()
+    $script:prompts = @()
+    Invoke-CarryFSInstall -Version '0.2.0' -Yes
+    Assert ($script:downloads.Count -eq 0) 'Unattended install downloaded Manager without an opt-in'
+    $script:answer = $false
+    Invoke-CarryFSInstall -Version '0.2.0'
+    Assert ($script:prompts -like 'Also install CarryFS Manager*') 'Current adapter did not offer Manager'
+    Assert ($script:downloads -notcontains $asset) 'Declining the prompt downloaded Manager'
+
+    $script:answer = $true
+    Invoke-CarryFSInstall -Version '0.2.0'
+    Assert (Test-Path (Join-Path $target 'carryfs-manager.exe') -PathType Leaf) 'Manager was not installed'
+    Assert (Test-Path (Join-Path $target 'carryfs.exe') -PathType Leaf) 'Manager companion was not installed'
+    Set-Content -LiteralPath $checksums -Value "$(('0' * 64))  $asset" -Encoding Ascii
+    Must-Fail { Invoke-CarryFSInstall -Version '0.2.0' -Manager -Yes } 'Checksum mismatch'
+    Assert ((Get-Content -LiteralPath (Join-Path $target '.carryfs-installed')).Trim() -eq '0.2.0') 'Failed download disturbed Manager'
+} finally {
+    $env:ProgramFiles = $programFiles
+    if (Test-Path $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
+}
+'PowerShell Manager installation checks passed.'

@@ -45,13 +45,14 @@ reformatting the partition.
 - On Linux, the installer downloads the native driver when a prebuilt module
   is available for the running Ubuntu or Arch kernel. CarryFS falls back to
   FUSE when the kernel cannot load the native driver.
-- New downloads for manual installation:
+- New downloads:
   - `carryfs-0.2.0-android-arm64.apk` is an Android app for Android 8 or later
     on arm64. It shows CarryFS volumes on a USB drive in the Files app and the
     file picker. A development key signs it, so uninstall it before you install
     the APK of a later release.
   - `carryfs-manager-0.2.0-PLATFORM` archives hold CarryFS Manager for macOS,
-    Linux, and Windows. On macOS and Windows it checks, erases, recovers,
+    Linux, and Windows. The release installers offer to install Manager.
+    On macOS and Windows it checks, erases, recovers,
     mounts, and upgrades disks and installs CarryFS updates. macOS blocks the
     unsigned app on first launch; allow it in System Settings > Privacy &
     Security. On Linux it works with disk image files only. Keep

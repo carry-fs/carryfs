@@ -19,7 +19,7 @@ try {
     $installer = (Resolve-Path './install.ps1').Path
     Write-Host "Testing checkout installer: $installer -Version $env:CARRYFS_VERSION"
     # A child console host reads the answer from stdin, including on PowerShell 5.1.
-    'y' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Version $env:CARRYFS_VERSION | Tee-Object smoke-logs/install.log
+    @('y', 'n') | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Version $env:CARRYFS_VERSION | Tee-Object smoke-logs/install.log
     if ($LASTEXITCODE -ne 0) { throw "CarryFS installation failed with exit code $LASTEXITCODE." }
     if (-not (Select-String -Path smoke-logs/install.log -SimpleMatch "Installed CarryFS $env:CARRYFS_VERSION.")) {
         throw 'The checkout installer did not report a successful installation.'
@@ -49,7 +49,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Installed CLI could not check the disposable image.' }
     Remove-Item -LiteralPath $image
 
-    'y' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Version $env:CARRYFS_VERSION | Tee-Object smoke-logs/reinstall.log
+    'n' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Version $env:CARRYFS_VERSION | Tee-Object smoke-logs/reinstall.log
     if ($LASTEXITCODE -ne 0) { throw "Reinstall failed with exit code $LASTEXITCODE." }
     if (-not (Select-String -Path smoke-logs/reinstall.log -SimpleMatch "CarryFS $env:CARRYFS_VERSION is already current")) {
         throw 'Reinstall did not detect the installed release.'

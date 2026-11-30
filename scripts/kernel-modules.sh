@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build the native module from the source tree SRC for every kernel this
-# distribution offers, including its testing pocket, and write each one to
-# OUT as the release assets that install.sh fetches:
+# Build the native module from SRC for distribution kernels, including testing
+# pockets and recent archived Arch kernels on initial releases. Write the
+# assets that install.sh fetches to OUT:
 #
 #   carryfs-VERSION-linux-module-SYSTEM-KERNEL.ko and .ko.sha256
 #
@@ -99,6 +99,27 @@ build() {
 	echo "kernel-modules: built $name"
 }
 
+build_arch() {
+	local action=$1 package=$2 kdir kernel
+	local headers
+	# One linux-headers package at a time: each install replaces the last.
+	if ! pacman "$action" --noconfirm "$package"; then
+		kernel_failed "$package" "could not install headers"
+		return
+	fi
+	headers=(/usr/lib/modules/*/build)
+	if [[ ${#headers[@]} != 1 || ! -d ${headers[0]} ]]; then
+		kernel_failed "$package" "expected one kernel header directory"
+		return
+	fi
+	kdir=${headers[0]}
+	kernel=${kdir%/build}
+	kernel=${kernel##*/}
+	if supported "$kernel"; then
+		build "$kernel" "$kdir"
+	fi
+}
+
 case $ID in
 	ubuntu)
 		system=ubuntu-$VERSION_ID
@@ -121,25 +142,28 @@ case $ID in
 		# Kernels reach core-testing before users get them.
 		printf '\n[core-testing]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
 		pacman -Syu --noconfirm --needed base-devel pahole curl kmod
+		declare -A current_arch_versions=()
 		for repository in core core-testing; do
-			# One linux-headers at a time: each install replaces the last.
 			package=$(pacman -Si "$repository/linux-headers" 2>/dev/null | awk '/^Version/ { print $3 }') || true
 			[[ -n $package ]] || continue
-			if ! pacman -S --noconfirm "$repository/linux-headers"; then
-				kernel_failed "$repository/linux-headers" "could not install headers"
-				continue
-			fi
-			headers=(/usr/lib/modules/*/build)
-			if [[ ${#headers[@]} != 1 || ! -d ${headers[0]} ]]; then
-				kernel_failed "$repository/linux-headers" "expected one kernel header directory"
-				continue
-			fi
-			kdir=${headers[0]}
-			kernel=${kdir%/build}
-			kernel=${kernel##*/}
-			supported "$kernel" || continue
-			build "$kernel" "$kdir"
+			current_arch_versions[$package]=1
+			build_arch -S "$repository/linux-headers"
 		done
+		if [[ -z $release_url ]]; then
+			archive=https://archive.archlinux.org/packages/l/linux-headers
+			archived_versions=$(curl -fsSL --retry 3 "$archive/" |
+				sed -nE 's/.*href="linux-headers-([0-9]+(\.[0-9]+){1,2}\.arch[0-9]+-[0-9]+)-x86_64\.pkg\.tar\.zst".*/\1/p' |
+				sort -Vru)
+			[[ -n $archived_versions ]] || fail "no x86-64 linux-headers packages in the Arch archive"
+			archived_count=0
+			for package in $archived_versions; do
+				supported "$package" || break
+				[[ -z ${current_arch_versions[$package]-} ]] || continue
+				build_arch -U "$archive/linux-headers-$package-x86_64.pkg.tar.zst"
+				archived_count=$((archived_count + 1))
+				[[ $archived_count -lt 13 ]] || break
+			done
+		fi
 		;;
 	*) fail "unsupported distribution $ID" ;;
 esac

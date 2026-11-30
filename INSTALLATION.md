@@ -71,6 +71,8 @@ driver when the kernel can load it, and through FUSE otherwise. When you boot
 a kernel that has no module, your disks still mount, through FUSE. Run the
 install script again to fetch the module for the new kernel. At the installed
 version the installer checks for a module and tells you if none is available.
+Each release includes prebuilt modules for up to 13 older Arch `linux`
+kernels on x86-64, plus the kernels in `core` and `core-testing`.
 The daily build adds modules to the newest stable CarryFS release for kernels
 in Ubuntu's `-proposed` and Arch's `core-testing`. If your installed release line
 has no module for your kernel, use `--upgrade` to select the newest stable

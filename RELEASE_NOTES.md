@@ -45,7 +45,7 @@ reformatting the partition.
 - On Linux, the installer downloads the native driver when a prebuilt module
   is available for the running Ubuntu or Arch kernel. CarryFS falls back to
   FUSE when the kernel cannot load the native driver.
-- Three new kinds of download, which the installers don't install:
+- New downloads for manual installation:
   - `carryfs-0.2.0-android-arm64.apk` is an Android app for Android 8 or later
     on arm64. It shows CarryFS volumes on a USB drive in the Files app and the
     file picker. A development key signs it, so uninstall it before you install
@@ -60,6 +60,9 @@ reformatting the partition.
     kernel driver, Tier 0 on Linux. A module loads only on the kernel it was
     built for. To build your own module, use `scripts/kernel-build.sh` from the
     archive or `./install.sh --local --native` from a checkout.
+  - `carryfs-0.2.0-netbsd10.2-x86_64-module.tar.gz` contains the native
+    NetBSD 10.2 amd64 driver and its mount helper. The driver requires
+    SSE4.2. See the [native NetBSD guide](https://github.com/carry-fs/carryfs/blob/v0.2.0/netbsd/README.md#mount).
 
 ## Compatibility
 

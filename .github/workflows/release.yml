@@ -7,8 +7,12 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/workflows/build-native-modules.yml
       - RELEASE_NOTES.md
+      - netbsd/**
       - packaging/**
+      - scripts/kernel-modules.sh
+      - scripts/netbsd-kmod.sh
       - fuse/packaging/**
       - windows/packaging/**
   workflow_dispatch:
@@ -161,6 +165,36 @@ jobs:
           fi
           cargo build --release --locked -p carryfs-core -p carryfs-fuse
           bash packaging/stage-release.sh ${{ matrix.platform }} payload
+      - name: Build and test the native NetBSD 10.2 module
+        if: matrix.platform == 'netbsd10-x86_64'
+        shell: cpa.sh {0}
+        run: |
+          set -eu
+          export PATH="$HOME/.cargo/bin:/usr/pkg/bin:/usr/pkg/sbin:/sbin:/usr/sbin:$PATH"
+          test "$(uname -r)" = 10.2
+          sudo pkgin -y install python312
+          rustup component add rust-src
+          rustup target add x86_64-unknown-none
+          repo=$PWD
+          work=$(mktemp -d /var/tmp/carryfs-native.XXXXXX)
+          trap 'rm -rf "$work"' EXIT
+          curl -fsSL -o "$work/syssrc.tgz" https://cdn.netbsd.org/pub/NetBSD/NetBSD-10.2/source/sets/syssrc.tgz
+          tar -xzf "$work/syssrc.tgz" -C "$work"
+          S="$work/usr/src/sys" sh scripts/netbsd-kmod.sh
+
+          mkdir -p "$work/bin" netbsd-native
+          cp target/release/carryfs netbsd/mount_carryfs_native "$work/bin/"
+          sudo modload "$PWD/netbsd/carryfs.kmod"
+          (cd "$work" && sudo env PATH="$PATH" python3.12 "$repo/netbsd/tests/runtime.py" "$work/bin" vnd3)
+          sudo modunload carryfs
+          tar -czf netbsd-native/module.tar.gz -C "$PWD/netbsd" carryfs.kmod mount_carryfs_native \
+            -C "$PWD" LICENSE LICENSE-APACHE LICENSE-GPL-2.0
+      - uses: actions/upload-artifact@v7
+        if: matrix.platform == 'netbsd10-x86_64'
+        with:
+          name: netbsd-native
+          path: netbsd-native/module.tar.gz
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: payload-${{ matrix.platform }}
@@ -174,10 +208,13 @@ jobs:
   kernel:
     uses: ./.github/workflows/kernel.yml
 
+  native-modules:
+    uses: ./.github/workflows/build-native-modules.yml
+
   # Archives are built on Linux so the Windows zip has forward-slash entries,
   # which install.ps1 requires.
   package:
-    needs: [build, freebsd, netbsd, android]
+    needs: [build, freebsd, netbsd, android, native-modules]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -190,18 +227,29 @@ jobs:
           version=$(cat payloads/payload-linux-x86_64/VERSION)
           mkdir dist
           for platform in linux-x86_64 macos-arm64 freebsd14-x86_64 freebsd14-arm64 freebsd15-x86_64 freebsd15-arm64 netbsd10-x86_64 netbsd11-x86_64; do
-            [ "$(cat payloads/payload-$platform/VERSION)" = "$version" ]
-            tar --owner=0 --group=0 --numeric-owner -czf "dist/carryfs-$version-$platform.tar.gz" -C "payloads/payload-$platform" .
+            payload="payloads/payload-$platform"
+            [ "$(cat "$payload/VERSION")" = "$version" ]
+            # Artifact transfer clears executable bits.
+            chmod 755 "$payload/carryfs" "$payload/install-system.sh"
+            case $platform in
+              macos-arm64) chmod 755 "$payload"/carryfs.fs/Contents/Resources/* ;;
+              *) chmod 755 "$payload/carryfs-fuse" ;;
+            esac
+            tar --owner=0 --group=0 --numeric-owner -czf "dist/carryfs-$version-$platform.tar.gz" -C "$payload" .
           done
           [ "$(cat payloads/payload-windows-x86_64/VERSION)" = "$version" ]
           (cd payloads/payload-windows-x86_64 && zip -qrX "$GITHUB_WORKSPACE/dist/carryfs-$version-windows-x86_64.zip" .)
+          chmod 755 payloads/manager-linux-x86_64/carryfs{,-manager}
+          chmod 755 "payloads/manager-macos-arm64/CarryFS Manager.app/Contents/MacOS/"carryfs{,-manager}
           for platform in linux-x86_64 macos-arm64; do
             tar --owner=0 --group=0 --numeric-owner -czf "dist/carryfs-manager-$version-$platform.tar.gz" -C "payloads/manager-$platform" .
           done
           (cd payloads/manager-windows-x86_64 && zip -qrX "$GITHUB_WORKSPACE/dist/carryfs-manager-$version-windows-x86_64.zip" .)
           cp payloads/android-apk/app-debug.apk "dist/carryfs-$version-android-arm64.apk"
-          # The module builds per kernel, so it ships as source: linux/ includes ondisk/src,
-          # and scripts/kernel-build.sh finds the rustc that built the kernel.
+          cp payloads/netbsd-native/module.tar.gz "dist/carryfs-$version-netbsd10.2-x86_64-module.tar.gz"
+          cp payloads/modules-*/carryfs-"$version"-linux-module-*.ko dist/
+          (cd dist && for module in *.ko; do sha256sum "$module" > "$module.sha256"; done)
+          # Source for building a module for a kernel outside the prebuilt set.
           git archive --prefix="carryfs-$version-linux-module/" -o "dist/carryfs-$version-linux-module-src.tar.gz" HEAD \
             linux ondisk scripts/kernel-build.sh LICENSE LICENSE-APACHE LICENSE-GPL-2.0
           (cd dist && sha256sum carryfs-* > SHA256SUMS && cat SHA256SUMS)
@@ -238,13 +286,3 @@ jobs:
     uses: ./.github/workflows/publish-scripts.yml
     secrets:
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-
-  # Modules for the kernels distributions ship today; native-modules.yml adds
-  # later kernels daily.
-  native-modules:
-    needs: release
-    uses: ./.github/workflows/native-modules.yml
-    permissions:
-      contents: write
-    with:
-      tag: ${{ github.ref_name }}

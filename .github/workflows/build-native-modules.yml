@@ -1,0 +1,53 @@
+name: build-native-modules
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Published release tag. Leave empty to build this run's revision.
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-native-modules-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: build (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:26.04', 'ubuntu:24.04', 'archlinux:latest']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          path: release-source
+          persist-credentials: false
+      - name: Build modules
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          release_url=
+          if [ -n "$TAG" ]; then
+            release_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          fi
+          scripts/kernel-modules.sh release-source modules "$release_url"
+      # The daily publisher can upload successful builds even if another kernel failed.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: modules-${{ strategy.job-index }}
+          path: modules
+          if-no-files-found: ignore
+          retention-days: 7

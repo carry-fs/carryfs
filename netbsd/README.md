@@ -7,7 +7,8 @@ I/O. The rest is Rust: a `no_std` static library that reuses the Linux
 driver's metadata engine (`linux/{tree,edit,space,commit,check}.rs`) and the
 `ondisk` crate unchanged.
 
-The module targets NetBSD 10 on amd64. It is not part of an installer yet.
+The module targets NetBSD 10 on amd64. Releases include a prebuilt module
+for NetBSD 10.2 GENERIC.
 
 ## Build
 
@@ -32,9 +33,15 @@ instruction it uses for checksums.
 
 ## Mount
 
+Download and extract `carryfs-VERSION-netbsd10.2-x86_64-module.tar.gz` from
+the release. Check the archive against the release's `SHA256SUMS`. Run the
+commands below as root from the extracted directory. For a source build,
+run them from `netbsd/` in the checkout.
+
 ```sh
-modload ./netbsd/carryfs.kmod
-./netbsd/mount_carryfs_native [-r] [-u uid] [-g gid] /dev/ld2d /mnt/carryfs
+modload ./carryfs.kmod
+mkdir -p /mnt/carryfs
+./mount_carryfs_native /dev/ld2d /mnt/carryfs
 umount /mnt/carryfs
 ```
 

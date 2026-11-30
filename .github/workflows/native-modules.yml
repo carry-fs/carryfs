@@ -2,9 +2,7 @@ name: native-modules
 
 # Publishes the native module for each Ubuntu and Arch kernel, testing
 # pockets included, on the newest stable release: the assets that install.sh
-# fetches for the running kernel. Daily, as distributions publish kernels,
-# and from release.yml when a release is published.
-# ci-standard: except make-entry — publishes release assets; validation runs in ci.yml and kernel.yml.
+# fetches for the running kernel. Runs daily as distributions publish kernels.
 
 on:
   schedule:
@@ -20,11 +18,6 @@ on:
         required: false
         type: boolean
         default: false
-  workflow_call:
-    inputs:
-      tag:
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -62,35 +55,9 @@ jobs:
   build:
     needs: release
     if: needs.release.outputs.tag != ''
-    name: build (${{ matrix.image }})
-    runs-on: ubuntu-24.04
-    container: ${{ matrix.image }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ['ubuntu:26.04', 'ubuntu:24.04', 'archlinux:latest']
-    steps:
-      # The build script comes from this workflow's revision, the source from the release.
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.release.outputs.tag }}
-          path: release-source
-      - name: Build modules missing from the release
-        env:
-          TAG: ${{ needs.release.outputs.tag }}
-        run: |
-          scripts/kernel-modules.sh release-source modules \
-            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
-      # The modules that built are published even when another kernel failed.
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: modules-${{ strategy.job-index }}
-          path: modules
-          if-no-files-found: ignore
-          retention-days: 7
+    uses: ./.github/workflows/build-native-modules.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
 
   publish:
     needs: [release, build]

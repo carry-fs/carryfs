@@ -207,6 +207,9 @@ on close, and keeps the relay running until the kernel finishes an unmount. The
 adapter refuses to mount if libperfuse's node layout differs from the one in
 NetBSD 10 and 11.
 
+On NetBSD 10.2 amd64 with SSE4.2, you can also download and load the
+[native kernel module](netbsd/README.md#mount).
+
 ### macOS
 
 You need macOS 15.6 or later on Apple Silicon.

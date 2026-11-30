@@ -1,5 +1,4 @@
 # BSD make: builds carryfs.kmod from glue.c and the Rust driver.
-# makefile-standard: except help — a bsd.kmodule.mk kernel module build, run through scripts/netbsd-kmod.sh.
 S?=		/usr/src/sys
 KMOD=		carryfs
 SRCS=		glue.c

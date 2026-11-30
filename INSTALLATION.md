@@ -277,7 +277,9 @@ curl -fsSL https://carryfs.com/install.sh | bash -s -- --version 0.2.0
 
 On Linux, macOS, and Windows, the release installer offers CarryFS Manager
 when the selected release includes it. You can rerun the installer to add
-Manager to a current CarryFS installation. For unattended installation,
+Manager to a current CarryFS installation. If the adapter or Manager is
+already at the selected version, the installer asks separately whether to
+reinstall it. For unattended installation,
 pass `--yes --manager` on Unix or `-Yes -Manager` on Windows.
 
 Open Manager from its installed location.

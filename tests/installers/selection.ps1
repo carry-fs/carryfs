@@ -53,10 +53,15 @@ function Save-CarryFSDownload([string]$Uri, [string]$Path) {
 function Confirm-CarryFS([string]$Prompt, [switch]$Yes) {
     if ($Yes) { return $true }
     $script:prompts += $Prompt
+    if ($Prompt -eq 'Reinstall CarryFS 0.2.0? [y/N]') { return $script:adapterAnswer }
     return $script:answer
 }
 function Invoke-CarryFSElevated([string]$Arguments) {
-    if ($Arguments -notmatch '^-NoProfile -EncodedCommand (.+)$') { throw 'Current adapter should not be reinstalled.' }
+    if ($Arguments -match ' -File ".*install-system\.ps1" -ExpectedVersion "0\.2\.0"$') {
+        $script:adapterInstalls++
+        return 0
+    }
+    if ($Arguments -notmatch '^-NoProfile -EncodedCommand (.+)$') { throw 'Unexpected elevated command.' }
     $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Matches[1]))
     & ([scriptblock]::Create($command))
     return 0
@@ -80,10 +85,13 @@ try {
 
     $script:downloads = @()
     $script:prompts = @()
+    $script:adapterAnswer = $false
+    $script:adapterInstalls = 0
     Invoke-CarryFSInstall -Version '0.2.0' -Yes
     Assert ($script:downloads.Count -eq 0) 'Unattended install downloaded Manager without an opt-in'
     $script:answer = $false
     Invoke-CarryFSInstall -Version '0.2.0'
+    Assert ($script:prompts -contains 'Reinstall CarryFS 0.2.0? [y/N]') 'Current adapter did not offer a reinstall'
     Assert ($script:prompts -like 'Also install CarryFS Manager*') 'Current adapter did not offer Manager'
     Assert ($script:downloads -notcontains $asset) 'Declining the prompt downloaded Manager'
 
@@ -91,6 +99,25 @@ try {
     Invoke-CarryFSInstall -Version '0.2.0'
     Assert (Test-Path (Join-Path $target 'carryfs-manager.exe') -PathType Leaf) 'Manager was not installed'
     Assert (Test-Path (Join-Path $target 'carryfs.exe') -PathType Leaf) 'Manager companion was not installed'
+    Assert ($script:adapterInstalls -eq 0) 'Installing Manager should honor the declined adapter reinstall'
+
+    $adapterAsset = 'carryfs-0.2.0-windows-x86_64.zip'
+    $adapterFiles = Join-Path $fixture 'adapter-input'
+    New-Item -ItemType Directory -Path $adapterFiles | Out-Null
+    foreach ($file in @('carryfs.exe', 'carryfs-windows.exe', 'install-system.ps1', 'VERSION')) {
+        Set-Content -LiteralPath (Join-Path $adapterFiles $file) -Value '0.2.0' -Encoding Ascii
+    }
+    $adapterZip = Join-Path $fixture $adapterAsset
+    [IO.Compression.ZipFile]::CreateFromDirectory($adapterFiles, $adapterZip)
+    Add-Content -LiteralPath $checksums -Value "$((Get-FileHash $adapterZip -Algorithm SHA256).Hash)  $adapterAsset" -Encoding Ascii
+    $script:adapterAnswer = $true
+    $script:answer = $false
+    $script:downloads = @()
+    Invoke-CarryFSInstall -Version '0.2.0' -Manager
+    Assert ($script:prompts -contains 'Reinstall CarryFS Manager 0.2.0? [y/N]') 'Current Manager did not offer a reinstall'
+    Assert ($script:adapterInstalls -eq 1) 'Accepted adapter reinstall did not run'
+    Assert ($script:downloads -notcontains $asset) 'Declining a Manager reinstall downloaded Manager'
+
     Set-Content -LiteralPath $checksums -Value "$(('0' * 64))  $asset" -Encoding Ascii
     Must-Fail { Invoke-CarryFSInstall -Version '0.2.0' -Manager -Yes } 'Checksum mismatch'
     Assert ((Get-Content -LiteralPath (Join-Path $target '.carryfs-installed')).Trim() -eq '0.2.0') 'Failed download disturbed Manager'

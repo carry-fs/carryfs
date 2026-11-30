@@ -49,9 +49,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Installed CLI could not check the disposable image.' }
     Remove-Item -LiteralPath $image
 
-    'n' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Version $env:CARRYFS_VERSION | Tee-Object smoke-logs/reinstall.log
+    @('n', 'n') | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Version $env:CARRYFS_VERSION | Tee-Object smoke-logs/reinstall.log
     if ($LASTEXITCODE -ne 0) { throw "Reinstall failed with exit code $LASTEXITCODE." }
-    if (-not (Select-String -Path smoke-logs/reinstall.log -SimpleMatch "CarryFS $env:CARRYFS_VERSION is already current")) {
+    if (-not (Select-String -Path smoke-logs/reinstall.log -SimpleMatch "Reinstall CarryFS $($env:CARRYFS_VERSION)?")) {
         throw 'Reinstall did not detect the installed release.'
     }
     if ((Get-Service CarryFS).Status -ne 'Running') { throw 'Reinstall stopped the adapter service.' }

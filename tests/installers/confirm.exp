@@ -2,6 +2,7 @@
 set timeout 600
 spawn bash -o pipefail -c [lindex $argv 0]
 expect {
+    -re {Reinstall[^\r\n]*\[y/N\]} { send -- "n\r"; exp_continue }
     -exact {[y/N]} { send -- "y\r"; exp_continue }
     timeout { puts stderr "Timed out waiting for installer"; exit 1 }
     eof {}

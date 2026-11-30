@@ -269,6 +269,7 @@ function Invoke-CarryFSInstall([string]$Version, [switch]$Upgrade, [switch]$Loca
     $installed = $null
     $expected = 'unrecorded'
     $current = $false
+    $sameRelease = $false
     if (Test-Path $marker -PathType Leaf) {
         $expected = (Get-Content $marker -Raw).Trim()
         $installed = ConvertTo-CarryFSVersion $expected
@@ -284,11 +285,16 @@ function Invoke-CarryFSInstall([string]$Version, [switch]$Upgrade, [switch]$Loca
         } else {
             $selected = Select-CarryFSVersion @(Get-CarryFSVersions) $installed -Upgrade:$Upgrade
         }
-        if ($installed -and ((Compare-CarryFSVersion $selected $installed) -eq 0 -or (-not $requested -and (Compare-CarryFSVersion $selected $installed) -lt 0))) {
+        $sameRelease = $installed -and (Compare-CarryFSVersion $selected $installed) -eq 0
+        if ($installed -and ($sameRelease -or (-not $requested -and (Compare-CarryFSVersion $selected $installed) -lt 0))) {
             Write-Host "CarryFS $($installed.Text) is already current for this selection."
             $current = $true
             $selected = $installed
             if ($Yes -and -not $Manager) { return }
+            if ($sameRelease -and -not $Yes) {
+                Write-Host 'Eject all CarryFS volumes before reinstalling the adapter.'
+                if (Confirm-CarryFS "Reinstall CarryFS $($selected.Text)? [y/N]") { $current = $false }
+            }
         }
         if ($Manager -and $selected.Core -lt [version]'0.2.0') { throw "Manager is unavailable for CarryFS $($selected.Text)." }
         $base = "https://github.com/$CarryFSRepository/releases/download/v$($selected.Text)"
@@ -314,7 +320,7 @@ function Invoke-CarryFSInstall([string]$Version, [switch]$Upgrade, [switch]$Loca
             if ($installed) { Write-Host "Current version: $($installed.Text)." }
             if ($installed -and (Compare-CarryFSVersion $selected $installed) -lt 0) { Write-Host 'This will downgrade CarryFS.' }
             Write-Host "Eject all CarryFS volumes before continuing. $origin System installation requires administrator permission."
-            if (-not (Confirm-CarryFS 'Install? [y/N]' -Yes:$Yes)) { Write-Host 'Installation cancelled.'; return }
+            if (-not $sameRelease -and -not (Confirm-CarryFS 'Install? [y/N]' -Yes:$Yes)) { Write-Host 'Installation cancelled.'; return }
         }
         $managerPayload = $null
         if (-not $Local -and (-not $Yes -or $Manager) -and $selected.Core -ge [version]'0.2.0') {
@@ -322,7 +328,15 @@ function Invoke-CarryFSInstall([string]$Version, [switch]$Upgrade, [switch]$Loca
             $checksum = Get-CarryFSArchiveChecksum $base $asset $work
             if (-not $checksum -and $Manager) { throw "Manager is unavailable for CarryFS $($selected.Text)." }
             $location = Join-Path $env:ProgramFiles 'CarryFS Manager'
-            if ($checksum -and (Confirm-CarryFS "Also install CarryFS Manager in ${location}? [y/N]" -Yes:$Manager)) {
+            $managerPrompt = "Also install CarryFS Manager in ${location}? [y/N]"
+            $managerReceipt = Join-Path $location '.carryfs-installed'
+            $managerConfirmed = $Manager
+            if ($checksum -and (Test-Path $managerReceipt -PathType Leaf) -and
+                (Get-Content -LiteralPath $managerReceipt -Raw).Trim() -ceq $selected.Text) {
+                $managerPrompt = "Reinstall CarryFS Manager $($selected.Text)? [y/N]"
+                $managerConfirmed = $Yes
+            }
+            if ($checksum -and (Confirm-CarryFS $managerPrompt -Yes:$managerConfirmed)) {
                 $managerPayload = Join-Path $work 'manager'
                 Receive-CarryFSPackage $base $asset $work $managerPayload $checksum
                 foreach ($file in @('carryfs-manager.exe', 'carryfs.exe')) {

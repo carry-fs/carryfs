@@ -42,6 +42,9 @@ reformatting the partition.
   reads and writes.
 - The installers and CarryFS Manager offer a stable release as an update to its
   release candidates, so 0.2.0 replaces 0.2.0-rc.1.
+- On Linux, the installer downloads the native driver when a prebuilt module
+  is available for the running Ubuntu or Arch kernel. CarryFS falls back to
+  FUSE when the kernel cannot load the native driver.
 - Three new kinds of download, which the installers don't install:
   - `carryfs-0.2.0-android-arm64.apk` is an Android app for Android 8 or later
     on arm64. It shows CarryFS volumes on a USB drive in the Files app and the
@@ -55,8 +58,8 @@ reformatting the partition.
     `carryfs-manager` and `carryfs` in the same folder.
   - `carryfs-0.2.0-linux-module-src.tar.gz` is the source of the native Linux
     kernel driver, Tier 0 on Linux. A module loads only on the kernel it was
-    built for, so build it with `scripts/kernel-build.sh` from the archive, or
-    install it with `./install.sh --local --native` from a checkout.
+    built for. To build your own module, use `scripts/kernel-build.sh` from the
+    archive or `./install.sh --local --native` from a checkout.
 
 ## Compatibility
 
@@ -102,7 +105,8 @@ reformatting the partition.
 - NetBSD: 10.2 or 11.1 on amd64, with the base system's `perfused` and PUFFS.
 - Android: 8 or later on arm64, with USB host (OTG) support.
 - Native Linux driver: a 7.0 or later kernel built with Rust support and 4 KiB
-  pages, and the exact `rustc` build that compiled that kernel.
+  pages. Building the driver requires the exact `rustc` build that compiled
+  that kernel.
 
 Install the framework for your platform first. Follow the
 [installation guide](https://github.com/carry-fs/carryfs/blob/v0.2.0/INSTALLATION.md)

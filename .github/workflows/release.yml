@@ -238,3 +238,13 @@ jobs:
     uses: ./.github/workflows/publish-scripts.yml
     secrets:
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
+  # Modules for the kernels distributions ship today; native-modules.yml adds
+  # later kernels daily.
+  native-modules:
+    needs: release
+    uses: ./.github/workflows/native-modules.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ github.ref_name }}

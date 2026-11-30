@@ -1,0 +1,115 @@
+name: native-modules
+
+# Publishes the native module for each Ubuntu and Arch kernel, testing
+# pockets included, on the newest stable release: the assets that install.sh
+# fetches for the running kernel. Daily, as distributions publish kernels,
+# and from release.yml when a release is published.
+# ci-standard: except make-entry — publishes release assets; validation runs in ci.yml and kernel.yml.
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, such as v0.2.0; the newest stable release when empty
+        required: false
+        type: string
+      dry-run:
+        description: Build and keep the modules as an artifact without publishing
+        required: false
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Runs publish one at a time, so two never upload the same asset.
+concurrency:
+  group: native-modules
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - id: tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          tag=$TAG
+          if [ -z "$tag" ]; then
+            tag=v$(curl -fsSL https://carryfs.com/releases.txt | tr -d '\r' | sort -V | tail -n 1)
+          fi
+          # Packages before 0.2.0 cannot install a module without kernel headers.
+          case $tag in
+            v0.[01].*) echo "$tag predates native modules"; exit 0 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    name: build (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:26.04', 'ubuntu:24.04', 'archlinux:latest']
+    steps:
+      # The build script comes from this workflow's revision, the source from the release.
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+          path: release-source
+      - name: Build modules missing from the release
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          scripts/kernel-modules.sh release-source modules \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+      # The modules that built are published even when another kernel failed.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: modules-${{ strategy.job-index }}
+          path: modules
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    needs: [release, build]
+    if: always() && needs.release.outputs.tag != '' && !inputs.dry-run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: modules-*
+          path: modules
+          merge-multiple: true
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: bash scripts/publish-kernel-modules.sh "$GITHUB_REPOSITORY" "$TAG" modules

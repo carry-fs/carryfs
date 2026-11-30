@@ -30,9 +30,9 @@ checks each of these, says which is missing, and builds the module. CI (the
 A rustup toolchain doesn't work, even at the kernel's rustc version, because
 it is a different build of the compiler.
 
-To install the module alongside the CLI and FUSE adapter from a checkout, use
-`./install.sh --local --native`. It leaves the module unloaded and keeps FUSE
-as the default. `./install.sh --uninstall` removes every native module the
+Release installs on Ubuntu and Arch fetch a prebuilt module for the running
+kernel. To install the module alongside the CLI and FUSE adapter from a
+checkout, use `./install.sh --local --native`. `./install.sh --uninstall` removes every native module the
 installer recorded. [Installation](../INSTALLATION.md#fuse-adapter-or-native-driver)
 covers kernel upgrades and module signing.
 
@@ -51,8 +51,8 @@ sudo insmod linux/carryfs.ko
 sudo mount -i -t carryfs -o uid=1000,gid=1000 /dev/sdX1 /mnt/usb
 ```
 
-An installed `mount.carryfs` always uses FUSE, so `-i` skips it and selects
-the native driver. The driver needs 4 KiB kernel pages. It rejects `sync` and
+An installed `mount.carryfs` mounts with this driver when the kernel can load
+it, and through FUSE otherwise; `-i` skips the helper. The driver needs 4 KiB kernel pages. It rejects `sync` and
 `dirsync` mounts, because it doesn't publish namespace changes synchronously
 yet. Like vfat and exfat, it accepts `uid=` and `gid=`, which default to the
 mounting user. Files and directories report their stored permissions, or 0644
@@ -361,9 +361,9 @@ files/s (FUSE: 13,300). At a fixed full clock both reach about 20,000.
   does not know the panic paths of `char::encode_utf8` and
   `slice::sort_unstable`, so the shared code encodes UTF-8 by hand and commit
   uses its own heapsort.
-- **Mount helpers.** `mount -t carryfs` runs `mount.carryfs` if installed
-  and uses FUSE. Both adapters share the type name, so native
-  mounts use `mount -i -t carryfs` to bypass the helper.
+- **Mount helpers.** Both adapters share the type name. `mount -t carryfs`
+  runs `mount.carryfs` if installed, which tries this driver first and falls
+  back to FUSE when the kernel has no module.
 - **Direct I/O.** The driver accepts `O_DIRECT` opens and serves them from
   the page cache, and writes a direct write back before it returns. True
   direct I/O would rewrite a whole 64 KiB checksum unit for a 512-byte write.

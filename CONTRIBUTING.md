@@ -32,7 +32,7 @@ Linux and macOS:
 ```
 
 On Linux, `./install.sh --local --native` also builds and installs the native
-module for the running kernel. FUSE stays the default.
+module for the running kernel. Mounts then use it, with FUSE as the fallback.
 `./install.sh --uninstall` removes both adapters, including the modules it
 recorded for older kernels. [Native installation](INSTALLATION.md#fuse-adapter-or-native-driver)
 lists the requirements and how to load the module.

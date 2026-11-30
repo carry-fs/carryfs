@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Verify default FUSE selection and deliberate native mounts on one image,
-including hard links each engine makes and the other reads."""
+"""Verify that mount.carryfs picks FUSE for `-o fuse` and the loaded native
+driver by default, on one image, including hard links each engine makes and
+the other reads."""
 
 import os
 from pathlib import Path
@@ -9,6 +10,10 @@ import tempfile
 import time
 
 from check import Volume, detach, run
+
+
+def fstype(point):
+    return subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "--target", point], text=True).strip()
 
 
 def main():
@@ -27,19 +32,21 @@ def main():
         loop = subprocess.check_output(["losetup", "-f", "--show", volume.image], text=True).strip()
         daemon = None
         try:
-            daemon = subprocess.Popen([helper, loop, volume.point], env={**os.environ, "PATH": f"{work}:{os.environ['PATH']}"})
+            daemon = subprocess.Popen([helper, loop, volume.point, "-o", "fuse"], env={**os.environ, "PATH": f"{work}:{os.environ['PATH']}"})
             deadline = time.monotonic() + 30
             while not os.path.ismount(volume.point):
-                assert daemon.poll() is None, "default mount helper exited before mounting"
-                assert time.monotonic() < deadline, "default mount helper timed out"
+                assert daemon.poll() is None, "FUSE mount helper exited before mounting"
+                assert time.monotonic() < deadline, "FUSE mount helper timed out"
                 time.sleep(0.02)
-            kind = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "--target", volume.point], text=True).strip()
-            assert kind == "fuseblk.carryfs", kind
+            assert fstype(volume.point) == "fuseblk.carryfs"
             (volume.point / "from-fuse").write_bytes(b"fuse")
             os.link(volume.point / "from-fuse", volume.point / "fuse-link")
             run("umount", volume.point)
             assert daemon.wait(timeout=30) == 0
-            run("mount", "-i", "-t", "carryfs", loop, volume.point)
+            # With the driver loaded, the default mount is native and the
+            # helper returns once mount(2) succeeds.
+            run(helper, loop, volume.point)
+            assert fstype(volume.point) == "carryfs"
             assert (volume.point / "from-fuse").read_bytes() == b"fuse"
             linked = os.stat(volume.point / "fuse-link")
             assert linked.st_ino == os.stat(volume.point / "from-fuse").st_ino
@@ -54,7 +61,7 @@ def main():
                 daemon.terminate()
                 daemon.wait(timeout=30)
             detach(loop)
-        print(f"default helper used FUSE with native loaded; explicit native mount preserved data and links; {volume.check(scrub=True)}", flush=True)
+        print(f"helper used FUSE for -o fuse and native by default; native mount preserved data and links; {volume.check(scrub=True)}", flush=True)
 
 
 if __name__ == "__main__":

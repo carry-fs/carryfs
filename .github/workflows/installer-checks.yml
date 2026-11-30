@@ -6,8 +6,11 @@ on:
       - install.sh
       - packaging/install-unix.sh
       - scripts/kernel-build.sh
+      - scripts/kernel-modules.sh
+      - scripts/publish-kernel-modules.sh
       - tests/installers/**
       - .github/workflows/installer-checks.yml
+      - .github/workflows/native-modules.yml
   workflow_dispatch:
     inputs:
       version:

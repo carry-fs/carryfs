@@ -27,6 +27,7 @@ backup=
 changed=0
 committed=0
 native_kernel=
+stale=
 native_stage=
 cli_stage=
 native_directory_created=0
@@ -41,11 +42,14 @@ finish() {
             index=$((index+1))
             rm -rf "$path" || restored=0
             if [ -e "$backup/$index" ] || [ -L "$backup/$index" ]; then
+                mkdir -p "$(dirname "$path")" || restored=0
                 cp -pR "$backup/$index" "$path" || restored=0
             fi
         done
         if [ "$platform" = linux-x86_64 ]; then
-            if [ -n "$native_kernel" ]; then depmod -a "$native_kernel" || restored=0; fi
+            for kernel in $native_kernel $stale; do
+                if [ -d "/lib/modules/$kernel" ]; then depmod -a "$kernel" || restored=0; fi
+            done
             udevadm control --reload || restored=0
         fi
         if [ "$restored" = 0 ]; then
@@ -78,8 +82,22 @@ for process in carryfs-fuse mount_carryfs; do
     esac
 done
 if [ "$platform" = linux-x86_64 ]; then
-    [ ! -d /sys/module/carryfs ] || die 'Unload the native module with modprobe -r carryfs before installing.'
+    # The kernel keeps a loaded module, which would go on serving the previous
+    # files, until it is unloaded. Unloading fails while a volume uses it.
+    if [ -d /sys/module/carryfs ]; then
+        rmmod carryfs || die 'A CarryFS volume uses the native driver. Eject all CarryFS volumes and retry.'
+    fi
+    native_manifest=/usr/libexec/carryfs/native-kernels
+    recorded=
+    [ ! -L "$native_manifest" ] || die 'The native module record must not be a symlink.'
+    if [ -f "$native_manifest" ]; then
+        while IFS= read -r kernel || [ -n "$kernel" ]; do
+            case $kernel in ''|.*|*[!a-zA-Z0-9._+~-]*) die 'Invalid kernel release in the native module record.' ;; esac
+            recorded="$recorded $kernel"
+        done < "$native_manifest"
+    fi
     if [ -e "$payload/carryfs.ko" ] || [ -e "$payload/KERNEL_RELEASE" ]; then
+        [ ! -e "$payload/FUSE_ONLY" ] || die 'A FUSE-only package cannot include a native module.'
         [ -f "$payload/carryfs.ko" ] && [ -f "$payload/KERNEL_RELEASE" ] || die 'Incomplete native module package.'
         native_kernel=$(cat "$payload/KERNEL_RELEASE")
         case $native_kernel in ''|.*|*[!a-zA-Z0-9._+~-]*) die 'Invalid native kernel release.' ;; esac
@@ -88,32 +106,24 @@ if [ "$platform" = linux-x86_64 ]; then
         command -v depmod >/dev/null 2>&1 || die 'Missing depmod for native installation.'
         vermagic=$(modinfo -F vermagic "$payload/carryfs.ko")
         [ "${vermagic%% *}" = "$native_kernel" ] || die 'The native module vermagic does not match the running kernel.'
-        kernel_config=/lib/modules/$native_kernel/build/include/config/auto.conf
-        [ -r "$kernel_config" ] || die 'Cannot verify the kernel module-signing configuration.'
-        if grep -q '^CONFIG_MODULE_SIG_FORCE=y$' "$kernel_config"; then
-            die 'This installer builds unsigned modules, but this kernel requires trusted signatures.'
-        fi
-        if [ -e /sys/module/module/parameters/sig_enforce ]; then
-            [ "$(cat /sys/module/module/parameters/sig_enforce)" = N ] || die 'This installer builds unsigned modules, but this kernel requires trusted signatures.'
-        fi
-        if [ -e /sys/kernel/security/lockdown ]; then
-            grep -Fq '[none]' /sys/kernel/security/lockdown || die 'Kernel lockdown requires a signed native module; this installer builds unsigned modules.'
-        fi
         native_module=/lib/modules/$native_kernel/updates/carryfs.ko
-        native_manifest=/usr/libexec/carryfs/native-kernels
         native_owned=0
-        [ ! -L "$native_manifest" ] || die 'The native module record must not be a symlink.'
-        if [ -f "$native_manifest" ]; then
-            while IFS= read -r kernel || [ -n "$kernel" ]; do
-                case $kernel in ''|.*|*[!a-zA-Z0-9._+~-]*) die 'Invalid kernel release in the native module record.' ;; esac
-                if [ "$kernel" = "$native_kernel" ]; then native_owned=1; fi
-            done < "$native_manifest"
-        fi
+        case " $recorded " in *" $native_kernel "*) native_owned=1 ;; esac
         [ ! -L "$native_module" ] || die 'The native module destination must not be a symlink.'
         if [ -e "$native_module" ]; then
             [ "$native_owned" = 1 ] || die 'The native module destination belongs to another installation.'
         fi
         paths="$paths $native_module"
+    fi
+    # A new release drops modules it does not replace. FUSE-only installs drop them all.
+    if [ -e "$payload/FUSE_ONLY" ] || [ "$(cat "$payload/VERSION")" != "$current" ]; then
+        for kernel in $recorded; do
+            if [ "$kernel" != "$native_kernel" ]; then
+                command -v depmod >/dev/null 2>&1 || die 'Missing depmod for native module removal.'
+                stale="$stale $kernel"
+                paths="$paths /lib/modules/$kernel/updates/carryfs.ko"
+            fi
+        done
     fi
 fi
 umask 022
@@ -177,6 +187,20 @@ case $platform in
             if [ "$native_owned" = 0 ]; then printf '%s\n' "$native_kernel" >> "$native_manifest"; fi
             depmod -a "$native_kernel"
         fi
+        for kernel in $stale; do
+            rm -f "/lib/modules/$kernel/updates/carryfs.ko"
+            if [ -d "/lib/modules/$kernel" ]; then depmod -a "$kernel"; fi
+            if [ -d "/lib/modules/$kernel/updates" ]; then
+                rmdir --ignore-fail-on-non-empty "/lib/modules/$kernel/updates"
+            fi
+        done
+        if [ -n "$stale" ]; then
+            if [ -n "$native_kernel" ]; then
+                printf '%s\n' "$native_kernel" > "$native_manifest"
+            else
+                rm -f "$native_manifest"
+            fi
+        fi
         udevadm control --reload
         ;;
     freebsd14-x86_64|freebsd14-arm64|freebsd15-x86_64|freebsd15-arm64|netbsd10-x86_64|netbsd11-x86_64)
@@ -212,5 +236,5 @@ cli_stage=
 committed=1
 printf 'System files installed. Reconnect an ejected CarryFS disk to mount it.\n'
 if [ -n "$native_kernel" ]; then
-    printf 'Native module installed for %s, but not loaded. Use modprobe carryfs and mount -i -t carryfs for deliberate native mounts.\n' "$native_kernel"
+    printf 'Native driver installed for %s. Volumes mount with it, and through FUSE on kernels without it.\n' "$native_kernel"
 fi

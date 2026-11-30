@@ -140,6 +140,8 @@ class UnixSelectionTests(unittest.TestCase):
             fixture.write_bytes(index.encode())
             script = functions + '''
 work=$1 installed=$2 upgrade=$3 requested=$4 unpackaged_through=$5
+# No native module refresh: that path has its own test in test_native_install.py.
+platform=macos-arm64 fuse_only=0
 download() {
     [ "$1" = https://carryfs.com/releases.txt ] || exit 99
     [ "$DOWNLOAD_STATUS" = 0 ] || exit "$DOWNLOAD_STATUS"

@@ -51,6 +51,9 @@ pub fn parse_options(text: &str, owner: Owner) -> Result<Options> {
                 "noexec" => options.noexec = true,
                 "exec" => options.noexec = false,
                 "strict" => options.strict = true,
+                // mount.carryfs's choice of FUSE over the native driver.
+                #[cfg(target_os = "linux")]
+                "fuse" => {}
                 // Read-only mounts always cache metadata; the option remains
                 // accepted for existing fstab and udisks configurations.
                 "metadata-cache" => metadata_cache = true,

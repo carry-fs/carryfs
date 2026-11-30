@@ -253,15 +253,17 @@ select_release() {
         [ -n "$tag" ] || die 'No published stable release matches this installation. Use --version for an explicit published tag.'
     fi
     selected=${tag#v}
+    same_release=0
     if [ -n "$installed" ]; then
-        if [ "$selected" = "$installed" ] || { [ -z "$requested" ] && ! newer_version "$selected" "$installed"; }; then
+        if [ "$selected" = "$installed" ]; then same_release=1; fi
+        if [ "$same_release" = 1 ] || { [ -z "$requested" ] && ! newer_version "$selected" "$installed"; }; then
             if [ "$platform" = linux-x86_64 ] && [ "$fuse_only" = 1 ] && [ -s /usr/libexec/carryfs/native-kernels ]; then
                 selected=$installed
                 tag=v$installed
                 return
             fi
             # The same release may have published a module for this kernel since.
-            if [ "$selected" = "$installed" ] && native_missing; then
+            if [ "$same_release" = 1 ] && native_missing; then
                 refresh=1
             else
                 printf 'CarryFS %s is already current for this selection.\n' "$installed"
@@ -367,9 +369,18 @@ prepare_manager() {
             manager_bins=$manager_source/Contents/MacOS
             ;;
     esac
-    if [ "$with_manager" = 0 ] && ! confirm_install "Also install CarryFS Manager in $manager_target?"; then
-        manager_source=''
-        return
+    manager_prompt="Also install CarryFS Manager in $manager_target?"
+    same_manager=0
+    if [ -f "$manager_target/.carryfs-installed" ] &&
+        [ "$(cat "$manager_target/.carryfs-installed")" = "$selected" ]; then
+        manager_prompt="Reinstall CarryFS Manager $selected?"
+        same_manager=1
+    fi
+    if [ "$assume_yes" = 0 ] && { [ "$with_manager" = 0 ] || [ "$same_manager" = 1 ]; }; then
+        if ! confirm_install "$manager_prompt"; then
+            manager_source=''
+            return
+        fi
     fi
     download_archive "$manager_asset" "$work/manager" 1
     for file in carryfs carryfs-manager; do
@@ -616,7 +627,7 @@ UNINSTALL
 
 main() {
     requested='' upgrade=0 uninstall=0 local_build=0 native=0 fuse_only=0 installed='' assume_yes=0
-    refresh=0 current=0 adapter='' with_manager=0 manager_source=''
+    refresh=0 current=0 same_release=0 adapter='' with_manager=0 manager_source=''
     while [ "$#" -gt 0 ]; do
         case $1 in
             --version)
@@ -738,43 +749,51 @@ main() {
         fi
     else
         select_release
-        if [ "$current" = 1 ]; then
-            prepare_manager
-            install_manager
-            return
+        if [ "$same_release" = 1 ] && [ "$assume_yes" = 0 ]; then
+            printf 'Eject all CarryFS volumes before reinstalling the adapter.\n'
+            if confirm_install "Reinstall CarryFS $selected?"; then
+                current=0
+                refresh=0
+            else
+                current=1
+            fi
         fi
-        verify_package
-        origin='The package is verified.'
-        if [ "$platform" = linux-x86_64 ]; then
-            if [ "$fuse_only" = 0 ]; then fetch_native; fi
-            if [ "$refresh" = 1 ] && [ ! -f "$work/payload/carryfs.ko" ]; then
-                printf 'CarryFS %s is already current for this selection.\nAdapter: %s\n' "$installed" "$adapter"
-                prepare_manager
-                install_manager
-                return
+        if [ "$current" = 0 ]; then
+            verify_package
+            origin='The package is verified.'
+            if [ "$platform" = linux-x86_64 ]; then
+                if [ "$fuse_only" = 0 ]; then fetch_native; fi
+                if [ "$refresh" = 1 ] && [ ! -f "$work/payload/carryfs.ko" ]; then
+                    printf 'CarryFS %s is already current for this selection.\nAdapter: %s\n' "$installed" "$adapter"
+                    current=1
+                fi
             fi
         fi
     fi
-    if [ "$platform" = linux-x86_64 ] && [ "$fuse_only" = 1 ]; then
-        : > "$work/payload/FUSE_ONLY"
-        adapter='FUSE (--fuse). This removes native modules recorded by the installer.'
-    fi
-    printf 'Install CarryFS %s for %s (current: %s).\n' "$selected" "$platform" "${installed:-unrecorded}"
-    if [ -n "$installed" ] && newer_version "$installed" "$selected"; then printf 'This will downgrade CarryFS.\n'; fi
-    printf 'Destination: /usr/local/bin/carryfs and %s. Eject all CarryFS volumes before continuing.\n' "${marker%/VERSION}"
-    [ -z "$adapter" ] || printf 'Adapter: %s\n' "$adapter"
-    printf '%s System installation requires administrator permission.\n' "$origin"
-    if [ "$assume_yes" = 0 ] && ! confirm_install 'Install?'; then
-        printf 'Installation cancelled.\n'
-        return
+    if [ "$current" = 0 ]; then
+        if [ "$platform" = linux-x86_64 ] && [ "$fuse_only" = 1 ]; then
+            : > "$work/payload/FUSE_ONLY"
+            adapter='FUSE (--fuse). This removes native modules recorded by the installer.'
+        fi
+        printf 'Install CarryFS %s for %s (current: %s).\n' "$selected" "$platform" "${installed:-unrecorded}"
+        if [ -n "$installed" ] && newer_version "$installed" "$selected"; then printf 'This will downgrade CarryFS.\n'; fi
+        printf 'Destination: /usr/local/bin/carryfs and %s. Eject all CarryFS volumes before continuing.\n' "${marker%/VERSION}"
+        [ -z "$adapter" ] || printf 'Adapter: %s\n' "$adapter"
+        printf '%s System installation requires administrator permission.\n' "$origin"
+        if [ "$assume_yes" = 0 ] && [ "$same_release" = 0 ] && ! confirm_install 'Install?'; then
+            printf 'Installation cancelled.\n'
+            return
+        fi
     fi
     prepare_manager
-    if [ "$(id -u)" = 0 ]; then
-        sh "$work/payload/install-system.sh" "$work/payload" "$platform" "$installed"
-    else
-        sudo sh "$work/payload/install-system.sh" "$work/payload" "$platform" "$installed"
+    if [ "$current" = 0 ]; then
+        if [ "$(id -u)" = 0 ]; then
+            sh "$work/payload/install-system.sh" "$work/payload" "$platform" "$installed"
+        else
+            sudo sh "$work/payload/install-system.sh" "$work/payload" "$platform" "$installed"
+        fi
+        printf 'Installed CarryFS %s.\n' "$selected"
     fi
-    printf 'Installed CarryFS %s.\n' "$selected"
     install_manager
 }
 

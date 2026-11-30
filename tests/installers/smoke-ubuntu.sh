@@ -32,7 +32,7 @@ status=0
 grep -F 'usage: carryfs-fuse' "$work/adapter.log"
 
 expect tests/installers/confirm.exp "$installer" | tee smoke-logs/reinstall.log
-grep -F "CarryFS $CARRYFS_VERSION is already current" smoke-logs/reinstall.log
+grep -F "Reinstall CarryFS $CARRYFS_VERSION?" smoke-logs/reinstall.log
 expect tests/installers/confirm.exp \
     'sh ./install.sh --uninstall'
 for path in /usr/local/bin/carryfs /usr/libexec/carryfs /usr/sbin/mount.carryfs \

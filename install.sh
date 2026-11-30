@@ -269,21 +269,31 @@ select_release() {
                     refusal=$(native_refusal)
                     [ -z "$refusal" ] || printf 'Adapter: FUSE. %s\n' "$refusal"
                 fi
-                exit 0
+                selected=$installed
+                tag=v$installed
+                current=1
+                return
             fi
         fi
     fi
 }
 
-verify_package() {
-    asset=carryfs-$selected-$platform.tar.gz
+release_checksums() {
     base=https://github.com/$repository/releases/download/$tag
-    download "$base/$asset" "$work/$asset"
-    download "$base/SHA256SUMS" "$work/SHA256SUMS"
-    expected=$(awk -v name="$asset" '$2 == name || $2 == "*" name { hash=tolower($1); count++ }
-        END { if(count != 1) exit 1; print hash }' "$work/SHA256SUMS") || die "Missing or duplicate checksum for $asset."
+    [ -f "$work/SHA256SUMS" ] || download "$base/SHA256SUMS" "$work/SHA256SUMS"
+}
+
+archive_checksum() {
+    awk -v name="$1" '$2 == name || $2 == "*" name { hash=tolower($1); count++ }
+        END { if(count != 1) exit 1; print hash }' "$work/SHA256SUMS"
+}
+
+download_archive() (
+    asset=$1 destination=$2 spaces=${3:-0}
+    expected=$(archive_checksum "$asset") || die "Missing or duplicate checksum for $asset."
     [ "${#expected}" = 64 ] || die 'Invalid SHA-256 checksum.'
     case $expected in *[!0-9a-f]*) die 'Invalid SHA-256 checksum.' ;; esac
+    download "$base/$asset" "$work/$asset"
     if [ "$platform" = linux-x86_64 ]; then
         actual=$(sha256sum "$work/$asset")
     elif [ "${platform#freebsd}" != "$platform" ] || [ "${platform#netbsd}" != "$platform" ]; then
@@ -293,13 +303,19 @@ verify_package() {
     fi
     [ "${actual%% *}" = "$expected" ] || die "Checksum mismatch for $asset; nothing was installed."
     tar -tzf "$work/$asset" > "$work/entries" || die 'Cannot list the release archive.'
-    awk '
+    awk -v spaces="$spaces" '
+        spaces { gsub(/ /, "") }
         /^\// || /(^|\/)\.\.(\/|$)/ || /[^a-zA-Z0-9_.\/-]/ { exit 1 }
         END { if(NR == 0) exit 1 }' "$work/entries" || die 'Unsafe path in the release archive.'
     tar -tvzf "$work/$asset" > "$work/types" || die 'Cannot inspect the release archive.'
     awk 'substr($0,1,1) != "-" && substr($0,1,1) != "d" { exit 1 }' "$work/types" || die 'The release archive must contain only regular files and directories.'
-    mkdir "$work/payload"
-    tar -xzf "$work/$asset" -C "$work/payload"
+    mkdir "$destination"
+    tar -xzf "$work/$asset" -C "$destination"
+)
+
+verify_package() {
+    release_checksums
+    download_archive "carryfs-$selected-$platform.tar.gz" "$work/payload"
     [ "$(cat "$work/payload/VERSION")" = "$selected" ] || die 'The package version does not match its release tag.'
     [ -f "$work/payload/carryfs" ] && [ -f "$work/payload/install-system.sh" ] || die 'Incomplete release package.'
     case $platform in
@@ -316,6 +332,96 @@ verify_package() {
                 [ -f "$work/payload/carryfs.fs/Contents/Resources/$file" ] || die "The bundle is missing $file."
             done ;;
     esac
+}
+
+confirm_install() {
+    [ -r /dev/tty ] || die 'Confirmation needs a terminal; download the script and run it from an interactive shell.'
+    printf '%s [y/N] ' "$1" > /dev/tty
+    IFS= read -r answer < /dev/tty || die 'Could not read confirmation.'
+    case $answer in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+prepare_manager() {
+    [ "$local_build" = 0 ] || return 0
+    [ "$assume_yes" = 0 ] || [ "$with_manager" = 1 ] || return 0
+    case $platform in linux-x86_64|macos-arm64) ;; *) return 0 ;; esac
+    if newer 0.2.0 "${selected%%-*}"; then
+        [ "$with_manager" = 0 ] || die "Manager is unavailable for CarryFS $selected."
+        return 0
+    fi
+    release_checksums
+    manager_asset=carryfs-manager-$selected-$platform.tar.gz
+    if ! archive_checksum "$manager_asset" >/dev/null; then
+        [ "$with_manager" = 0 ] || die "Manager is unavailable for CarryFS $selected."
+        return 0
+    fi
+    case $platform in
+        linux-x86_64)
+            manager_source=$work/manager
+            manager_target=/usr/local/libexec/carryfs-manager
+            manager_bins=$manager_source
+            ;;
+        macos-arm64)
+            manager_source=$work/manager/CarryFS\ Manager.app
+            manager_target=/Applications/CarryFS\ Manager.app
+            manager_bins=$manager_source/Contents/MacOS
+            ;;
+    esac
+    if [ "$with_manager" = 0 ] && ! confirm_install "Also install CarryFS Manager in $manager_target?"; then
+        manager_source=''
+        return
+    fi
+    download_archive "$manager_asset" "$work/manager" 1
+    for file in carryfs carryfs-manager; do
+        [ -f "$manager_bins/$file" ] || die "The Manager package is missing $file."
+        chmod 755 "$manager_bins/$file"
+    done
+    [ "$platform" != macos-arm64 ] || [ -f "$manager_source/Contents/Info.plist" ] ||
+        die 'The Manager app bundle is incomplete.'
+}
+
+install_manager() {
+    [ -n "$manager_source" ] || return 0
+    set -- sh
+    [ "$(id -u)" = 0 ] || set -- sudo sh
+    "$@" -eu -s -- "$manager_source" "$manager_target" "$selected" <<'INSTALL_MANAGER'
+source=$1 target=$2 version=$3
+die() { printf 'carryfs: %s\n' "$*" >&2; exit 1; }
+parent=${target%/*}
+mkdir -p "$parent"
+lock=$parent/.carryfs-manager-install
+mkdir "$lock" || die 'Another Manager installation is running or needs cleanup.'
+trap 'rmdir "$lock"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+if [ -e "$target" ] || [ -L "$target" ]; then
+    [ ! -L "$target" ] && [ -f "$target/.carryfs-installed" ] ||
+        die "Manager destination is already in use: $target"
+fi
+stage=$(mktemp -d "$parent/.carryfs-manager.XXXXXXXX")
+finish() {
+    status=$?
+    if [ -d "$stage/previous" ] && [ ! -e "$target" ]; then
+        if ! mv "$stage/previous" "$target"; then
+            printf 'Could not restore Manager. Keep the backup at %s.\n' "$stage/previous" >&2
+            status=1
+        fi
+    fi
+    rm -rf "$stage/ready" || status=1
+    if [ ! -d "$stage/previous" ]; then rmdir "$stage" || status=1; fi
+    rmdir "$lock" || status=1
+    exit "$status"
+}
+trap finish EXIT
+umask 022
+cp -R "$source" "$stage/ready"
+chmod 755 "$stage/ready"
+printf '%s\n' "$version" > "$stage/ready/.carryfs-installed"
+if [ -d "$target" ]; then mv "$target" "$stage/previous"; fi
+mv "$stage/ready" "$target"
+if [ -d "$stage/previous" ]; then rm -rf "$stage/previous"; fi
+INSTALL_MANAGER
+    printf 'Installed CarryFS Manager %s in %s.\n' "$selected" "$manager_target"
 }
 
 # Stage the release's module for the running kernel into the payload, or
@@ -510,7 +616,7 @@ UNINSTALL
 
 main() {
     requested='' upgrade=0 uninstall=0 local_build=0 native=0 fuse_only=0 installed='' assume_yes=0
-    refresh=0 adapter=''
+    refresh=0 current=0 adapter='' with_manager=0 manager_source=''
     while [ "$#" -gt 0 ]; do
         case $1 in
             --version)
@@ -524,8 +630,10 @@ main() {
             --native) native=1; shift ;;
             --fuse) fuse_only=1; shift ;;
             --yes) assume_yes=1; shift ;;
+            --manager) with_manager=1; shift ;;
             --help|-h)
                 printf 'Usage: install.sh [--version X.Y.Z[-rc.N] | --upgrade | --local [--native] | --uninstall] [--fuse] [--yes]\nDefault: latest stable release within the installed major (same 0.MINOR before 1.0), or latest stable on first install.\nOn Linux, a release also installs its native driver for the running kernel when one is published, with FUSE as the fallback. Rerun after a kernel update to fetch its module. The daily build adds modules to the newest stable release. Use --upgrade if your release line has no module for your kernel.\n--version installs that exact release, prereleases included.\n--local builds the checkout holding this script and installs or reinstalls it.\n--native builds the native Linux module for the running kernel too; requires --local.\n--fuse skips the native driver and removes native modules recorded by this installer on Linux.\n--uninstall also removes all native modules recorded by this installer.\n--yes installs without asking, for a caller that already confirmed it.\n'
+                printf '%s\n' '--manager also installs CarryFS Manager from a release on Linux or macOS. With --yes, Manager requires --manager.'
                 return ;;
             *) die "Unknown argument: $1" ;;
         esac
@@ -534,6 +642,9 @@ main() {
         die '--local cannot be combined with --version, --upgrade, or --uninstall.'
     [ "$native" = 0 ] || [ "$local_build" = 1 ] || die '--native requires --local.'
     [ "$native" = 0 ] || [ "$fuse_only" = 0 ] || die '--fuse and --native cannot be combined.'
+    if [ "$with_manager" = 1 ] && { [ "$local_build" = 1 ] || [ "$uninstall" = 1 ]; }; then
+        die '--manager requires a release install.'
+    fi
     if [ "$uninstall" = 1 ]; then
         [ -z "$requested" ] && [ "$upgrade" = 0 ] || die '--uninstall cannot be combined with --version or --upgrade.'
         system=$(uname -s)
@@ -602,6 +713,9 @@ main() {
     [ -z "$requested" ] || valid_version "$requested" || die 'Version must be X.Y.Z or vX.Y.Z, optionally with a prerelease such as -rc.1.'
     [ -z "$requested" ] || [ "$upgrade" = 0 ] || die '--version and --upgrade cannot be combined.'
     prerequisites
+    if [ "$with_manager" = 1 ]; then
+        case $platform in linux-x86_64|macos-arm64) ;; *) die '--manager is supported on Linux and macOS.' ;; esac
+    fi
     if [ -f "$marker" ]; then
         installed=$(cat "$marker")
         valid_version "$installed" || die "Invalid installed version in $marker."
@@ -624,13 +738,20 @@ main() {
         fi
     else
         select_release
+        if [ "$current" = 1 ]; then
+            prepare_manager
+            install_manager
+            return
+        fi
         verify_package
         origin='The package is verified.'
         if [ "$platform" = linux-x86_64 ]; then
             if [ "$fuse_only" = 0 ]; then fetch_native; fi
             if [ "$refresh" = 1 ] && [ ! -f "$work/payload/carryfs.ko" ]; then
                 printf 'CarryFS %s is already current for this selection.\nAdapter: %s\n' "$installed" "$adapter"
-                exit 0
+                prepare_manager
+                install_manager
+                return
             fi
         fi
     fi
@@ -643,18 +764,18 @@ main() {
     printf 'Destination: /usr/local/bin/carryfs and %s. Eject all CarryFS volumes before continuing.\n' "${marker%/VERSION}"
     [ -z "$adapter" ] || printf 'Adapter: %s\n' "$adapter"
     printf '%s System installation requires administrator permission.\n' "$origin"
-    if [ "$assume_yes" = 0 ]; then
-        [ -r /dev/tty ] || die 'Confirmation needs a terminal; download the script and run it from an interactive shell.'
-        printf 'Install? [y/N] ' > /dev/tty
-        IFS= read -r answer < /dev/tty || die 'Could not read confirmation.'
-        case $answer in y|Y|yes|YES) ;; *) printf 'Installation cancelled.\n'; return ;; esac
+    if [ "$assume_yes" = 0 ] && ! confirm_install 'Install?'; then
+        printf 'Installation cancelled.\n'
+        return
     fi
+    prepare_manager
     if [ "$(id -u)" = 0 ]; then
         sh "$work/payload/install-system.sh" "$work/payload" "$platform" "$installed"
     else
         sudo sh "$work/payload/install-system.sh" "$work/payload" "$platform" "$installed"
     fi
     printf 'Installed CarryFS %s.\n' "$selected"
+    install_manager
 }
 
 main "$@"

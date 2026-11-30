@@ -4,7 +4,9 @@ on:
   pull_request:
     paths:
       - install.sh
+      - install.ps1
       - packaging/install-unix.sh
+      - windows/packaging/install.ps1
       - scripts/kernel-build.sh
       - scripts/kernel-modules.sh
       - scripts/publish-kernel-modules.sh

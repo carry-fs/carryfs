@@ -273,6 +273,24 @@ curl -fsSL https://carryfs.com/install.sh | bash -s -- --version 0.2.0
 & ([scriptblock]::Create((irm https://carryfs.com/install.ps1))) -Version 0.2.0
 ```
 
+### Install CarryFS Manager
+
+On Linux, macOS, and Windows, the release installer offers CarryFS Manager
+when the selected release includes it. You can rerun the installer to add
+Manager to a current CarryFS installation. For unattended installation,
+pass `--yes --manager` on Unix or `-Yes -Manager` on Windows.
+
+Open Manager from its installed location.
+
+| Platform | Launch |
+|---|---|
+| Linux | `/usr/local/libexec/carryfs-manager/carryfs-manager` |
+| macOS | CarryFS Manager in Applications |
+| Windows | `%ProgramFiles%\CarryFS Manager\carryfs-manager.exe` |
+
+Manager includes its own companion CLI. To remove Manager, delete its
+installation directory or app bundle with administrator permission.
+
 ## Use CarryFS
 
 Plug in a CarryFS disk to mount it, and eject the volume before you unplug

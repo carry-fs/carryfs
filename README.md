@@ -18,6 +18,11 @@
 CarryFS is an open-source filesystem for sharing data across operating systems,
 with copy-on-write storage and built-in checksums.
 
+[Watch the 36-second demo](https://carryfs.com/#demo) to see one external drive
+carry photos, videos, and backup files between a MacBook and a dual-boot PC.
+
+https://github.com/user-attachments/assets/9d2b6063-7804-4e47-935f-26a8c10d9ef8
+
 ## Install
 
 First install the [framework for your platform](INSTALLATION.md#requirements).

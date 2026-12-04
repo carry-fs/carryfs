@@ -25,7 +25,7 @@ permissions:
 
 concurrency:
   group: installer-checks-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARRYFS_VERSION: ${{ inputs.version }}

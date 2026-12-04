@@ -23,16 +23,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Rust toolchain
-        run: rustup toolchain install stable --profile minimal
+        id: rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          version=$(rustc +stable --version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          key: cargo-test-${{ matrix.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-test-${{ matrix.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
       - name: Test
-        run: cargo test --locked --workspace --all-features
+        run: cargo +stable test --locked --workspace --all-features
 
   netbsd:
     name: NetBSD ${{ matrix.version }} (amd64)

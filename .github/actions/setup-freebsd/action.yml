@@ -1,0 +1,63 @@
+name: Setup FreeBSD
+description: Boot a FreeBSD guest and install build dependencies
+inputs:
+  version:
+    description: FreeBSD release
+    required: true
+  architecture:
+    description: FreeBSD guest architecture
+    required: true
+  packages:
+    description: Space-separated FreeBSD packages
+    default: rust python3 bash
+runs:
+  using: composite
+  steps:
+    - name: FreeBSD package cache key
+      id: pkg-key
+      shell: bash
+      env:
+        FREEBSD_VERSION: ${{ inputs.version }}
+        FREEBSD_ARCH: ${{ inputs.architecture }}
+      run: |
+        prefix="freebsd-pkg-$FREEBSD_VERSION-$FREEBSD_ARCH-"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=$prefix$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+    - name: Restore FreeBSD packages
+      id: pkg-cache
+      uses: actions/cache/restore@v5
+      with:
+        path: build/freebsd-pkg
+        key: ${{ steps.pkg-key.outputs.key }}
+        restore-keys: ${{ steps.pkg-key.outputs.prefix }}
+    - name: FreeBSD VM
+      uses: cross-platform-actions/action@ef53f0d3fd471648f2758f3fcdc3cb2aa40c87cb # v1.7.0
+      with:
+        operating_system: freebsd
+        version: ${{ inputs.version }}
+        architecture: ${{ inputs.architecture }}
+        cpu_count: 4
+        environment_variables: FREEBSD_PACKAGES
+    - name: Install FreeBSD packages
+      shell: cpa.sh {0} --sync-files vm-to-runner
+      env:
+        FREEBSD_PACKAGES: ${{ inputs.packages }}
+      run: |
+        set -efu
+        mkdir -p build/freebsd-pkg
+        # Skip the index for pkg rwhich. pkg still checks archives against the signed catalog.
+        sudo env PKG_RWHICH_DATABASE=no PKG_CACHEDIR="$PWD/build/freebsd-pkg" pkg install -y $FREEBSD_PACKAGES
+        sudo env PKG_CACHEDIR="$PWD/build/freebsd-pkg" pkg clean -y
+        # cpa.sh synchronizes the workspace as the unprivileged guest user.
+        sudo chown -hR "$(id -u):$(id -g)" build/freebsd-pkg
+        rustc --version --verbose > build/freebsd-rust-version
+    - name: Save FreeBSD packages
+      if: >-
+        steps.pkg-cache.outputs.cache-hit != 'true' &&
+        (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+         ((github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') &&
+          !steps.pkg-cache.outputs.cache-matched-key))
+      uses: actions/cache/save@v5
+      with:
+        path: build/freebsd-pkg
+        key: ${{ steps.pkg-key.outputs.key }}

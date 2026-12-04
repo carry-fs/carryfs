@@ -64,6 +64,7 @@ jobs:
           image_url: https://github.com/cross-platform-actions/netbsd-builder/releases/download/v1.3.0/netbsd-${{ matrix.version }}-x86-64.tar.zst
           version: ${{ matrix.version }}
           architecture: x86-64
+          cpu_count: 4
       - name: Build and test on NetBSD
         shell: cpa.sh {0}
         run: |
@@ -100,22 +101,20 @@ jobs:
             args: --emulated
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-freebsd
+        with:
+          version: ${{ matrix.version }}
+          architecture: ${{ matrix.architecture }}
       - uses: actions/cache@v5
         with:
           path: |
             build/cargo-freebsd
             target
-          key: freebsd-${{ matrix.version }}-${{ matrix.architecture }}-${{ hashFiles('Cargo.lock') }}
-      - name: FreeBSD VM
-        uses: cross-platform-actions/action@ef53f0d3fd471648f2758f3fcdc3cb2aa40c87cb # v1.7.0
-        with:
-          operating_system: freebsd
-          version: ${{ matrix.version }}
-          architecture: ${{ matrix.architecture }}
+          key: freebsd-${{ matrix.version }}-${{ matrix.architecture }}-${{ hashFiles('build/freebsd-rust-version', 'Cargo.lock') }}
+          restore-keys: freebsd-${{ matrix.version }}-${{ matrix.architecture }}-${{ hashFiles('Cargo.lock') }}
       - name: Build and test on FreeBSD
         shell: cpa.sh {0}
         run: |
-          sudo pkg install -y rust python3 bash
           sudo kldload fusefs
           CARGO_HOME="$PWD/build/cargo-freebsd" sh scripts/check-freebsd.sh ${{ matrix.args }}
       - uses: actions/upload-artifact@v7

@@ -33,6 +33,23 @@ jobs:
           ref: ${{ inputs.tag }}
           path: release-source
           persist-credentials: false
+      - name: Arch package cache week
+        if: matrix.image == 'archlinux:latest'
+        id: arch-cache
+        shell: bash
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Cache Arch kernel build packages
+        if: matrix.image == 'archlinux:latest'
+        uses: actions/cache@v5
+        with:
+          path: |
+            /var/cache/pacman/pkg/linux-headers-*.pkg.tar.zst*
+            /var/cache/pacman/pkg/rust-*.pkg.tar.zst*
+            /var/cache/pacman/pkg/compiler-rt-*.pkg.tar.zst*
+            /var/cache/pacman/pkg/lld-*.pkg.tar.zst*
+            /var/cache/pacman/pkg/llvm-libs-*.pkg.tar.zst*
+          key: arch-native-packages-${{ steps.arch-cache.outputs.week }}
+          restore-keys: arch-native-packages-
       - name: Build modules
         shell: bash
         env:

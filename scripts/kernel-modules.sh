@@ -68,7 +68,7 @@ prepare_arch() {
 	[[ -n $rust ]] || return 1
 	package=rust-$rust-x86_64.pkg.tar.zst
 	toolchain=("$archive/r/rust/$package")
-	if pacman -U --needed --noconfirm "${toolchain[@]}" && rustc --version; then
+	if pacman --config "$arch_config" -U --needed --noconfirm "${toolchain[@]}" && rustc --version; then
 		return
 	fi
 	# Recover the compiler's matching LLVM packages from its build metadata when
@@ -83,7 +83,7 @@ prepare_arch() {
 		echo "kernel-modules: incomplete LLVM package metadata in $package" >&2
 		return 1
 	fi
-	pacman -U --needed --noconfirm "${toolchain[@]}" && rustc --version
+	pacman --config "$arch_config" -U --needed --noconfirm "${toolchain[@]}" && rustc --version
 }
 
 build() {
@@ -122,7 +122,7 @@ build_arch() {
 	local action=$1 package=$2 kdir kernel
 	local headers
 	# One linux-headers package at a time: each install replaces the last.
-	if ! pacman "$action" --noconfirm "$package"; then
+	if ! pacman --config "$arch_config" "$action" --noconfirm "$package"; then
 		kernel_failed "$package" "could not install headers"
 		return
 	fi
@@ -161,6 +161,11 @@ case $ID in
 		# Kernels reach core-testing before users get them.
 		printf '\n[core-testing]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
 		pacman -Syu --noconfirm --needed base-devel pahole curl kmod
+		# Retry slow archive transfers while leaving package verification to pacman.
+		arch_config=$(mktemp)
+		trap 'rm -f "$arch_config"' EXIT
+		sed '/^\[options\]$/a XferCommand = /usr/bin/curl --fail --location --retry 3 --connect-timeout 15 --speed-limit 1024 --speed-time 20 --output %o %u' \
+			/etc/pacman.conf > "$arch_config"
 		declare -A current_arch_versions=()
 		for repository in core core-testing; do
 			package=$(pacman -Si "$repository/linux-headers" 2>/dev/null | awk '/^Version/ { print $3 }') || true

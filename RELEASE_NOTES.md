@@ -4,6 +4,10 @@ CarryFS is an open-source filesystem for sharing data drives across macOS,
 Linux, Windows, FreeBSD, and NetBSD. This release adds Unix permissions, hard
 links, and preallocation, and moves the disk format to revision 2.
 
+[Watch the 36-second demo](https://carryfs.com/#demo) for a look at sharing
+photos, videos, and backups between a MacBook and a PC running Windows or
+Linux, and opening a photo on Android.
+
 CarryFS remains in public beta. Keep independent backups and do not store the
 only copy of important data on a CarryFS volume. Disk format revision 2 is not
 frozen. A future format change may require copying files elsewhere and

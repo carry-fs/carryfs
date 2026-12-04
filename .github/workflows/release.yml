@@ -44,6 +44,8 @@ jobs:
             platform: windows-x86_64
             packages: -p carryfs-core -p carryfs-windows
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
     defaults:
       run:
         shell: bash
@@ -55,7 +57,22 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1; }
       - name: Rust toolchain
-        run: rustup toolchain install stable --profile minimal
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          version=$(rustc --version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Cache Manager dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            manager/target/release/.fingerprint
+            manager/target/release/build
+            manager/target/release/deps
+          key: manager-release-${{ matrix.os }}-${{ matrix.platform }}-${{ steps.rust.outputs.version }}-${{ hashFiles('manager/Cargo.lock', 'manager/Cargo.toml') }}
+          restore-keys: manager-release-${{ matrix.os }}-${{ matrix.platform }}-${{ steps.rust.outputs.version }}-
       - name: Build
         run: cargo build --release --locked ${{ matrix.packages }}
       - name: Stage

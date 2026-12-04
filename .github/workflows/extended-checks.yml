@@ -98,22 +98,22 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-freebsd
+        with:
+          version: '15.1'
+          architecture: arm64
       - uses: actions/cache@v5
         with:
           path: |
             build/cargo-freebsd
             target
-          key: freebsd-15.1-arm64-${{ hashFiles('Cargo.lock') }}
-      - name: FreeBSD VM
-        uses: cross-platform-actions/action@ef53f0d3fd471648f2758f3fcdc3cb2aa40c87cb # v1.7.0
-        with:
-          operating_system: freebsd
-          version: '15.1'
-          architecture: arm64
+          key: freebsd-full-15.1-arm64-${{ hashFiles('build/freebsd-rust-version', 'Cargo.lock') }}
+          restore-keys: |
+            freebsd-15.1-arm64-${{ hashFiles('build/freebsd-rust-version', 'Cargo.lock') }}
+            freebsd-15.1-arm64-${{ hashFiles('Cargo.lock') }}
       - name: Build and test on FreeBSD
         shell: cpa.sh {0}
         run: |
-          sudo pkg install -y rust python3 bash
           sudo kldload fusefs
           CARGO_HOME="$PWD/build/cargo-freebsd" sh scripts/check-freebsd.sh
       - uses: actions/upload-artifact@v7

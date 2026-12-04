@@ -152,6 +152,7 @@ jobs:
           image_url: https://github.com/cross-platform-actions/netbsd-builder/releases/download/v1.3.0/netbsd-${{ matrix.version }}-x86-64.tar.zst
           architecture: x86-64
           version: ${{ matrix.version }}
+          cpu_count: 4
       - name: Build and stage
         shell: cpa.sh {0}
         run: |

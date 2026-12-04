@@ -8,10 +8,13 @@ on:
     paths:
       - .github/workflows/release.yml
       - .github/workflows/build-native-modules.yml
+      - .github/actions/setup-freebsd/**
       - RELEASE_NOTES.md
       - netbsd/**
       - packaging/**
       - scripts/kernel-modules.sh
+      - scripts/build-freebsd-arm64.sh
+      - scripts/check-freebsd-release.sh
       - scripts/netbsd-kmod.sh
       - fuse/packaging/**
       - windows/packaging/**
@@ -89,6 +92,7 @@ jobs:
           if-no-files-found: error
 
   freebsd:
+    name: freebsd (${{ matrix.version }}, ${{ matrix.architecture }}, ${{ matrix.platform }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -101,30 +105,59 @@ jobs:
           - version: '14.5'
             architecture: arm64
             platform: freebsd14-arm64
+            sysroot_sha256: 4b7a61ed4ddbd598b5048d5800898ba0d43dcba4cdb12ba58302e0202eaa26aa
           - version: '15.1'
             architecture: x86-64
             platform: freebsd15-x86_64
           - version: '15.1'
             architecture: arm64
             platform: freebsd15-arm64
+            sysroot_sha256: 5b7a46a0abfbe23a1d4454b5600e2efcfce16b705bc7e9c851c37470c035ef98
     steps:
       - uses: actions/checkout@v7
-      - name: FreeBSD VM
+      - name: Tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          [ "$GITHUB_REF_NAME" = "v$version" ]
+      - uses: actions/cache@v5
+        if: matrix.architecture == 'arm64'
+        with:
+          path: ~/.cache/carryfs-freebsd/base-${{ matrix.version }}-${{ matrix.sysroot_sha256 }}.txz
+          key: freebsd-arm64-sysroot-${{ matrix.sysroot_sha256 }}
+      - name: Cross-build ARM64
+        if: matrix.architecture == 'arm64'
+        env:
+          FREEBSD_VERSION: ${{ matrix.version }}
+          SYSROOT_SHA256: ${{ matrix.sysroot_sha256 }}
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-unknown-freebsd
+          scripts/build-freebsd-arm64.sh "$FREEBSD_VERSION" "$SYSROOT_SHA256"
+      - name: FreeBSD ARM64 VM
+        if: matrix.architecture == 'arm64'
         uses: cross-platform-actions/action@ef53f0d3fd471648f2758f3fcdc3cb2aa40c87cb # v1.7.0
         with:
           operating_system: freebsd
-          architecture: ${{ matrix.architecture }}
           version: ${{ matrix.version }}
-      - name: Build and stage
+          architecture: arm64
+          cpu_count: 4
+      - uses: ./.github/actions/setup-freebsd
+        if: matrix.architecture == 'x86-64'
+        with:
+          version: ${{ matrix.version }}
+          architecture: ${{ matrix.architecture }}
+          packages: rust bash
+      - name: Check ARM64 release binaries
+        if: matrix.architecture == 'arm64'
         shell: cpa.sh {0}
-        run: |
-          sudo pkg install -y rust bash
-          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
-            version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-            [ "$GITHUB_REF_NAME" = "v$version" ]
-          fi
-          cargo build --release --locked -p carryfs-core -p carryfs-fuse
-          bash packaging/stage-release.sh ${{ matrix.platform }} payload
+        run: sudo sh scripts/check-freebsd-release.sh
+      - name: Build x86-64 release binaries
+        if: matrix.architecture == 'x86-64'
+        shell: cpa.sh {0}
+        run: cargo build --release --locked -p carryfs-core -p carryfs-fuse
+      - name: Stage
+        shell: cpa.sh {0}
+        run: bash packaging/stage-release.sh ${{ matrix.platform }} payload
       - uses: actions/upload-artifact@v7
         with:
           name: payload-${{ matrix.platform }}

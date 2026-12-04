@@ -15,7 +15,4 @@ python3 linux/tests/faults.py
 python3 linux/tests/roots.py
 python3 linux/tests/replay.py build/check-kernel/replay-log
 python3 linux/tests/fuzz.py --cases 30 --seed 17
-if dmesg | rg 'BUG:|Oops:|WARNING:|panicked|Call Trace:'; then
-    echo "kernel diagnostics found during native checks" >&2
-    exit 1
-fi
+PYTHONPATH="$PWD/linux/tests" python3 -c 'from check import check_kernel_diagnostics; check_kernel_diagnostics()'

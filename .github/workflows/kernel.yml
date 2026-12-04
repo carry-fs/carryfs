@@ -47,7 +47,9 @@ jobs:
   runtime:
     name: native runtime
     runs-on: ubuntu-24.04
-    container: archlinux:latest
+    container:
+      image: archlinux:latest
+      options: --device=/dev/kvm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -69,7 +71,6 @@ jobs:
             build/fstests/src/log-writes/log-writes.c -o build/check-kernel/replay-log
       - name: Boot matching kernel and run native checks
         env:
-          CARRYFS_VM_TCG: '1'
           CARRYFS_VM_TIMEOUT: '2700'
         run: |
           kernel=$(ls /usr/lib/modules/*/vmlinuz | sort -V | tail -1)

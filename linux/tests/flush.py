@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from check import run
+from check import check_kernel_diagnostics, run
 from faults import expect_eio
 
 REPO = Path(__file__).resolve().parents[2]
@@ -46,8 +46,7 @@ def guest():
             finally:
                 run("umount", point)
             print(f"publication flush {index}: fsync failed persistently; remount recovered", flush=True)
-    diagnostics = subprocess.check_output(["dmesg"], text=True)
-    assert not any(label in diagnostics for label in ("BUG:", "Oops:", "WARNING:", "panicked", "Call Trace:")), diagnostics
+    check_kernel_diagnostics()
 
 
 def main():

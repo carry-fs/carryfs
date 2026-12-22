@@ -2,7 +2,7 @@
 # -Z build-std, so core and alloc share its kernel code generation flags.
 [package]
 name = "carryfs-netbsd"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false

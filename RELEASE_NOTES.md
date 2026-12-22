@@ -1,105 +1,108 @@
-# CarryFS 0.2.0
+# CarryFS 0.2.1
 
 CarryFS is an open-source filesystem for sharing data drives across macOS,
-Linux, Windows, FreeBSD, and NetBSD. This release adds Unix permissions, hard
-links, and preallocation, and moves the disk format to revision 2.
-
-[Watch the 36-second demo](https://carryfs.com/#demo) for a look at sharing
-photos, videos, and backups between a MacBook and a PC running Windows or
-Linux, and opening a photo on Android.
+Linux, Windows, FreeBSD, and NetBSD. This release fixes bugs in 0.2.0,
+including several that could lose file data. Update every computer that
+writes to a CarryFS volume.
 
 CarryFS remains in public beta. Keep independent backups and do not store the
 only copy of important data on a CarryFS volume. Disk format revision 2 is not
 frozen. A future format change may require copying files elsewhere and
 reformatting the partition.
 
-## New in 0.2.0
+## Fixes
 
-- Volumes store each object's Unix permission bits and a hidden attribute.
-  Linux, macOS, FreeBSD, and NetBSD enforce the permission bits for the account
-  that mounted the volume. Windows shows a file without the owner write bit as
-  read-only.
-- Files and symlinks can have up to 65,535 names through `ln`. Windows opens,
-  renames, and deletes them but cannot create new ones.
-- Linux `fallocate`, macOS `F_PREALLOCATE`, and Windows allocation sizes
-  reserve space, and Linux can punch holes. Linux and FUSE support unnamed
-  temporary files (`O_TMPFILE`).
-- A rename can swap two existing entries: Linux `RENAME_EXCHANGE` and macOS
-  `RENAME_SWAP`, through FUSE and the native driver. macOS Archive Utility can
-  now unpack archives onto a CarryFS volume.
-- `carryfs put` commits the image once when it finishes instead of every
-  64 KiB, and skips holes in sparse source files on Linux, macOS, and FreeBSD.
-- Creating and removing small files, metadata lookups, name checks, and FUSE
-  reads do less work, and release builds use full link-time optimization. The
-  [benchmark notes](https://github.com/carry-fs/carryfs/blob/v0.2.0/benchmarks/README.md#published-results)
-  have new results at format revision 2 on all five platforms.
-- FreeBSD 14 and 15 Tier 2 packages, using the base system's FUSE. The
-  [installation guide](https://github.com/carry-fs/carryfs/blob/v0.2.0/INSTALLATION.md#platform-support)
-  explains the support tiers.
-- NetBSD 10.2 and 11.1 Tier 2 support on amd64, using perfused and PUFFS.
-- `fsck.carryfs` diagnoses damaged volumes, repairs them in place, or
-  recovers their files to a new image (see RECOVERY.md).
-- `carryfs get` and `fsck --recover` copy files to a folder on Windows too.
-  Names that Windows forbids get the adapter's reversible aliases.
-- `carryfs --version`, `carryfs-fuse --version`, and
-  `carryfs-windows --version` print the release and the format revisions it
-  reads and writes.
-- The installers and CarryFS Manager offer a stable release as an update to its
-  release candidates, so 0.2.0 replaces 0.2.0-rc.1.
-- On Linux, the installer downloads the native driver when a prebuilt module
-  is available for the running Ubuntu or Arch kernel. CarryFS falls back to
-  FUSE when the kernel cannot load the native driver.
-- New downloads:
-  - `carryfs-0.2.0-android-arm64.apk` is an Android app for Android 8 or later
-    on arm64. It shows CarryFS volumes on a USB drive in the Files app and the
-    file picker. A development key signs it, so uninstall it before you install
-    the APK of a later release.
-  - `carryfs-manager-0.2.0-PLATFORM` archives hold CarryFS Manager for macOS,
-    Linux, and Windows. The release installers offer to install Manager.
-    On macOS and Windows it checks, erases, recovers,
-    mounts, and upgrades disks and installs CarryFS updates. macOS blocks the
-    unsigned app on first launch; allow it in System Settings > Privacy &
-    Security. On Linux it works with disk image files only. Keep
-    `carryfs-manager` and `carryfs` in the same folder.
-  - `carryfs-0.2.0-linux-module-src.tar.gz` is the source of the native Linux
-    kernel driver, Tier 0 on Linux. A module loads only on the kernel it was
-    built for. To build your own module, use `scripts/kernel-build.sh` from the
-    archive or `./install.sh --local --native` from a checkout.
-  - `carryfs-0.2.0-netbsd10.2-x86_64-module.tar.gz` contains the native
-    NetBSD 10.2 amd64 driver and its mount helper. The driver requires
-    SSE4.2. See the [native NetBSD guide](https://github.com/carry-fs/carryfs/blob/v0.2.0/netbsd/README.md#mount).
+### All platforms
+
+- A file with damaged data no longer stops writes to the whole volume. Reading
+  the damaged part still fails.
+- Reserving space for a very large file no longer takes memory and time for
+  every block.
+- `carryfs get` and `fsck --recover` restore modification times.
+
+### Linux native driver
+
+- A write that the kernel could only partly copy no longer zeroes existing data
+  in the file.
+- Hard links and renames on an almost full volume leave enough space to delete
+  files afterwards.
+- Preallocating more space than the volume has fails at once instead of filling
+  the volume first.
+- Saving changes no longer needs a large contiguous block of kernel memory.
+- `mount -o remount,ro` works once no file is open for writing. A remount that
+  changes `uid=` or `gid=` reports an error instead of ignoring it.
+- A rename can change only the case of a name.
+- The driver builds on Ubuntu's 7.3 kernels.
+
+### Windows
+
+- Programs can overwrite a file that they opened without write access.
+- Another program run by a signed-in user can no longer pose as the CarryFS
+  service.
+- When an unmount fails to save changes, the message no longer says that the
+  disk was removed.
+
+### Android
+
+- After a USB write fails, the app stops writing to that volume. Eject reports
+  the lost changes and releases the drive the second time.
+- The app refuses to use a card that was changed in a USB reader, instead of
+  writing the old card's data to it.
+- You can rename and delete a file after its newest hard link was removed.
+- An ejected drive stays ejected when Android recreates the app.
+
+### CarryFS Manager
+
+- The Erase question closes when the selected disk changes.
+- On macOS, Manager checks the disk again after the password prompt, stays
+  responsive during the prompt, and keeps listing disks when one of them fails
+  to answer.
+- Manager says which task is running when it ignores an action.
+
+### FreeBSD and NetBSD
+
+- On FreeBSD, repairing a device flushes the drive's cache.
+- The native NetBSD driver reports a full volume to the program that writes,
+  and keeps the data it could not write yet.
+- With the native NetBSD driver, hard links and renames on an almost full
+  volume leave enough space to delete files afterwards.
+
+## Downloads
+
+The installers fetch the packages for your system. These need manual steps:
+
+- `carryfs-0.2.1-android-arm64.apk` is the Android app. A development key signs
+  it, so uninstall the 0.2.0 app before you install this one.
+- `carryfs-manager-0.2.1-PLATFORM` archives hold CarryFS Manager. macOS blocks
+  the unsigned app on first launch; allow it in System Settings > Privacy &
+  Security. On Linux it works with disk image files only. Keep
+  `carryfs-manager` and `carryfs` in the same folder.
+- `carryfs-0.2.1-linux-module-src.tar.gz` is the source of the native Linux
+  driver, for kernels without a prebuilt module. A module loads only on the
+  kernel it was built for. Build it with `scripts/kernel-build.sh` from the
+  archive or `./install.sh --local --native` from a checkout.
+- `carryfs-0.2.1-netbsd10.2-x86_64-module.tar.gz` contains the native
+  NetBSD 10.2 amd64 driver and its mount helper. The driver requires
+  SSE4.2. See the [native NetBSD guide](https://github.com/carry-fs/carryfs/blob/v0.2.1/netbsd/README.md#mount).
 
 ## Compatibility
 
-- New volumes use disk format revision 2. CarryFS 0.1.0 cannot mount them.
-  Update CarryFS on every computer that shares a drive before formatting new
-  volumes or upgrading old ones.
-- CarryFS 0.2.0 reads volumes that 0.1.0 formatted, but mounts them only
-  read-only. To write to one, run `carryfs-fuse upgrade DEVICE` on Linux,
-  macOS, FreeBSD, or NetBSD, `carryfs-windows upgrade VOLUME` on Windows, or
-  `carryfs upgrade IMAGE` for an image. The upgrade writes one root record and
-  no file data. Afterwards CarryFS 0.1.0 cannot mount the volume. The Windows
-  service does not mount a 0.1.0 volume until it is upgraded.
-- `carryfs mkfs` no longer accepts `--attributes`. Every new image stores
-  permissions.
-- On Linux, `mkfs.carryfs` refuses a device that already holds data, such as
-  another file system. Add `-f` to erase it and format. CarryFS 0.1.0 erased
-  the device without asking, so scripts that format used devices need `-f`.
-  macOS `newfs_carryfs` still erases without asking, because Disk Utility's
-  Erase asks first.
+- The disk format is unchanged. CarryFS 0.2.0 and 0.2.1 read and write each
+  other's volumes, which use format revision 2.
+- On Windows, update CarryFS Manager together with CarryFS. Unless it runs as
+  administrator, Manager 0.2.0 cannot reach the 0.2.1 service to list, mount,
+  or unmount volumes. **Software Update** in Manager 0.2.0 updates only
+  CarryFS, so run the installer below and accept Manager when it asks.
+- CarryFS 0.1.0 cannot mount revision 2 volumes. CarryFS 0.2 mounts volumes
+  that 0.1.0 formatted only read-only. To write to one, run
+  `carryfs-fuse upgrade DEVICE` on Linux, macOS, FreeBSD, or NetBSD,
+  `carryfs-windows upgrade VOLUME` on Windows, or `carryfs upgrade IMAGE` for
+  an image. The Windows service does not mount a 0.1.0 volume until it is
+  upgraded.
 - The installers keep a 0.1 installation on 0.1 releases. Run the installer
-  with `--upgrade`, or `-Upgrade` on Windows, to move to 0.2.
-
-## Fixes
-
-- `carryfs get` keeps hard links to files with mode 000 linked on macOS, and
-  reports any link it had to copy instead.
-- Windows gives a hard-linked relative symlink the type of its target as seen
-  from the folder you opened it through.
-- `fsck --repair --output` refuses an existing output or report path before it
-  writes anything, so you can retry a refused rebuild with the same name.
-- Checking a volume over 1 TiB usually reads its metadata once instead of
-  several times.
+  with `--upgrade`, or `-Upgrade` on Windows, to move to 0.2. The
+  [0.2.0 release notes](https://github.com/carry-fs/carryfs/releases/tag/v0.2.0)
+  list what else changed.
 
 ## Requirements
 
@@ -117,7 +120,7 @@ reformatting the partition.
   that kernel.
 
 Install the framework for your platform first. Follow the
-[installation guide](https://github.com/carry-fs/carryfs/blob/v0.2.0/INSTALLATION.md)
+[installation guide](https://github.com/carry-fs/carryfs/blob/v0.2.1/INSTALLATION.md)
 for setup, exact-version installation, and uninstall instructions.
 
 Linux, macOS, FreeBSD, and NetBSD:
@@ -143,6 +146,6 @@ Anyone holding the drive can mount it as themselves. Copying a directory tree
 is not a complete system backup. Encryption, compression, snapshots,
 deduplication, and RAID are outside the current scope.
 
-See the [formatting guide](https://github.com/carry-fs/carryfs/blob/v0.2.0/FORMATTING.md)
+See the [formatting guide](https://github.com/carry-fs/carryfs/blob/v0.2.1/FORMATTING.md)
 before preparing a disk. Report problems with your operating system, CarryFS
 version, storage device, and the operation that failed.

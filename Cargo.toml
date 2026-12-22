@@ -12,7 +12,7 @@ exclude = ["fuzz", "manager"]
 
 # The product version: every crate, package, and tag shares it (VERSIONING.md).
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 
 [dependencies]
 carryfs-ondisk = { path = "ondisk", features = ["std"] }

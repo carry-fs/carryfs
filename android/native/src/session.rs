@@ -29,7 +29,7 @@ struct Mounted {
     volume: Volume<Partition>,
     files: HashMap<i64, Open>,
     recent_name: Option<LinkName>,
-    // Object IDs are positive. Give each hard-link name its own negative ID.
+    // Object IDs are positive. Names the inode does not lead back to get negative IDs.
     links: HashMap<i64, LinkName>,
     link_ids: BTreeMap<(ObjectId, Vec<u8>), i64>,
     next_link: i64,
@@ -255,11 +255,13 @@ impl Session {
         for child in children {
             if child.kind != ObjectKind::Symlink {
                 let (mut entry, links) = entry(&mut mounted.volume, child.object, &child.name)?;
+                // The inode's parent is only a hint, so it can't find this name again.
+                let elsewhere = entry.parent != parent.get() as i64;
                 entry.parent = parent.get() as i64;
                 let key = (parent, child.name.stored().to_vec());
                 if let Some(&id) = mounted.link_ids.get(&key) {
                     entry.id = id;
-                } else if links > 1 && child.kind == ObjectKind::File {
+                } else if (links > 1 || elsewhere) && child.kind == ObjectKind::File {
                     mounted.next_link -= 1;
                     let id = mounted.next_link;
                     mounted.link_ids.insert(key, id);
@@ -843,6 +845,28 @@ mod tests {
         // Reading back held-back bytes sends them.
         assert!(session.read(volume, file, 0, &mut [0; 65536]).is_err());
         assert!(session.sync(volume).is_err());
+    }
+
+    #[test]
+    fn a_file_stays_usable_after_its_newest_hard_link_is_removed() {
+        let (mut session, volume, disk) = mounted();
+        let root = ROOT.get() as i64;
+        let a = session.create(volume, root, "a", true).unwrap();
+        let b = session.create(volume, root, "b", true).unwrap();
+        let file = session.create(volume, a, "original", false).unwrap();
+        let core = session.volume(volume).unwrap();
+        let (link, parent) = (Name::parse("link").unwrap(), object(b).unwrap());
+        core.link(object(file).unwrap(), parent, link.clone())
+            .unwrap();
+        core.remove(parent, &link, RemoveKind::File).unwrap();
+        session.eject(7).unwrap();
+
+        let volume = session.mount(7, disk).unwrap()[0];
+        let id = session.list(volume, a).unwrap()[0].id;
+        assert_eq!(session.stat(volume, id).unwrap().parent, a);
+        session.rename(volume, id, "renamed").unwrap();
+        assert_eq!(session.delete(volume, id).unwrap(), a);
+        assert!(names(&mut session, volume, a).is_empty());
     }
 
     #[test]

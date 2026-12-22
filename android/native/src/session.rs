@@ -35,7 +35,9 @@ struct Mounted {
     next_link: i64,
     /// The writable range of a CarryFS 0.1.0 volume, mounted read-only until upgraded.
     legacy: Option<Partition>,
-    fault_reported: bool,
+    /// An eject failed because the volume faulted, so the next one discards
+    /// its unpublished changes.
+    loss_reported: bool,
 }
 
 #[derive(Clone)]
@@ -71,7 +73,7 @@ impl Mounted {
             link_ids: BTreeMap::new(),
             next_link: 0,
             legacy,
-            fault_reported: false,
+            loss_reported: false,
         })
     }
 }
@@ -147,7 +149,9 @@ impl Session {
         self.mount_warnings.remove(&drive).unwrap_or_default()
     }
 
-    /// Keep all volumes and handles registered until the drive is safe to remove.
+    /// Publish and release a drive. On an error everything stays mounted. A
+    /// faulted volume can never publish, so its error is returned once and
+    /// ejecting again discards its unpublished changes.
     pub fn eject(&mut self, drive: i64) -> Result<()> {
         let volumes = || {
             self.volumes
@@ -162,10 +166,10 @@ impl Session {
             .values_mut()
             .filter(|mounted| mounted.drive == drive)
         {
-            if !mounted.fault_reported
+            if !mounted.loss_reported
                 && let Err(error) = mounted.volume.sync()
             {
-                mounted.fault_reported = mounted.volume.is_faulted();
+                mounted.loss_reported = mounted.volume.is_faulted();
                 return Err(error);
             }
         }

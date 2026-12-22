@@ -131,7 +131,7 @@ object Drives {
         changed(context)
     }
 
-    /** Release the drive only after all its volumes publish successfully. */
+    /** Release the drive once [Native.eject] succeeds. */
     fun eject(context: Context, key: Long) = synchronized(lock(key)) {
         val drive = drives[key] ?: return@synchronized
         Native.eject(key)

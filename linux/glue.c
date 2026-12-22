@@ -898,7 +898,10 @@ void carryfs_folio_mark_uptodate(struct folio *folio)
 	folio_mark_uptodate(folio);
 }
 
-/* simple_write_end() from fs/libfs.c, which is not exported. */
+/*
+ * simple_write_end() from fs/libfs.c, which is not exported, except that a
+ * short copy into a folio that was never read is refused: the VFS retries it.
+ */
 int carryfs_write_end(const struct kiocb *iocb, struct address_space *mapping, loff_t pos,
 		      unsigned int len, unsigned int copied, struct folio *folio, void *fsdata)
 {
@@ -907,15 +910,15 @@ int carryfs_write_end(const struct kiocb *iocb, struct address_space *mapping, l
 
 	if (!folio_test_uptodate(folio)) {
 		if (copied < len) {
-			size_t from = offset_in_folio(folio, pos);
-
-			folio_zero_range(folio, from + copied, len - copied);
+			copied = 0;
+			goto out;
 		}
 		folio_mark_uptodate(folio);
 	}
 	if (last_pos > inode->i_size)
 		i_size_write(inode, last_pos);
 	folio_mark_dirty(folio);
+out:
 	folio_unlock(folio);
 	folio_put(folio);
 	return copied;

@@ -707,6 +707,32 @@ def data(volume, work):
     print("  data: content matches after remount")
 
 
+def faulting_write(volume):
+    """A write whose buffer faults part-way keeps the bytes it did not reach."""
+    root = volume.mount()
+    path = root / "kept"
+    path.write_bytes(b"A" * 65536)
+    os.sync()
+    Path("/proc/sys/vm/drop_caches").write_text("3")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, *[ctypes.c_int] * 3, ctypes.c_long]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.write.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+    page = mmap.PAGESIZE
+    buffer = libc.mmap(None, 2 * page, mmap.PROT_READ | mmap.PROT_WRITE,
+                       mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
+    ctypes.memset(buffer, ord("B"), page)
+    assert libc.munmap(buffer + page, page) == 0
+    fd = os.open(path, os.O_WRONLY)
+    written = max(libc.write(fd, buffer + page - 100, page), 0)
+    os.close(fd)
+    libc.munmap(buffer, page)
+    assert path.read_bytes() == b"B" * written + b"A" * (65536 - written)
+    volume.unmount()
+    print(f"  faulting write: {written} bytes written; {volume.check(scrub=True)}")
+
+
 def reclaim(volume):
     """Rewrites retire their old blocks; later commits reclaim them."""
     root = volume.mount()
@@ -987,6 +1013,8 @@ def checks(args, work):
     listings(Volume(args.cli, work, "listings", 512))
     print("data")
     data(Volume(args.cli, work, "data", 512), work)
+    print("faulting write")
+    faulting_write(Volume(args.cli, work, "faulting-write", 256))
     print("reclaim")
     reclaim(Volume(args.cli, work, "reclaim", 512))
     print("full write")

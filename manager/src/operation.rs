@@ -28,11 +28,12 @@ fn cli() -> Result<Command> {
 /// Windows a handle the elevated manager opened: the CLI receives it as
 /// standard input and reads `/dev/fd/0`.
 fn device_source(command: &mut Command, device: &crate::platform::Device) -> Result<()> {
-    command.stdin(crate::platform::device_file(device)?).args([
-        "--bytes",
-        &device.bytes.to_string(),
-        "/dev/fd/0",
-    ]);
+    let file = crate::platform::device_file(device)?;
+    // Recheck after authorization, as `platform::open_device` does.
+    crate::platform::details(device)?;
+    command
+        .stdin(file)
+        .args(["--bytes", &device.bytes.to_string(), "/dev/fd/0"]);
     Ok(())
 }
 

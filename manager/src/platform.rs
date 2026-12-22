@@ -582,6 +582,9 @@ fn erase_with_diskutil(fresh: &Device, name: &str) -> Result<String> {
 
 /// Let an unmounted CarryFS partition store permissions and the hidden flag.
 pub fn upgrade(device: &Device) -> Result<String> {
+    // Ask first: the device can change while the password dialog is open.
+    #[cfg(target_os = "macos")]
+    crate::privileged::unlock()?;
     let fresh = details(device)?;
     if fresh.protected() || fresh.whole || !fresh.carryfs() || fresh.mount.is_some() {
         return Err("Upgrading requires an unmounted external CarryFS partition.".into());

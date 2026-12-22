@@ -35,6 +35,8 @@ struct Mounted {
     next_link: i64,
     /// The writable range of a CarryFS 0.1.0 volume, mounted read-only until upgraded.
     legacy: Option<Partition>,
+    /// An eject reported that the volume faulted; the next one lets it go.
+    fault_reported: bool,
 }
 
 #[derive(Clone)]
@@ -70,6 +72,7 @@ impl Mounted {
             link_ids: BTreeMap::new(),
             next_link: 0,
             legacy,
+            fault_reported: false,
         })
     }
 }
@@ -146,6 +149,8 @@ impl Session {
     }
 
     /// Keep all volumes and handles registered until the drive is safe to remove.
+    /// A faulted volume fails one eject, to report its lost changes, and is
+    /// then released: nothing more can be saved.
     pub fn eject(&mut self, drive: i64) -> Result<()> {
         let volumes = || {
             self.volumes
@@ -160,7 +165,12 @@ impl Session {
             .values_mut()
             .filter(|mounted| mounted.drive == drive)
         {
-            mounted.volume.sync()?;
+            if !mounted.fault_reported
+                && let Err(error) = mounted.volume.sync()
+            {
+                mounted.fault_reported = mounted.volume.is_faulted();
+                return Err(error);
+            }
         }
         self.detach(drive);
         Ok(())
@@ -867,6 +877,28 @@ mod tests {
         session.rename(volume, id, "renamed").unwrap();
         assert_eq!(session.delete(volume, id).unwrap(), a);
         assert!(names(&mut session, volume, a).is_empty());
+    }
+
+    #[test]
+    fn a_faulted_drive_can_be_ejected_once_the_failure_was_reported() {
+        use crate::scsi::{Disk, fake::FakeUsb};
+        use std::sync::{Arc, Mutex};
+
+        let transport = FakeUsb::new(512, 300 * MIB);
+        let media = transport.media.clone();
+        let disk: SharedDisk = Arc::new(Mutex::new(Disk::open(transport).unwrap()));
+        format(&disk, 0, 300 * MIB);
+        let mut session = Session::default();
+        let volume = session.mount(7, disk.clone()).unwrap()[0];
+        session
+            .create(volume, ROOT.get() as i64, "pending", false)
+            .unwrap();
+        media.lock().unwrap().fail_flush = true;
+        assert_eq!(session.maintain().len(), 1);
+        assert!(session.eject(7).is_err());
+        session.eject(7).unwrap();
+        media.lock().unwrap().fail_flush = false;
+        assert_eq!(session.mount(7, disk).unwrap().len(), 1);
     }
 
     #[test]

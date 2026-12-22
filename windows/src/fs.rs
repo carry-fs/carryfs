@@ -586,32 +586,10 @@ impl<D: BlockDevice> CarryFs<D> {
         allocation: u64,
     ) -> Reply<FileInfo> {
         self.change(|s| {
-            let open = get(&s.open, context)?;
-            if allocation > 0 {
-                with_space(&mut s.volume, |v| {
-                    v.truncate_and_preallocate(&open.handle, 0, allocation)
-                })
-                .map_err(|e| status(&e))?;
-                s.reserved.insert(open.object);
-            } else {
-                with_space(&mut s.volume, |v| v.truncate(&open.handle, 0))
-                    .map_err(|e| status(&e))?;
-            }
-            let current = s
-                .volume
-                .handle_attributes(&open.handle)
-                .map_err(|e| status(&e))?;
-            let name = last_component(open.path.as_deref().unwrap_or_default());
-            let hidden =
-                file_attributes & FILE_ATTRIBUTE_HIDDEN != 0 || (!replace && current.hidden);
-            let read_only = file_attributes & FILE_ATTRIBUTE_READONLY != 0
-                || (!replace && !current.mode.owner_writable());
-            let change = attribute_change(&current, name, hidden, read_only);
-            if change != AttributeChange::default() {
-                s.volume
-                    .set_attributes(&open.handle, change)
-                    .map_err(|e| status(&e))?;
-            }
+            let lent = s.lend(context, Access::ReadWrite)?;
+            let done = s.overwrite_at(context, &lent, file_attributes, replace, allocation);
+            s.take_back(lent)?;
+            done?;
             s.publish_if_write_through(context)?;
             s.info(context)
         })
@@ -1306,6 +1284,42 @@ impl<D: BlockDevice> State<D> {
                 .ok_or(STATUS_TOO_MANY_OPENED_FILES),
             Err(e) => Err(open_status(&e)),
         }
+    }
+
+    fn overwrite_at(
+        &mut self,
+        context: u64,
+        lent: &Lent,
+        file_attributes: u32,
+        replace: bool,
+        allocation: u64,
+    ) -> Reply<()> {
+        let open = get(&self.open, context)?;
+        let handle = lent.handle(&self.open)?;
+        if allocation > 0 {
+            with_space(&mut self.volume, |v| {
+                v.truncate_and_preallocate(handle, 0, allocation)
+            })
+            .map_err(|e| status(&e))?;
+            self.reserved.insert(open.object);
+        } else {
+            with_space(&mut self.volume, |v| v.truncate(handle, 0)).map_err(|e| status(&e))?;
+        }
+        let current = self
+            .volume
+            .handle_attributes(handle)
+            .map_err(|e| status(&e))?;
+        let name = last_component(open.path.as_deref().unwrap_or_default());
+        let hidden = file_attributes & FILE_ATTRIBUTE_HIDDEN != 0 || (!replace && current.hidden);
+        let read_only = file_attributes & FILE_ATTRIBUTE_READONLY != 0
+            || (!replace && !current.mode.owner_writable());
+        let change = attribute_change(&current, name, hidden, read_only);
+        if change != AttributeChange::default() {
+            self.volume
+                .set_attributes(handle, change)
+                .map_err(|e| status(&e))?;
+        }
+        Ok(())
     }
 
     fn take_back(&mut self, lent: Lent) -> Reply<()> {
@@ -3581,6 +3595,26 @@ mod tests {
         let path = w("\\too-big");
         assert!(fs.create(&path, false, false, 0, 1 << 30).is_err());
         assert!(fs.open(&path, false, false).is_err());
+    }
+
+    #[test]
+    fn overwrite_works_through_a_read_only_open() {
+        let (_image, fs) = mount("overwrite-read-only-open");
+        let path = w("\\file");
+        let (file, _, _) = fs.create(&path, false, false, 0, 0).unwrap();
+        fs.write(file, 0, b"old", false, false).unwrap();
+        fs.cleanup(file, None, 0);
+        fs.close(file);
+        // CREATE_ALWAYS with GENERIC_READ: WinFsp truncates without write access.
+        let (reader, _, _) = fs.open(&path, false, false).unwrap();
+        let info = fs
+            .overwrite(reader, FILE_ATTRIBUTE_HIDDEN, true, 0)
+            .unwrap();
+        assert_eq!(info.file_size, 0);
+        assert_ne!(info.file_attributes & FILE_ATTRIBUTE_HIDDEN, 0);
+        fs.overwrite(reader, 0, true, 65_536).unwrap();
+        fs.cleanup(reader, None, 0);
+        fs.close(reader);
     }
 
     #[test]

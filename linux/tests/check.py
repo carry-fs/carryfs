@@ -167,6 +167,67 @@ def case_names(volume):
     print(f"  case names: {volume.check()}")
 
 
+def case_renames(volume):
+    """A rename that only changes the case changes the stored name, and one
+    onto another file spelled differently still replaces it."""
+    root = volume.mount()
+
+    def names(directory=root):
+        return sorted(os.listdir(directory))
+
+    (root / "a").write_text("a")
+    os.rename(root / "a", root / "A")
+    assert names() == ["A"] and (root / "a").read_text() == "a"
+    # Through a dentry cached under the wanted spelling, and with an open file.
+    volume.unmount()
+    root = volume.mount()
+    with open(root / "a") as held:
+        run("mv", root / "A", root / "a")
+        assert names() == ["a"] and held.read() == "a"
+    for held_open in (False, True):
+        (root / "b").write_text("b")
+        held = open(root / "a") if held_open else None
+        os.rename(root / "b", root / "A")
+        assert len(names()) == 1 and (root / "a").read_text() == "b"
+        if held:
+            assert os.fstat(held.fileno()).st_nlink == 0
+            held.close()
+        os.rename(root / "A", root / "a")
+    (root / "b").write_text("b")
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    assert renameat2(-100, bytes(root / "b"), -100, bytes(root / "A"), 1) == -1
+    assert ctypes.get_errno() == errno.EEXIST and names() == ["a", "b"]
+    os.link(root / "a", root / "c")
+    os.rename(root / "c", root / "A")
+    assert names() == ["a", "b", "c"], "one file's two names are left alone"
+    (root / "dir" / "sub").mkdir(parents=True)
+    run("mount", "-t", "tmpfs", "none", root / "dir" / "sub")
+    os.chdir(root / "dir")
+    os.rename(root / "dir", root / "DIR")
+    assert os.getcwd() == str(root / "DIR") and os.path.ismount(root / "dir" / "sub")
+    run("umount", root / "DIR" / "sub")
+    (root / "empty").mkdir()
+    os.rename(root / "empty", root / "DIR" / "SUB")
+    assert len(names(root / "DIR")) == 1 and not (root / "empty").exists()
+    os.chdir("/")
+    # A refused rename leaves the name reachable.
+    child = os.fork()
+    if child == 0:
+        os.setuid(65534)
+        try:
+            os.rename(root / "a", root / "A")
+        except PermissionError:
+            os._exit(0)
+        os._exit(1)
+    assert os.waitpid(child, 0)[1] == 0
+    assert (root / "a").read_text() == "b" and names() == ["DIR", "a", "b", "c"]
+    volume.unmount()
+    root = volume.mount()
+    assert names() == ["DIR", "a", "b", "c"]
+    volume.unmount()
+    print(f"  case renames: {volume.check()}")
+
+
 def listings(volume):
     """Listings kept on directory inodes follow every change while mounted,
     including a change between the calls of one listing."""
@@ -1058,6 +1119,8 @@ def checks(args, work):
     namespace(Volume(args.cli, work, "namespace", 1024), args.entries)
     print("case names")
     case_names(Volume(args.cli, work, "case-names", 512))
+    print("case renames")
+    case_renames(Volume(args.cli, work, "case-renames", 256))
     print("namespace times")
     namespace_times(Volume(args.cli, work, "namespace-times", 512))
     print("writeback times")

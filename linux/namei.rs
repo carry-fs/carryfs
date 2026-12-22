@@ -693,7 +693,7 @@ fn rename_entry(
         let source = read_entry(sb, state, &old_key)?.ok_or(ENOENT)?;
         let time = now();
         if old_key == new_key {
-            // A case-only rename updates the stored spelling in place.
+            require_headroom(state)?;
             let value = entry_value(source.target, source.kind, &stored)?;
             txn(state).put(disk, TreeKind::Catalog, &new_key, &value)?;
             return touch_parent(sb, state, disk, old_dir, 0, time);
@@ -702,6 +702,9 @@ fn rename_entry(
         if let Some(destination) = &destination {
             if flags & RENAME_NOREPLACE != 0 {
                 return Err(EEXIST);
+            }
+            if new_dentry.inode().is_none() {
+                return Err(crate::code(bindings::ESTALE));
             }
             match (source.kind == DIRECTORY, destination.kind == DIRECTORY) {
                 (true, false) => return Err(ENOTDIR),
@@ -765,14 +768,37 @@ pub(crate) fn remove_object(sb: *mut bindings::super_block, object: u64) -> Resu
     }
 }
 
+/// Whether `dir` stores an entry `name` finds under another spelling.
+pub(crate) fn respelled(dir: &Inode, name: &[u8]) -> Result<bool> {
+    let (stored, folded) = names::parse(name).map_err(errno)?;
+    let sb = dir.super_block().as_ptr();
+    let key = entry_key(dir.object(), &folded)?;
+    let state = volume::of(sb).lock();
+    let differs = Tree::catalog(sb, &state).get(&key, |value| {
+        Ok(value.get(12..) != Some(&stored[..]))
+    })?;
+    Ok(differs.unwrap_or(false))
+}
+
+#[no_mangle]
+unsafe extern "C" fn carryfs_respelled(
+    dir: *mut bindings::inode,
+    name: *const bindings::qstr,
+) -> bool {
+    // SAFETY: glue.c passes a locked directory and the name being looked up.
+    let (dir, name) = unsafe { (Inode::from_raw(dir), glue::qstr_bytes(name)) };
+    // The lookup that follows reports the error.
+    respelled(dir, name).unwrap_or(false)
+}
+
 pub(crate) unsafe extern "C" fn d_revalidate(
     dir: *mut bindings::inode,
-    _name: *const bindings::qstr,
+    name: *const bindings::qstr,
     dentry: *mut bindings::dentry,
     flags: u32,
 ) -> c_int {
     // SAFETY: The VFS passes a dentry and its parent's inode.
-    unsafe { glue::carryfs_revalidate_negative(dir, dentry, flags) }
+    unsafe { glue::carryfs_revalidate(dir, name, dentry, flags) }
 }
 
 pub(crate) static DIRECTORY_INODE_OPERATIONS: inode::Ops<bindings::inode_operations> =

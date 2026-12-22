@@ -307,8 +307,10 @@ files/s (FUSE: 13,300). At a fixed full clock both reach about 20,000.
   dentry of another spelling. Negative dentries remember the directory's
   iversion and are dropped for creation and rename targets, as in exfat.
 - **Case-only rename.** `rename("a", "A")` finds the source's own dentry
-  through `d_compare`, so the VFS makes it a no-op. exfat and ext4 casefold
-  behave the same.
+  through `d_compare`, and the VFS does nothing when both are one inode, as on
+  exfat and ext4 casefold. The first attempt therefore hides a target spelled
+  differently. If it was another file, `rename` returns `ESTALE` and the VFS
+  retries with `LOOKUP_REVAL`, which hides nothing.
 - **Inode locking.** `iget_locked` can wait on another thread's `I_NEW`
   inode. Lookups and listings therefore drop the volume lock before
   filling inodes.

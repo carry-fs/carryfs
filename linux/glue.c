@@ -750,15 +750,35 @@ void carryfs_inode_inc_iversion(struct inode *dir)
 }
 
 /*
- * Positive dentries stay valid. A negative one stays valid while its
- * directory is unchanged, so a later case-insensitive create is seen, and
- * never for creation, so the new name keeps the caller's spelling. Nothing
- * here sleeps, so RCU path walks keep their fast path.
+ * vfs_rename() does nothing when source and target are one inode, so a
+ * rename that only respells a name must find no target. The first attempt
+ * hides a target spelled differently; if it was another file, ->rename
+ * returns -ESTALE and the VFS retries with LOOKUP_REVAL, which hides nothing.
  */
-int carryfs_revalidate_negative(struct inode *dir, struct dentry *dentry, unsigned int flags)
+bool carryfs_may_hide_target(unsigned int flags)
 {
-	if (d_really_is_positive(dentry))
-		return 1;
+	return (flags & (LOOKUP_RENAME_TARGET | LOOKUP_REVAL)) == LOOKUP_RENAME_TARGET;
+}
+
+/*
+ * Positive dentries stay valid, except a rename's source that is also its
+ * target. A negative one stays valid while its directory is unchanged, so a
+ * later case-insensitive create is seen, and never for creation, so the new
+ * name keeps the caller's spelling. Only rename targets, which hold the
+ * directory locked, can sleep here, so RCU path walks keep their fast path.
+ */
+int carryfs_revalidate(struct inode *dir, const struct qstr *name, struct dentry *dentry,
+		       unsigned int flags)
+{
+	if (d_really_is_positive(dentry)) {
+		/* The lookup holds one reference, and a rename's source another. */
+		if (!carryfs_may_hide_target(flags) || d_count(dentry) < 2 ||
+		    d_mountpoint(dentry) || !carryfs_respelled(dir, name))
+			return 1;
+		/* Dropped first, d_invalidate() leaves mounts below it alone. */
+		d_drop(dentry);
+		return 0;
+	}
 	if (flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET))
 		return 0;
 	return inode_eq_iversion(dir, dentry->d_time);

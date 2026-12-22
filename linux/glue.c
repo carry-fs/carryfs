@@ -77,12 +77,24 @@ static int carryfs_get_tree(struct fs_context *fc)
 
 static int carryfs_reconfigure(struct fs_context *fc)
 {
+	struct carryfs_mount_options *opts = fc->fs_private;
+	struct super_block *sb = fc->root->d_sb;
+	struct inode *inode = d_inode(fc->root);
+	bool read_only = fc->sb_flags & SB_RDONLY;
+	int error;
+
 	if (fc->sb_flags & (SB_SYNCHRONOUS | SB_DIRSYNC))
 		return -EOPNOTSUPP;
-	/* Switching between read-only and read-write needs a remount. */
-	if ((fc->sb_flags ^ fc->root->d_sb->s_flags) & SB_RDONLY)
-		return -EBUSY;
-	return 0;
+	if (!uid_eq(opts->uid, inode->i_uid) || !gid_eq(opts->gid, inode->i_gid))
+		return invalf(fc, "carryfs: changing uid or gid needs a new mount");
+	if (read_only == sb_rdonly(sb))
+		return 0;
+	if (read_only) {
+		error = sync_filesystem(sb);
+		if (error)
+			return error;
+	}
+	return read_only ? carryfs_stop_commits(sb) : carryfs_resume_commits(sb);
 }
 
 static void carryfs_free_fc(struct fs_context *fc)
@@ -104,9 +116,14 @@ static int carryfs_init_fs_context(struct fs_context *fc)
 	opts = kzalloc(sizeof(*opts), GFP_KERNEL);
 	if (!opts)
 		return -ENOMEM;
-	/* Like vfat and exfat: the files belong to whoever mounts the volume. */
-	opts->uid = current_fsuid();
-	opts->gid = current_fsgid();
+	if (fc->purpose == FS_CONTEXT_FOR_RECONFIGURE) {
+		opts->uid = d_inode(fc->root)->i_uid;
+		opts->gid = d_inode(fc->root)->i_gid;
+	} else {
+		/* Like vfat and exfat: the files belong to whoever mounts the volume. */
+		opts->uid = current_fsuid();
+		opts->gid = current_fsgid();
+	}
 	fc->fs_private = opts;
 	fc->ops = &carryfs_context_ops;
 	return 0;
@@ -732,15 +749,35 @@ void carryfs_inode_inc_iversion(struct inode *dir)
 }
 
 /*
- * Positive dentries stay valid. A negative one stays valid while its
- * directory is unchanged, so a later case-insensitive create is seen, and
- * never for creation, so the new name keeps the caller's spelling. Nothing
- * here sleeps, so RCU path walks keep their fast path.
+ * vfs_rename() does nothing when source and target are one inode, so a
+ * rename that only respells a name must find no target. The first attempt
+ * hides a target spelled differently; if it was another file, ->rename
+ * returns -ESTALE and the VFS retries with LOOKUP_REVAL, which hides nothing.
  */
-int carryfs_revalidate_negative(struct inode *dir, struct dentry *dentry, unsigned int flags)
+bool carryfs_may_hide_target(unsigned int flags)
 {
-	if (d_really_is_positive(dentry))
-		return 1;
+	return (flags & (LOOKUP_RENAME_TARGET | LOOKUP_REVAL)) == LOOKUP_RENAME_TARGET;
+}
+
+/*
+ * Positive dentries stay valid, except a rename's source that is also its
+ * target. A negative one stays valid while its directory is unchanged, so a
+ * later case-insensitive create is seen, and never for creation, so the new
+ * name keeps the caller's spelling. Only rename targets, which hold the
+ * directory locked, can sleep here, so RCU path walks keep their fast path.
+ */
+int carryfs_revalidate(struct inode *dir, const struct qstr *name, struct dentry *dentry,
+		       unsigned int flags)
+{
+	if (d_really_is_positive(dentry)) {
+		/* The lookup holds one reference, and a rename's source another. */
+		if (!carryfs_may_hide_target(flags) || d_count(dentry) < 2 ||
+		    d_mountpoint(dentry) || !carryfs_respelled(dir, name))
+			return 1;
+		/* Dropped first, d_invalidate() leaves mounts below it alone. */
+		d_drop(dentry);
+		return 0;
+	}
 	if (flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET))
 		return 0;
 	return inode_eq_iversion(dir, dentry->d_time);
@@ -898,7 +935,10 @@ void carryfs_folio_mark_uptodate(struct folio *folio)
 	folio_mark_uptodate(folio);
 }
 
-/* simple_write_end() from fs/libfs.c, which is not exported. */
+/*
+ * simple_write_end() from fs/libfs.c, which is not exported, except that a
+ * short copy into a folio that was never read is refused: the VFS retries it.
+ */
 int carryfs_write_end(const struct kiocb *iocb, struct address_space *mapping, loff_t pos,
 		      unsigned int len, unsigned int copied, struct folio *folio, void *fsdata)
 {
@@ -907,15 +947,15 @@ int carryfs_write_end(const struct kiocb *iocb, struct address_space *mapping, l
 
 	if (!folio_test_uptodate(folio)) {
 		if (copied < len) {
-			size_t from = offset_in_folio(folio, pos);
-
-			folio_zero_range(folio, from + copied, len - copied);
+			copied = 0;
+			goto out;
 		}
 		folio_mark_uptodate(folio);
 	}
 	if (last_pos > inode->i_size)
 		i_size_write(inode, last_pos);
 	folio_mark_dirty(folio);
+out:
 	folio_unlock(folio);
 	folio_put(folio);
 	return copied;

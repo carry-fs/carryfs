@@ -555,8 +555,7 @@ impl<D: BlockDevice> Volume<D> {
         self.create_directory_with(parent, name, NewAttributes::default())
     }
 
-    /// Create a new empty directory under `parent`. On a volume that does
-    /// not store attributes, `new` is ignored.
+    /// Create a new empty directory under `parent`.
     pub fn create_directory_with(
         &mut self,
         parent: ObjectId,
@@ -668,7 +667,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Give file or symlink `object` another directory entry. An orphan, such
     /// as an unnamed temporary file, becomes linked again; a named object
-    /// gains an extra link, and the first one opts the volume into hard links.
+    /// gains an extra link.
     pub fn link(&mut self, object: ObjectId, parent: ObjectId, name: Name) -> Result<()> {
         let now = Timestamp::now()?;
         self.edit(|transaction| link_entry(transaction, object.0, parent.0, &name, now))?;

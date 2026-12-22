@@ -2246,6 +2246,7 @@ pub(crate) fn errno(error: &Error) -> Errno {
         Error::Io { .. }
         | Error::Corrupt(_)
         | Error::Corruption { .. }
+        | Error::DamagedData { .. }
         | Error::UnsupportedFormat => {
             eprintln!("carryfs: {error}");
             Errno::EIO

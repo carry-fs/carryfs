@@ -974,6 +974,53 @@ fn refresh_after_erase_shows_the_new_mounted_volume() {
 }
 
 #[test]
+fn another_card_in_the_same_reader_closes_the_erase_question() {
+    let disk = Device {
+        id: "disk8".into(),
+        parent: None,
+        name: "Reader".into(),
+        bytes: 1 << 30,
+        uuid: None,
+        filesystem: "FDisk_partition_scheme".into(),
+        mount: None,
+        whole: true,
+        internal: false,
+        kind: DeviceKind::Physical,
+    };
+    let volume = |name: &str| Device {
+        id: "disk8s1".into(),
+        parent: Some("disk8".into()),
+        name: name.into(),
+        whole: false,
+        ..disk.clone()
+    };
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.devices = vec![disk.clone(), volume("PHOTOS")];
+        s.device = Some(disk.clone());
+        s.ask(SheetKind::Erase);
+        let mounted = Device {
+            mount: Some("/Volumes/PHOTOS".into()),
+            ..volume("PHOTOS")
+        };
+        s.apply(Ok(Update::Devices(vec![disk.clone(), mounted])));
+    });
+    assert!(rt.state.sheet.is_some());
+    rt.update(|s, _| {
+        s.apply(Ok(Update::Devices(vec![disk.clone(), volume("WORK")])));
+    });
+    assert!(rt.state.sheet.is_none());
+    rt.update(|s, _| {
+        let larger = Device {
+            bytes: 2 << 30,
+            ..disk.clone()
+        };
+        s.apply(Ok(Update::Devices(vec![larger])));
+    });
+    assert!(rt.state.device.is_none());
+}
+
+#[test]
 fn first_aid_on_an_unopened_volume_keeps_its_results() {
     let fixture = Fixture::new();
     let browser = Browser::open(fixture.image()).unwrap();
@@ -1027,6 +1074,23 @@ fn checks_run_by_themselves_structure_first_then_file_data_once_quiet() {
         rt.state.background.is_none(),
         "Checked volumes aren't checked again"
     );
+}
+
+#[test]
+fn an_action_during_another_task_says_why_it_did_not_start() {
+    let mut rt = runtime();
+    rt.update(|s, tx| {
+        s.start("Discover disks", false, tx, |_| {
+            Ok(Update::Report("Done".into()))
+        });
+        s.open("/missing.img".into(), tx);
+    });
+    assert_eq!(
+        rt.state.status,
+        "Wait for “Discover disks” to finish, then try again."
+    );
+    finish(&mut rt);
+    assert_eq!(rt.state.status, "Done");
 }
 
 #[test]

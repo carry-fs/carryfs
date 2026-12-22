@@ -27,8 +27,8 @@ use crate::namei::{
 };
 use crate::ondisk::crc::{DataUnitCrc, UNIT_BYTES};
 use crate::ondisk::format::{
-    checksum_slot, compact_group, set_checksum_slot, TreeKind, BLOCK_BYTES, CHECKSUM_GROUP_BYTES,
-    MAINTENANCE_RESERVE, EXTENT_UNWRITTEN,
+    checksum_slot, compact_group, set_checksum_slot, TreeKind, ALLOCATION_GROUP_BLOCKS, BLOCK_BYTES,
+    CHECKSUM_GROUP_BYTES, MAINTENANCE_RESERVE, EXTENT_UNWRITTEN,
 };
 use crate::tree::{self, be_u64, le_u64, Tree};
 use crate::vfs::{Folio, Inode};
@@ -40,7 +40,7 @@ use crate::{commit, errno, reserve};
 const BATCH: usize = 64;
 const SECTORS_PER_BLOCK: u64 = (BLOCK_BYTES / 512) as u64;
 /// Free blocks a new reservation, or a write without one, must leave.
-pub(crate) const HEADROOM: u64 = MAINTENANCE_RESERVE + 8_192;
+pub(crate) const WRITE_HEADROOM: u64 = MAINTENANCE_RESERVE + 8_192;
 
 /// The extents of an object overlapping a logical block range, clipped to
 /// it: logical start, physical start, count, and whether unwritten. One
@@ -857,9 +857,6 @@ fn write_run(
     bio
 }
 
-/// Remove `object`'s extents within logical blocks `start..end`, keeping the
-/// parts outside and retiring the blocks inside except `reused` ones, which
-/// the caller maps again; the blocks removed.
 /// An extent: logical start, physical start, count, and whether unwritten.
 type ExtentRun = (u64, u64, u64, bool);
 
@@ -907,6 +904,9 @@ fn read_extents(
     Ok((floor, found))
 }
 
+/// Remove `object`'s extents within logical blocks `start..end`, keeping the
+/// parts outside and retiring the blocks inside except `reused` ones, which
+/// the caller maps again; the blocks removed.
 fn remove_extents(
     sb: *mut bindings::super_block,
     state: &mut State,
@@ -993,8 +993,6 @@ fn put_raw_extent(
     )
 }
 
-/// Map `count` blocks from `logical` to `physical`, extending the extent
-/// that ends just before when both runs continue it.
 /// Map `count` blocks from `physical` at `logical`, extending `before`, the
 /// catalog's last extent at or before `logical`, when they continue it.
 /// Returns the extent that maps them.
@@ -1476,6 +1474,24 @@ fn clear_checksums(
     Ok(())
 }
 
+/// Wait for enough space to map every hole of the units covering
+/// `offset..end`, or fail with ENOSPC.
+fn make_space_for_range(inode: &Inode, offset: u64, end: u64) -> Result {
+    let sb = inode.super_block().as_ptr();
+    let mut state = volume::of(sb).lock();
+    if state.faulted { return Err(EIO); }
+    let mut first = offset / UNIT_BYTES as u64 * UNIT_BLOCKS;
+    let last = end.div_ceil(UNIT_BYTES as u64) * UNIT_BLOCKS;
+    let mut wanted = 0;
+    while first < last {
+        let next = last.min(first + ALLOCATION_GROUP_BLOCKS);
+        wanted += next - first - mapped_blocks(sb, &state, inode.object(), first, next)?;
+        if wanted > state.root.blocks { return Err(ENOSPC); }
+        first = next;
+    }
+    reserve::make_space(sb, &mut state, wanted)
+}
+
 #[no_mangle]
 unsafe extern "C" fn carryfs_preallocate(raw: *mut bindings::inode, offset: u64, length: u64, keep_size: bool) -> c_int {
     // SAFETY: The C caller holds the referenced inode locked.
@@ -1483,6 +1499,7 @@ unsafe extern "C" fn carryfs_preallocate(raw: *mut bindings::inode, offset: u64,
     let result = (|| -> Result {
         let end = offset.checked_add(length).filter(|end| *end <= i64::MAX as u64).ok_or(EFBIG)?;
         let sb = inode.super_block().as_ptr();
+        make_space_for_range(inode, offset, end)?;
         for index in offset / UNIT_BYTES as u64..=(end - 1) / UNIT_BYTES as u64 {
             mutate(sb, |state, disk| {
                 let first = index * UNIT_BLOCKS;
@@ -1504,7 +1521,7 @@ unsafe extern "C" fn carryfs_preallocate(raw: *mut bindings::inode, offset: u64,
                     Ok(true)
                 })?;
                 let wanted = present.iter().filter(|present| !**present).count() as u64;
-                if reserve::available(state) < wanted + HEADROOM { return Err(ENOSPC); }
+                if reserve::available(state) < wanted + WRITE_HEADROOM { return Err(ENOSPC); }
                 let mut record = read_record(sb, state, inode.object())?;
                 let allocated = le_u64(&record, ALLOCATED) + wanted;
                 let mut index = 0;

@@ -110,7 +110,9 @@ class MainActivity : Activity() {
             getSystemService(StorageManager::class.java).registerStorageVolumeCallback(mainExecutor, callback)
             volumes = callback
         }
-        attached(intent)
+        // Android redelivers the intent on recreation and from Recents, when the drive may be ejected.
+        val redelivered = savedInstanceState != null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (!redelivered) attached(intent)
     }
 
     override fun onDestroy() {

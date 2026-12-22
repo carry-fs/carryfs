@@ -155,8 +155,8 @@ unsafe extern "C" fn carryfs_periodic_commit(sb: *mut super_block) {
 
 /// The workspace list of `root` (FORMAT.md section 6, "Protected metadata
 /// workspace").
-fn read_slots(sb: *mut super_block, root: &Root) -> Result<KVec<u64>> {
-    let mut slots = KVec::with_capacity(CAPACITY, GFP_KERNEL)?;
+fn read_slots(sb: *mut super_block, root: &Root) -> Result<KVVec<u64>> {
+    let mut slots = KVVec::with_capacity(CAPACITY, GFP_KERNEL)?;
     let bank = Block::read(sb, root.workspace.block)?;
     let view = format::decode_page(
         bank.data(),
@@ -411,7 +411,7 @@ fn publish(sb: *mut super_block, state: &mut State, mut txn: Txn) -> Result {
     added.extend_from_slice(&txn.superseded, GFP_KERNEL)?;
     added.extend_from_slice(&refill, GFP_KERNEL)?;
     heapsort(&mut added);
-    let mut successor = KVec::with_capacity(CAPACITY + MAX_PAGES, GFP_KERNEL)?;
+    let mut successor = KVVec::with_capacity(CAPACITY + MAX_PAGES, GFP_KERNEL)?;
     let mut next = 0;
     // `release` holds the last slots.
     for block in &state.slots[order.len()..usable] {

@@ -170,6 +170,67 @@ def case_names(volume):
     print(f"  case names: {volume.check()}")
 
 
+def case_renames(volume):
+    """A rename that only changes the case changes the stored name, and one
+    onto another file spelled differently still replaces it."""
+    root = volume.mount()
+
+    def names(directory=root):
+        return sorted(os.listdir(directory))
+
+    (root / "a").write_text("a")
+    os.rename(root / "a", root / "A")
+    assert names() == ["A"] and (root / "a").read_text() == "a"
+    # Through a dentry cached under the wanted spelling, and with an open file.
+    volume.unmount()
+    root = volume.mount()
+    with open(root / "a") as held:
+        run("mv", root / "A", root / "a")
+        assert names() == ["a"] and held.read() == "a"
+    for held_open in (False, True):
+        (root / "b").write_text("b")
+        held = open(root / "a") if held_open else None
+        os.rename(root / "b", root / "A")
+        assert len(names()) == 1 and (root / "a").read_text() == "b"
+        if held:
+            assert os.fstat(held.fileno()).st_nlink == 0
+            held.close()
+        os.rename(root / "A", root / "a")
+    (root / "b").write_text("b")
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    assert renameat2(-100, bytes(root / "b"), -100, bytes(root / "A"), 1) == -1
+    assert ctypes.get_errno() == errno.EEXIST and names() == ["a", "b"]
+    os.link(root / "a", root / "c")
+    os.rename(root / "c", root / "A")
+    assert names() == ["a", "b", "c"], "one file's two names are left alone"
+    (root / "dir" / "sub").mkdir(parents=True)
+    run("mount", "-t", "tmpfs", "none", root / "dir" / "sub")
+    os.chdir(root / "dir")
+    os.rename(root / "dir", root / "DIR")
+    assert os.getcwd() == str(root / "DIR") and os.path.ismount(root / "dir" / "sub")
+    run("umount", root / "DIR" / "sub")
+    (root / "empty").mkdir()
+    os.rename(root / "empty", root / "DIR" / "SUB")
+    assert len(names(root / "DIR")) == 1 and not (root / "empty").exists()
+    os.chdir("/")
+    # A refused rename leaves the name reachable.
+    child = os.fork()
+    if child == 0:
+        os.setuid(65534)
+        try:
+            os.rename(root / "a", root / "A")
+        except PermissionError:
+            os._exit(0)
+        os._exit(1)
+    assert os.waitpid(child, 0)[1] == 0
+    assert (root / "a").read_text() == "b" and names() == ["DIR", "a", "b", "c"]
+    volume.unmount()
+    root = volume.mount()
+    assert names() == ["DIR", "a", "b", "c"]
+    volume.unmount()
+    print(f"  case renames: {volume.check()}")
+
+
 def listings(volume):
     """Listings kept on directory inodes follow every change while mounted,
     including a change between the calls of one listing."""
@@ -373,11 +434,43 @@ def unsupported_mount_options(volume):
     finally:
         detach(loop)
     volume.mount()
-    for option in ("sync", "dirsync"):
-        result = subprocess.run(["mount", "-i", "-o", f"remount,{option}", volume.point], capture_output=True)
-        assert result.returncode != 0, f"unsupported {option} remount succeeded"
+    for option in ("sync", "dirsync", "uid=1234", "gid=1234"):
+        assert remount(volume, option) != 0, f"unsupported {option} remount succeeded"
     volume.unmount()
     print(f"  unsupported mount options: {volume.check()}")
+
+
+def remount(volume, options):
+    return subprocess.run(["mount", "-i", "-o", f"remount,{options}", volume.point], capture_output=True).returncode
+
+
+def read_only_remount(volume):
+    """`remount,ro` commits everything and then writes nothing."""
+    root = volume.mount()
+    (root / "before").write_bytes(b"x" * 100_000)
+    with open(root / "open", "wb"):
+        assert remount(volume, "ro") != 0, "remounted read-only under a writer"
+    assert remount(volume, "ro") == 0
+    try:
+        (root / "refused").touch()
+        raise AssertionError("created a file on a read-only mount")
+    except OSError as error:
+        assert error.errno == errno.EROFS, error
+    copy = Volume.__new__(Volume)
+    copy.cli, copy.image = volume.cli, volume.image.with_suffix(".copy")
+    run("cp", "--sparse=always", volume.image, copy.image)
+    print(f"  read-only remount: {copy.check(scrub=True)}")
+    image = hashlib.sha256(volume.image.read_bytes()).digest()
+    time.sleep(6)
+    assert hashlib.sha256(volume.image.read_bytes()).digest() == image, "written while read-only"
+    assert remount(volume, "rw") == 0
+    (root / "after").write_bytes(b"y")
+    volume.unmount()
+    root = volume.mount("ro")
+    assert (root / "after").read_bytes() == b"y"
+    assert remount(volume, "rw") != 0, "a read-only mount became writable"
+    volume.unmount()
+    print(f"  writable again: {volume.check()}")
 
 
 def corrupt_records(volume):
@@ -710,6 +803,32 @@ def data(volume, work):
     print("  data: content matches after remount")
 
 
+def faulting_write(volume):
+    """A write whose buffer faults part-way keeps the bytes it did not reach."""
+    root = volume.mount()
+    path = root / "kept"
+    path.write_bytes(b"A" * 65536)
+    os.sync()
+    Path("/proc/sys/vm/drop_caches").write_text("3")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, *[ctypes.c_int] * 3, ctypes.c_long]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.write.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+    page = mmap.PAGESIZE
+    buffer = libc.mmap(None, 2 * page, mmap.PROT_READ | mmap.PROT_WRITE,
+                       mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
+    ctypes.memset(buffer, ord("B"), page)
+    assert libc.munmap(buffer + page, page) == 0
+    fd = os.open(path, os.O_WRONLY)
+    written = max(libc.write(fd, buffer + page - 100, page), 0)
+    os.close(fd)
+    libc.munmap(buffer, page)
+    assert path.read_bytes() == b"B" * written + b"A" * (65536 - written)
+    volume.unmount()
+    print(f"  faulting write: {written} bytes written; {volume.check(scrub=True)}")
+
+
 def reclaim(volume):
     """Rewrites retire their old blocks; later commits reclaim them."""
     root = volume.mount()
@@ -751,6 +870,41 @@ def fill(path, chunk):
                 return
     finally:
         os.close(fd)
+
+
+def full_metadata(volume):
+    """A volume filled to ENOSPC refuses links, but still removes files, and
+    a preallocation that cannot fit takes no space."""
+    root = volume.mount()
+    before = os.statvfs(root).f_bfree
+    with open(root / "huge", "wb") as f:
+        try:
+            os.posix_fallocate(f.fileno(), 0, 1 << 40)
+            raise AssertionError("1 TiB fit")
+        except OSError as error:
+            assert error.errno == errno.ENOSPC, error
+        assert os.fstat(f.fileno()).st_blocks == 0
+    os.sync()
+    assert before - os.statvfs(root).f_bfree < 64
+    names = [root / f"file-{index}" for index in range(4)]
+    for path in names:
+        path.write_bytes(bytes(65536))
+    for chunk in (1 << 20, 4096):
+        fill(root / f"fill-{chunk}", chunk)
+    links = 0
+    try:
+        while links < 200_000:
+            os.link(names[links % 4], root / f"{links:07d}-{'x' * 199}")
+            links += 1
+        raise AssertionError("links never ran out of space")
+    except OSError as error:
+        assert error.errno == errno.ENOSPC, error
+    os.unlink(names[0])
+    os.truncate(root / f"fill-{1 << 20}", 0)
+    os.sync()
+    (root / "after").write_bytes(b"writable")
+    volume.unmount()
+    print(f"  full metadata: {links} links, then removals; {volume.check()}")
 
 
 def full_write(volume):
@@ -968,6 +1122,8 @@ def checks(args, work):
     namespace(Volume(args.cli, work, "namespace", 1024), args.entries)
     print("case names")
     case_names(Volume(args.cli, work, "case-names", 512))
+    print("case renames")
+    case_renames(Volume(args.cli, work, "case-renames", 256))
     print("namespace times")
     namespace_times(Volume(args.cli, work, "namespace-times", 512))
     print("writeback times")
@@ -980,6 +1136,8 @@ def checks(args, work):
     corrupt_records(Volume(args.cli, work, "corrupt-records", 256))
     print("unsupported mount options")
     unsupported_mount_options(Volume(args.cli, work, "unsupported-options", 256))
+    print("read-only remount")
+    read_only_remount(Volume(args.cli, work, "read-only-remount", 256))
     print("direct append")
     direct_append(Volume(args.cli, work, "direct-append", 512))
     print("large folios")
@@ -990,10 +1148,14 @@ def checks(args, work):
     listings(Volume(args.cli, work, "listings", 512))
     print("data")
     data(Volume(args.cli, work, "data", 512), work)
+    print("faulting write")
+    faulting_write(Volume(args.cli, work, "faulting-write", 256))
     print("reclaim")
     reclaim(Volume(args.cli, work, "reclaim", 512))
     print("full write")
     full_write(Volume(args.cli, work, "full-write", 512))
+    print("full metadata")
+    full_metadata(Volume(args.cli, work, "full-metadata", 256))
     print("punch race")
     punch_race(Volume(args.cli, work, "punch-race", 256))
     print("orphan")

@@ -36,9 +36,9 @@ use windows_sys::Win32::{
     },
     Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
     Storage::FileSystem::{
-        DeleteVolumeMountPointW, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW,
-        FindNextVolumeW, FindVolumeClose, GetLogicalDrives, GetVolumeInformationW,
-        GetVolumePathNamesForVolumeNameW, SetVolumeMountPointW,
+        DeleteVolumeMountPointW, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_WRITE_DATA, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetLogicalDrives,
+        GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, SetVolumeMountPointW,
     },
     System::{
         IO::DeviceIoControl,
@@ -762,8 +762,10 @@ fn devices(
 /// Send one request to the CarryFS service and return the lines after `ok`.
 fn service(request: &str) -> Result<Vec<String>> {
     let mut pipe = None;
+    // The service denies GENERIC_WRITE, which includes creating pipe instances.
+    let access = FILE_GENERIC_READ | FILE_WRITE_DATA;
     for _ in 0..40 {
-        match OpenOptions::new().read(true).write(true).open(PIPE) {
+        match OpenOptions::new().access_mode(access).open(PIPE) {
             Ok(file) => {
                 pipe = Some(file);
                 break;

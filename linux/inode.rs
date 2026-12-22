@@ -342,10 +342,19 @@ unsafe fn change_attributes(
 pub(crate) unsafe extern "C" fn lookup(
     dir: *mut bindings::inode,
     dentry: *mut bindings::dentry,
-    _flags: u32,
+    flags: u32,
 ) -> *mut bindings::dentry {
     // SAFETY: The VFS holds `dir` locked and `dentry` referenced.
     let (dir_ref, dentry_ref) = unsafe { (Inode::from_raw(dir), Dentry::from_raw(dentry)) };
+    // SAFETY: It only tests flags.
+    if unsafe { glue::carryfs_may_hide_target(flags) } {
+        match crate::namei::respelled(dir_ref, dentry_ref.name()) {
+            // Left unhashed, so no other lookup sees the name as missing.
+            Ok(true) => return ptr::null_mut(),
+            Ok(false) => {}
+            Err(error) => return error.to_ptr(),
+        }
+    }
     match lookup_inode(dir_ref, dentry_ref) {
         Ok(inode) => {
             if inode.is_null() {

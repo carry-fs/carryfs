@@ -253,7 +253,15 @@ pub fn discover() -> Result<Vec<Device>> {
     #[cfg(target_os = "macos")]
     {
         let devices = parse_inventory(&diskutil(&["list", "-plist"])?)?;
-        devices.iter().map(details).collect()
+        Ok(devices
+            .into_iter()
+            .map(|device| {
+                details(&device).unwrap_or_else(|error| {
+                    eprintln!("CarryFS Manager: {}: {error}", device.id);
+                    device
+                })
+            })
+            .collect())
     }
     #[cfg(windows)]
     return windows::discover();
@@ -582,6 +590,8 @@ fn erase_with_diskutil(fresh: &Device, name: &str) -> Result<String> {
 
 /// Let an unmounted CarryFS partition store permissions and the hidden flag.
 pub fn upgrade(device: &Device) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    crate::privileged::unlock()?;
     let fresh = details(device)?;
     if fresh.protected() || fresh.whole || !fresh.carryfs() || fresh.mount.is_some() {
         return Err("Upgrading requires an unmounted external CarryFS partition.".into());

@@ -159,6 +159,8 @@ int	carryfs_rust_read_done(struct carryfs_mount *, void *, int);
 int	carryfs_rust_write(struct carryfs_mount *, uint64_t, uint64_t, size_t,
 	    const void *, uint64_t, const struct carryfs_time *,
 	    const struct carryfs_time *, uint64_t *);
+int	carryfs_rust_check_space(struct carryfs_mount *, uint64_t, uint64_t,
+	    uint64_t);
 int	carryfs_rust_truncate(struct carryfs_mount *, uint64_t, uint64_t,
 	    uint64_t *);
 int	carryfs_rust_create(struct carryfs_mount *, uint64_t, const char *,
@@ -1824,6 +1826,10 @@ carryfs_write(void *v)
 	oldoff = uio->uio_offset;
 	resid = uio->uio_resid;
 	end = uio->uio_offset + uio->uio_resid;
+	error = carryfs_rust_check_space(VTOCM(vp), node->cn_object, oldoff,
+	    end);
+	if (error != 0)
+		return error;
 	size = vp->v_size;
 	/* Whole units past the old end hold nothing to read in. */
 	preallocoff = round_page(roundup(MAX(size, oldoff), unit));

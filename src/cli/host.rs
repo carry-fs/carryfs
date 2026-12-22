@@ -3,13 +3,14 @@
 
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
-use std::fs::{File, OpenOptions, Permissions};
+use std::fs::{File, FileTimes, OpenOptions, Permissions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path};
 use std::rc::Rc;
+use std::time::SystemTime;
 
 use carryfs_core::{Attributes, Error, ExtractionSink, Name, ObjectKind, Result};
 
@@ -81,10 +82,13 @@ unsafe extern "C" {
 #[cfg(target_os = "macos")]
 pub(super) const UF_HIDDEN: u32 = 0x8000;
 
-type StoredAttributes = (u32, bool);
+type StoredAttributes = (u32, bool, SystemTime);
 
-/// Give an extracted object its stored mode, and on macOS its hidden flag.
-fn restore(file: &File, (mode, hidden): StoredAttributes) -> Result<()> {
+/// Give an extracted object its stored mode and modification time, and on
+/// macOS its hidden flag.
+fn restore(file: &File, (mode, hidden, modified): StoredAttributes) -> Result<()> {
+    file.set_times(FileTimes::new().set_modified(modified))
+        .map_err(|e| io_error("restore extracted times", e))?;
     file.set_permissions(Permissions::from_mode(mode))
         .map_err(|e| io_error("restore extracted mode", e))?;
     #[cfg(target_os = "macos")]
@@ -202,8 +206,8 @@ pub(super) fn data_range(
 pub(super) struct Sink {
     parent: Rc<File>,
     name: CString,
-    // Root followed by the currently visited ancestors, each with the mode
-    // to restore once its entries exist. Completed branches are dropped when
+    // Root followed by the currently visited ancestors, each with the
+    // attributes to restore once its entries exist. Completed branches are dropped when
     // traversal returns to a shallower path.
     directories: Vec<(Rc<File>, Option<StoredAttributes>)>,
     link_parents: Vec<(Rc<File>, StoredAttributes)>,
@@ -428,8 +432,8 @@ impl Sink {
         })
     }
 
-    /// Restore the modes of the directories still open. A directory gets its
-    /// mode after its entries, so a read-only one can still be filled.
+    /// Restore the attributes of the directories still open. A directory gets
+    /// them after its entries, which change its time and need it writable.
     pub(super) fn finish(mut self) -> Result<()> {
         self.held.clear();
         self.leave(0)
@@ -459,8 +463,13 @@ impl Sink {
     }
 
     fn stored(&self, attributes: &Attributes) -> Option<StoredAttributes> {
-        (attributes.kind != ObjectKind::Symlink)
-            .then(|| (u32::from(attributes.mode.bits()), attributes.hidden))
+        (attributes.kind != ObjectKind::Symlink).then(|| {
+            (
+                u32::from(attributes.mode.bits()),
+                attributes.hidden,
+                attributes.modification.into(),
+            )
+        })
     }
 
     fn entry(&mut self, path: &[Name]) -> Result<(&Rc<File>, CString)> {
@@ -530,6 +539,29 @@ impl ExtractionSink for Sink {
         if unsafe { symlinkat(target.as_ptr(), parent.as_raw_fd(), name.as_ptr()) } != 0 {
             return Err(io_error(
                 "create extraction symlink",
+                io::Error::last_os_error(),
+            ));
+        }
+        let time = |nanos| libc::timespec {
+            tv_sec: attributes.modification.seconds() as _,
+            tv_nsec: nanos,
+        };
+        let times = [
+            time(libc::UTIME_OMIT),
+            time(attributes.modification.nanos() as _),
+        ];
+        // SAFETY: the directory, the name, and both times are live for the call.
+        if unsafe {
+            libc::utimensat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io_error(
+                "restore extracted times",
                 io::Error::last_os_error(),
             ));
         }

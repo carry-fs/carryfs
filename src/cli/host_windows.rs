@@ -5,12 +5,13 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, c_void};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, FileTimes, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use carryfs_core::{Attributes, Error, ExtractionSink, Name, Result, windows_symlink_target};
 
@@ -137,6 +138,7 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const FILE_TRAVERSE: u32 = 0x20;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 const FILE_SHARE_ALL: u32 = 1 | 2 | 4;
 const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
@@ -411,9 +413,9 @@ fn path_text(path: &[Name]) -> String {
 pub(super) struct Sink {
     parent: File,
     name: Vec<u16>,
-    /// The root followed by the currently visited ancestors. Windows applies
-    /// no read-only flag to directories, so each is complete once created.
-    directories: Vec<File>,
+    /// The root followed by the currently visited ancestors, each with the
+    /// modification time to restore once its entries exist.
+    directories: Vec<(File, SystemTime)>,
     /// Created objects with names still to link, by path. Each is linked
     /// through its own handle, so a later name reaches only the object
     /// extraction wrote.
@@ -523,6 +525,7 @@ impl Sink {
     /// Close held objects, then fail if any symlink could not be created.
     pub(super) fn finish(mut self) -> super::Result<()> {
         self.held.clear();
+        self.leave(0)?;
         if self.skipped != 0 {
             return Err(format!(
                 "{} symlinks were not created; everything else was extracted",
@@ -533,12 +536,22 @@ impl Sink {
         Ok(())
     }
 
+    fn leave(&mut self, depth: usize) -> Result<()> {
+        while self.directories.len() > depth {
+            if let Some((directory, modified)) = self.directories.pop() {
+                restore_time(&directory, modified)?;
+            }
+        }
+        Ok(())
+    }
+
     fn entry(&mut self, path: &[Name]) -> Result<(&File, Vec<u16>)> {
-        self.directories.truncate(path.len());
+        self.leave(path.len())?;
         match path.last() {
             Some(name) => Ok((
                 self.directories
                     .last()
+                    .map(|(directory, _)| directory)
                     .ok_or(Error::InvalidInput("extraction parent was not created"))?,
                 alias(name)?,
             )),
@@ -569,6 +582,11 @@ impl Sink {
     }
 }
 
+fn restore_time(file: &File, modified: SystemTime) -> Result<()> {
+    file.set_times(FileTimes::new().set_modified(modified))
+        .map_err(|e| io_error("restore extracted times", e))
+}
+
 fn hidden(attributes: &Attributes) -> u32 {
     if attributes.hidden {
         FILE_ATTRIBUTE_HIDDEN
@@ -583,13 +601,14 @@ impl ExtractionSink for Sink {
         let directory = open_at(
             parent,
             &name,
-            FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+            FILE_TRAVERSE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
             hidden(attributes),
             FILE_CREATE,
             FILE_DIRECTORY_FILE,
         )
         .map_err(|e| io_error("create extraction directory", e))?;
-        self.directories.push(directory);
+        self.directories
+            .push((directory, attributes.modification.into()));
         Ok(())
     }
 
@@ -683,6 +702,7 @@ impl ExtractionSink for Sink {
             }
             return Err(io_error("create extraction symlink", error));
         }
+        restore_time(&link, attributes.modification.into())?;
         if hold {
             self.hold(path, link, attributes);
         }

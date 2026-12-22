@@ -259,11 +259,25 @@ impl State {
                 self.status = "Disks refreshed".into();
                 if let Some(selected) = &self.device {
                     // Take the fresh record: an erase or mount changes format and mount point.
-                    match devices
-                        .iter()
-                        .find(|d| d.id == selected.id && d.uuid == selected.uuid)
-                    {
-                        Some(fresh) => self.device = Some(fresh.clone()),
+                    // A card reader keeps its disk's ID, and whole disks may report no UUID.
+                    let replaced = Self::disk_ignoring_mounts(&self.devices, &selected.id)
+                        != Self::disk_ignoring_mounts(&devices, &selected.id);
+                    match devices.iter().find(|d| {
+                        d.id == selected.id && d.uuid == selected.uuid && d.bytes == selected.bytes
+                    }) {
+                        Some(fresh) => {
+                            self.device = Some(fresh.clone());
+                            if replaced
+                                && self.sheet.as_ref().is_some_and(|s| {
+                                    s.kind == SheetKind::Erase && s.phase == Phase::Ask
+                                })
+                            {
+                                self.sheet = None;
+                                self.error = true;
+                                self.status =
+                                    "The disk changed. Check it, then choose Erase again.".into();
+                            }
+                        }
                         None => {
                             self.stop_background();
                             self.device = None;
@@ -353,6 +367,12 @@ impl State {
         self.damaged = None;
         self.selected = None;
     }
+    fn refuse_if_busy(&mut self) -> bool {
+        if self.pending.is_some() {
+            self.status = format!("Wait for “{}” to finish, then try again.", self.task);
+        }
+        self.pending.is_some()
+    }
     fn start(
         &mut self,
         name: &str,
@@ -360,7 +380,7 @@ impl State {
         tx: &mut Tx,
         job: impl FnOnce(Arc<operation::Control>) -> platform::Result<Update> + Send + 'static,
     ) {
-        if self.pending.is_some() {
+        if self.refuse_if_busy() {
             return;
         }
         // Discovery and installs leave the volume alone; other tasks may need it.
@@ -472,6 +492,16 @@ impl State {
         self.check(Check::Data, tx);
         true
     }
+    fn disk_ignoring_mounts(devices: &[Device], id: &str) -> Vec<Device> {
+        devices
+            .iter()
+            .filter(|d| d.id == id || d.parent.as_deref() == Some(id))
+            .map(|d| Device {
+                mount: None,
+                ..d.clone()
+            })
+            .collect()
+    }
     /// Open `kind`'s sheet at its question.
     fn ask(&mut self, kind: SheetKind) {
         if kind == SheetKind::Erase {
@@ -499,7 +529,7 @@ impl State {
         tx: &mut Tx,
         job: impl FnOnce(Arc<operation::Control>) -> platform::Result<Update> + Send + 'static,
     ) {
-        if self.pending.is_some() {
+        if self.refuse_if_busy() {
             return;
         }
         if let Some(sheet) = &mut self.sheet {
@@ -508,7 +538,7 @@ impl State {
         self.start(name, cancellable, tx, job);
     }
     fn open(&mut self, path: PathBuf, tx: &mut Tx) {
-        if self.pending.is_some() {
+        if self.refuse_if_busy() {
             return;
         }
         let requested_target = path.display().to_string();
@@ -520,7 +550,7 @@ impl State {
         self.target = requested_target;
     }
     fn select_device(&mut self, device: Device, tx: &mut Tx) {
-        if self.pending.is_some() {
+        if self.refuse_if_busy() {
             return;
         }
         let requested_target = format!("{} · {}", device.name, device.id);
@@ -644,6 +674,9 @@ impl State {
         });
     }
     fn erase(&mut self, tx: &mut Tx) {
+        if self.refuse_if_busy() {
+            return;
+        }
         let Some(device) = self.device.clone() else {
             return;
         };
@@ -682,6 +715,9 @@ impl State {
     }
     #[cfg(not(windows))]
     fn unlock(&mut self, tx: &mut Tx) {
+        if self.refuse_if_busy() {
+            return;
+        }
         if unlocked() {
             #[cfg(target_os = "macos")]
             privileged::lock();
@@ -707,6 +743,9 @@ impl State {
         });
     }
     fn device_action(&mut self, action: DeviceAction, tx: &mut Tx) {
+        if self.refuse_if_busy() {
+            return;
+        }
         if let Some(device) = self.device.clone() {
             self.browser = None;
             self.damaged = None;

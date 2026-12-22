@@ -33,7 +33,7 @@ pub(crate) struct State {
     /// The open transaction of a writable mount.
     pub(crate) txn: Option<Txn>,
     /// The committed workspace list of a writable mount.
-    pub(crate) slots: KVec<u64>,
+    pub(crate) slots: KVVec<u64>,
     /// Set after a failed publication or an edit that stopped part-way;
     /// FORMAT.md section 3 allows no further mutation until remount.
     pub(crate) faulted: bool,
@@ -225,7 +225,7 @@ fn mount(sb: *mut super_block, bytes: u64, sector: u32, writable: bool) -> Resul
             state: Mutex::new(State {
                 root,
                 txn: None,
-                slots: KVec::new(),
+                slots: KVVec::new(),
                 faulted: false,
                 hint: 0,
                 reclaim_pending: true,
@@ -294,8 +294,9 @@ fn sync(sb: *mut super_block) -> Result {
         return Ok(());
     }
     let mut state = volume.lock();
-    crate::write::flush(sb, &mut state)?;
-    commit::commit(sb, &mut state)
+    let flushed = crate::write::flush(sb, &mut state);
+    let committed = commit::commit(sb, &mut state);
+    committed.and(flushed)
 }
 
 /// `VFS_SYNC`: publish the open transaction.

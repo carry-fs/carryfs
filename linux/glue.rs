@@ -107,8 +107,10 @@ unsafe extern "C" {
     pub(crate) fn carryfs_inode_query_iversion(inode: *mut inode) -> u64;
     pub(crate) fn carryfs_inode_eq_iversion(inode: *mut inode, version: u64) -> bool;
     pub(crate) fn carryfs_inode_inc_iversion(dir: *mut inode);
-    pub(crate) fn carryfs_revalidate_negative(
+    pub(crate) fn carryfs_may_hide_target(flags: u32) -> bool;
+    pub(crate) fn carryfs_revalidate(
         dir: *mut inode,
+        name: *const kernel::bindings::qstr,
         dentry: *mut dentry,
         flags: u32,
     ) -> c_int;

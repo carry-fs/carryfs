@@ -36,6 +36,9 @@ metadata, incomplete mappings, and data ranges that failed their checksum.
 Export leaves unreadable ranges unwritten in partial files. Treat them as
 missing data, not as zeros.
 
+Export restores modification times, permission bits, and on macOS and Windows
+the hidden attribute.
+
 Export skips damaged catalog branches and keeps going through the valid ones.
 Files that lost their directory entries go to `lost+found`, named by their
 object IDs. If the source already has a `lost+found`, export uses

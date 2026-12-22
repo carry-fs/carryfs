@@ -23,6 +23,13 @@ pub enum Error {
         /// Invariant that failed validation.
         reason: &'static str,
     },
+    /// File data failed verification. Metadata is intact, so the volume stays usable.
+    DamagedData {
+        /// First block of the damaged data unit.
+        block: u64,
+        /// Check that failed.
+        reason: &'static str,
+    },
     /// A checksummed record requires an unsupported format or feature.
     UnsupportedFormat,
     /// The device was opened without write access.
@@ -95,6 +102,9 @@ impl fmt::Display for Error {
             Self::Corrupt(reason) => write!(f, "corrupt CarryFS metadata: {reason}"),
             Self::Corruption { block, reason } => {
                 write!(f, "corrupt CarryFS metadata at block {block}: {reason}")
+            }
+            Self::DamagedData { block, reason } => {
+                write!(f, "damaged file data at block {block}: {reason}")
             }
             Self::UnsupportedFormat => f.write_str("unsupported CarryFS format or feature"),
             Self::ReadOnly => f.write_str("device is read-only"),

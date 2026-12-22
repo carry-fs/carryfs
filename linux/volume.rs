@@ -43,8 +43,9 @@ pub(crate) struct State {
     pub(crate) root: Root,
     /// The open transaction of a writable mount.
     pub(crate) txn: Option<Txn>,
-    /// The committed workspace list of a writable mount.
-    pub(crate) slots: KVec<u64>,
+    /// The committed workspace list of a writable mount. About 100 KiB, too
+    /// large to need contiguous memory at every commit.
+    pub(crate) slots: KVVec<u64>,
     /// Set after a failed publication or an edit that stopped part-way;
     /// FORMAT.md section 3 allows no further mutation until remount.
     pub(crate) faulted: bool,
@@ -459,6 +460,33 @@ unsafe extern "C" fn carryfs_stop_timer(sb: *mut bindings::super_block) {
     }
 }
 
+/// Remount read-only: glue.c has synced the volume, and the VFS admits no
+/// writers meanwhile.
+#[no_mangle]
+unsafe extern "C" fn carryfs_stop_commits(sb: *mut bindings::super_block) -> c_int {
+    let timer = core::mem::take(&mut of(sb).lock().timer);
+    // SAFETY: `take` made this the only stop; the lock is not held, since
+    // the timer's work takes it.
+    unsafe { glue::carryfs_timer_stop(timer as *mut c_void) };
+    0
+}
+
+#[no_mangle]
+unsafe extern "C" fn carryfs_resume_commits(sb: *mut bindings::super_block) -> c_int {
+    let volume = of(sb);
+    let needs_new_mount = !volume.writable || volume.faulted();
+    if needs_new_mount {
+        return EBUSY.to_errno();
+    }
+    // SAFETY: `kill_sb` stops the timer before the volume goes away.
+    let timer = unsafe { glue::carryfs_timer_start(sb) };
+    if timer.is_null() {
+        return ENOMEM.to_errno();
+    }
+    volume.lock().timer = timer as usize;
+    0
+}
+
 /// The mount's background work for glue.c, or null if it has none.
 #[no_mangle]
 unsafe extern "C" fn carryfs_volume_background(sb: *mut bindings::super_block) -> *mut c_void {
@@ -582,7 +610,7 @@ unsafe fn fill_super(sb: *mut bindings::super_block, uid: u32, gid: u32, silent:
             state <- new_mutex!(State {
                 root,
                 txn: None,
-                slots: KVec::new(),
+                slots: KVVec::new(),
                 faulted: false,
                 hint: 0,
                 timer: 0,

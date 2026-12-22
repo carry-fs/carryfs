@@ -189,6 +189,13 @@ fn parse(name: &[u8]) -> Result<(KVec<u8>, KVec<u8>)> {
     Ok((stored, folded))
 }
 
+fn require_removal_reserve(state: &State) -> Result {
+    if state.free_blocks() < HEADROOM {
+        return Err(ENOSPC);
+    }
+    Ok(())
+}
+
 /// Add `delta` children to directory `dir` and stamp its times.
 fn touch_parent(sb: *mut super_block, state: &mut State, disk: &Disk, dir: u64, delta: i64, time: Time) -> Result {
     let mut record = read_record(sb, state, dir)?;
@@ -263,9 +270,7 @@ unsafe extern "C" fn carryfs_rust_create(
             if read_entry(sb, state, &key)?.is_some() {
                 return Err(EEXIST);
             }
-            if state.free_blocks() < HEADROOM {
-                return Err(ENOSPC);
-            }
+            require_removal_reserve(state)?;
             let object = txn(state).next_object;
             if object >= MAX_ID - 1 {
                 return Err(ENOSPC);
@@ -318,6 +323,7 @@ unsafe extern "C" fn carryfs_rust_link(
             if read_entry(sb, state, &key)?.is_some() {
                 return Err(EEXIST);
             }
+            require_removal_reserve(state)?;
             // An unnamed file gets its first entry; a named one another.
             let relinked = record[1] & ORPHAN != 0;
             let links = extra_links(&record);
@@ -448,6 +454,7 @@ unsafe extern "C" fn carryfs_rust_rename(
             if source.kind == DIRECTORY && from != to && holds(sb, state, source.target, to)? {
                 return Err(EINVAL);
             }
+            require_removal_reserve(state)?;
             let mut moved = read_record(sb, state, source.target)?;
             set_u64(&mut moved, PARENT, to);
             set_time(&mut moved, CHANGED, time);

@@ -17,7 +17,10 @@ use std::{
     },
     path::Path,
     process::Command,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,15 +28,21 @@ pub const FLAG: &str = "--privileged-helper";
 const ADAPTER: &str = "/Library/Filesystems/carryfs.fs/Contents/Resources/mount_carryfs";
 
 static HELPER: Mutex<Option<UnixStream>> = Mutex::new(None);
+static UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+fn set_helper(helper: &mut Option<UnixStream>, stream: Option<UnixStream>) {
+    UNLOCKED.store(stream.is_some(), Ordering::Relaxed);
+    *helper = stream;
+}
 
 pub fn unlocked() -> bool {
-    HELPER.lock().is_ok_and(|helper| helper.is_some())
+    UNLOCKED.load(Ordering::Relaxed)
 }
 
 /// Stop the helper; the next disk operation asks for approval again.
 pub fn lock() {
     if let Ok(mut helper) = HELPER.lock() {
-        *helper = None;
+        set_helper(&mut helper, None);
     }
 }
 
@@ -59,7 +68,7 @@ pub fn unlock() -> Result<()> {
         .and_then(|listener| start(&listener, &socket));
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir(&directory);
-    *helper = Some(result?);
+    set_helper(&mut helper, Some(result?));
     Ok(())
 }
 
@@ -158,7 +167,7 @@ fn request(message: Value) -> Result<(Value, Option<OwnedFd>)> {
         Ok((reply, fd))
     })();
     if result.is_err() && stream.peer_addr().is_err() {
-        *helper = None;
+        set_helper(&mut helper, None);
     }
     result
 }

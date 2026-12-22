@@ -29,12 +29,13 @@ struct Mounted {
     volume: Volume<Partition>,
     files: HashMap<i64, Open>,
     recent_name: Option<LinkName>,
-    // Object IDs are positive. Give each hard-link name its own negative ID.
+    // Object IDs are positive. Names the inode does not lead back to get negative IDs.
     links: HashMap<i64, LinkName>,
     link_ids: BTreeMap<(ObjectId, Vec<u8>), i64>,
     next_link: i64,
     /// The writable range of a CarryFS 0.1.0 volume, mounted read-only until upgraded.
     legacy: Option<Partition>,
+    fault_reported: bool,
 }
 
 #[derive(Clone)]
@@ -70,6 +71,7 @@ impl Mounted {
             link_ids: BTreeMap::new(),
             next_link: 0,
             legacy,
+            fault_reported: false,
         })
     }
 }
@@ -160,7 +162,12 @@ impl Session {
             .values_mut()
             .filter(|mounted| mounted.drive == drive)
         {
-            mounted.volume.sync()?;
+            if !mounted.fault_reported
+                && let Err(error) = mounted.volume.sync()
+            {
+                mounted.fault_reported = mounted.volume.is_faulted();
+                return Err(error);
+            }
         }
         self.detach(drive);
         Ok(())
@@ -255,11 +262,13 @@ impl Session {
         for child in children {
             if child.kind != ObjectKind::Symlink {
                 let (mut entry, links) = entry(&mut mounted.volume, child.object, &child.name)?;
+                // The inode's parent is only a hint, so it can't find this name again.
+                let elsewhere = entry.parent != parent.get() as i64;
                 entry.parent = parent.get() as i64;
                 let key = (parent, child.name.stored().to_vec());
                 if let Some(&id) = mounted.link_ids.get(&key) {
                     entry.id = id;
-                } else if links > 1 && child.kind == ObjectKind::File {
+                } else if (links > 1 || elsewhere) && child.kind == ObjectKind::File {
                     mounted.next_link -= 1;
                     let id = mounted.next_link;
                     mounted.link_ids.insert(key, id);
@@ -820,6 +829,72 @@ mod tests {
         session.detach(7);
         media.lock().unwrap().fail_flush = false;
         assert_eq!(session.mount(7, disk).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_write_is_not_forgotten() {
+        use crate::scsi::{Disk, fake::FakeUsb};
+        use std::sync::{Arc, Mutex};
+
+        let transport = FakeUsb::new(512, 300 * MIB);
+        let media = transport.media.clone();
+        let disk: SharedDisk = Arc::new(Mutex::new(Disk::open(transport).unwrap()));
+        format(&disk, 0, 300 * MIB);
+        let mut session = Session::default();
+        let volume = session.mount(7, disk).unwrap()[0];
+        let id = session
+            .create(volume, ROOT.get() as i64, "data", false)
+            .unwrap();
+        session.sync(volume).unwrap();
+        let file = session.open(volume, id, true, false).unwrap();
+        session.write(volume, file, 0, &[7; 65536]).unwrap();
+        media.lock().unwrap().fail_writes = 1;
+        assert!(session.read(volume, file, 0, &mut [0; 65536]).is_err());
+        assert!(session.sync(volume).is_err());
+    }
+
+    #[test]
+    fn a_file_stays_usable_after_its_newest_hard_link_is_removed() {
+        let (mut session, volume, disk) = mounted();
+        let root = ROOT.get() as i64;
+        let a = session.create(volume, root, "a", true).unwrap();
+        let b = session.create(volume, root, "b", true).unwrap();
+        let file = session.create(volume, a, "original", false).unwrap();
+        let core = session.volume(volume).unwrap();
+        let (link, parent) = (Name::parse("link").unwrap(), object(b).unwrap());
+        core.link(object(file).unwrap(), parent, link.clone())
+            .unwrap();
+        core.remove(parent, &link, RemoveKind::File).unwrap();
+        session.eject(7).unwrap();
+
+        let volume = session.mount(7, disk).unwrap()[0];
+        let id = session.list(volume, a).unwrap()[0].id;
+        assert_eq!(session.stat(volume, id).unwrap().parent, a);
+        session.rename(volume, id, "renamed").unwrap();
+        assert_eq!(session.delete(volume, id).unwrap(), a);
+        assert!(names(&mut session, volume, a).is_empty());
+    }
+
+    #[test]
+    fn a_faulted_drive_can_be_ejected_once_the_failure_was_reported() {
+        use crate::scsi::{Disk, fake::FakeUsb};
+        use std::sync::{Arc, Mutex};
+
+        let transport = FakeUsb::new(512, 300 * MIB);
+        let media = transport.media.clone();
+        let disk: SharedDisk = Arc::new(Mutex::new(Disk::open(transport).unwrap()));
+        format(&disk, 0, 300 * MIB);
+        let mut session = Session::default();
+        let volume = session.mount(7, disk.clone()).unwrap()[0];
+        session
+            .create(volume, ROOT.get() as i64, "pending", false)
+            .unwrap();
+        media.lock().unwrap().fail_flush = true;
+        assert_eq!(session.maintain().len(), 1);
+        assert!(session.eject(7).is_err());
+        session.eject(7).unwrap();
+        media.lock().unwrap().fail_flush = false;
+        assert_eq!(session.mount(7, disk).unwrap().len(), 1);
     }
 
     #[test]

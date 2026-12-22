@@ -35,6 +35,7 @@ const OUT_PIECE: usize = 16 << 10;
 const NOT_READY: u8 = 0x2;
 const ILLEGAL_REQUEST: u8 = 0x5;
 const UNIT_ATTENTION: u8 = 0x6;
+const MEDIUM_CHANGED: u8 = 0x28;
 
 pub enum Data<'a> {
     None,
@@ -108,6 +109,15 @@ pub struct Disk<P> {
     blocks: u64,
     write_protected: bool,
     max_read: usize,
+    medium: Medium,
+}
+
+#[derive(PartialEq, Eq)]
+enum Medium {
+    /// The disk may still report the medium it starts with as new.
+    Starting,
+    Present,
+    Replaced,
 }
 
 impl<T: Transport> Disk<Bot<T>> {
@@ -137,6 +147,7 @@ impl<P: Protocol> Disk<P> {
             blocks: 0,
             write_protected: false,
             max_read: MAX_READ,
+            medium: Medium::Starting,
         };
         let mut inquiry = [0; 36];
         disk.run(&[0x12, 0, 0, 0, 36, 0], Data::In(&mut inquiry))?;
@@ -150,6 +161,7 @@ impl<P: Protocol> Disk<P> {
         disk.read_capacity()?;
         // Some devices reject MODE SENSE; they are treated as writable.
         disk.write_protected = disk.mode_sense_write_protect().unwrap_or(false);
+        disk.medium = Medium::Present;
         Ok(disk)
     }
 
@@ -334,8 +346,8 @@ impl<P: Protocol> Disk<P> {
         Ok(got >= 3 && header[2] & 0x80 != 0)
     }
 
-    /// Run a command, retrying the unit attentions a device reports after
-    /// reset or medium change.
+    /// Run a command, retrying the unit attentions a device reports after a
+    /// reset.
     fn run(&mut self, cdb: &[u8], data: Data<'_>) -> Result<usize, Failure> {
         let mut batch = [(cdb, data)];
         Ok(self.run_batch(&mut batch)?[0])
@@ -346,7 +358,15 @@ impl<P: Protocol> Disk<P> {
     fn run_batch(&mut self, batch: &mut [(&[u8], Data<'_>)]) -> Result<Vec<usize>, Failure> {
         let mut attempts = 0;
         loop {
+            if self.medium == Medium::Replaced {
+                return Err(io::Error::other("the card in the USB reader was changed").into());
+            }
             match self.protocol.commands(batch) {
+                Err(Failure::Sense {
+                    key: UNIT_ATTENTION,
+                    asc: MEDIUM_CHANGED,
+                    ..
+                }) if self.medium == Medium::Present => self.medium = Medium::Replaced,
                 Err(Failure::Sense {
                     key: UNIT_ATTENTION,
                     ..
@@ -493,6 +513,9 @@ pub(crate) mod fake {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    const MEDIUM_ERROR: u8 = 0x3;
+    const WRITE_ERROR: u8 = 0x0c;
+
     enum Phase {
         Command,
         DataIn(Vec<u8>, [u8; 13]),
@@ -514,8 +537,10 @@ pub(crate) mod fake {
         /// The current WCE flag, if the device reports the caching mode page.
         pub write_cache_enabled: Option<bool>,
         pub fail_flush: bool,
+        pub fail_writes: usize,
         /// Commands left to fail with UNIT ATTENTION.
         pub attentions: usize,
+        pub attention_asc: u8,
         /// Data-out transfers larger than this fail with ENOMEM, as usbfs does under memory pressure.
         pub max_out: usize,
     }
@@ -539,7 +564,9 @@ pub(crate) mod fake {
                     rejects_flush: false,
                     write_cache_enabled: None,
                     fail_flush: false,
+                    fail_writes: 0,
                     attentions: 1,
+                    attention_asc: MEDIUM_CHANGED,
                     max_out: usize::MAX,
                 })),
                 block_bytes,
@@ -568,7 +595,7 @@ pub(crate) mod fake {
                 media.attentions -= 1;
                 self.sense = [0; 18];
                 self.sense[2] = UNIT_ATTENTION;
-                self.sense[12] = 0x28;
+                self.sense[12] = media.attention_asc;
                 let csw = Self::csw(tag, len, 1);
                 return if len == 0 {
                     Phase::Status(csw)
@@ -626,6 +653,13 @@ pub(crate) mod fake {
                         }
                     }
                     data_in(data)
+                }
+                0x2a | 0x8a if media.fail_writes > 0 => {
+                    media.fail_writes -= 1;
+                    self.sense = [0; 18];
+                    self.sense[2] = MEDIUM_ERROR;
+                    self.sense[12] = WRITE_ERROR;
+                    Phase::Stalled(Self::csw(tag, len, 1))
                 }
                 0x2a | 0x8a => {
                     media.writes += 1;
@@ -783,10 +817,26 @@ mod tests {
         let usb = FakeUsb::new(4096, 16 << 20);
         let media = usb.media.clone();
         let mut disk = Disk::open(usb).unwrap();
-        media.lock().unwrap().attentions = 2;
+        {
+            let mut media = media.lock().unwrap();
+            media.attentions = 2;
+            media.attention_asc = 0x29;
+        }
         let mut page = vec![1; 4096];
         disk.read_at(0, &mut page).unwrap();
         assert_eq!(page, vec![0; 4096]);
+    }
+
+    #[test]
+    fn a_changed_medium_is_never_written() {
+        let usb = FakeUsb::new(4096, 16 << 20);
+        let media = usb.media.clone();
+        let mut disk = Disk::open(usb).unwrap();
+        media.lock().unwrap().attentions = 1;
+        assert!(disk.write_at(0, &[1; 4096]).is_err());
+        assert!(disk.write_at(0, &[1; 4096]).is_err());
+        assert!(disk.flush().is_err());
+        assert!(media.lock().unwrap().sectors.is_empty());
     }
 
     #[test]

@@ -128,9 +128,9 @@ layout!(
     UM_FILE_CONTEXT_IS_USER_CONTEXT2,
     65536
 );
-/// Ask `CanDelete` only for directories and read-only files. Files never report
-/// the read-only attribute, so a writable mount skips a round trip per delete;
-/// a read-only mount keeps asking, because `CanDelete` is where it refuses.
+/// Ask `CanDelete` only for directories and read-only files. A writable
+/// mount skips a round trip for every other delete; a read-only mount keeps
+/// asking, because `CanDelete` is where it refuses.
 const POST_DISPOSITION_WHEN_NECESSARY_ONLY: u32 = 1 << 30;
 layout!(
     "FLAG.PostDispositionWhenNecessaryOnly",

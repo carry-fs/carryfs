@@ -18,7 +18,10 @@ struct writeback_control;
 int carryfs_fill_super(struct super_block *sb, u32 uid, u32 gid, int silent);
 void carryfs_free_volume(void *volume);
 void carryfs_stop_timer(struct super_block *sb);
+int carryfs_stop_commits(struct super_block *sb);
+int carryfs_resume_commits(struct super_block *sb);
 void carryfs_periodic_commit(struct super_block *sb);
+bool carryfs_respelled(struct inode *dir, const struct qstr *name);
 struct inode *carryfs_iget(struct super_block *sb, u64 ino, umode_t type, const void *known);
 int carryfs_reserve_folio(struct inode *inode, u64 index);
 void carryfs_read_done(void *batch, int status);
@@ -67,7 +70,9 @@ void carryfs_prime_dentry(struct dentry *parent, const char *name, int len, u64 
 u64 carryfs_inode_query_iversion(struct inode *inode);
 bool carryfs_inode_eq_iversion(struct inode *inode, u64 version);
 void carryfs_inode_inc_iversion(struct inode *dir);
-int carryfs_revalidate_negative(struct inode *dir, struct dentry *dentry, unsigned int flags);
+bool carryfs_may_hide_target(unsigned int flags);
+int carryfs_revalidate(struct inode *dir, const struct qstr *name, struct dentry *dentry,
+		       unsigned int flags);
 bool carryfs_dir_emit_dots(struct file *file, struct dir_context *ctx);
 struct bio *carryfs_bio_alloc_read(struct super_block *sb, u64 sector, unsigned int pages);
 struct inode *carryfs_folio_inode(struct folio *folio);

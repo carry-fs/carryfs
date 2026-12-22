@@ -169,6 +169,53 @@ struct Range {
     count: u64,
 }
 
+#[derive(Default)]
+struct AllocatedBitmaps {
+    groups: BTreeMap<u64, Vec<u8>>,
+    blocks: u64,
+}
+
+impl AllocatedBitmaps {
+    fn contains(&self, block: u64) -> bool {
+        self.groups
+            .get(&(block / GROUP))
+            .is_some_and(|bitmap| bit(bitmap, block))
+    }
+
+    fn insert(&mut self, block: u64) -> bool {
+        let bitmap = self
+            .groups
+            .entry(block / GROUP)
+            .or_insert_with(|| vec![0; BITMAP]);
+        let new = !bit(bitmap, block);
+        set(bitmap, block, true);
+        self.blocks += u64::from(new);
+        new
+    }
+
+    fn remove(&mut self, start: u64, count: u64) {
+        let end = start + count;
+        for group in start / GROUP..end.div_ceil(GROUP) {
+            let Some(bitmap) = self.groups.get_mut(&group) else {
+                continue;
+            };
+            for block in start.max(group * GROUP)..end.min((group + 1) * GROUP) {
+                self.blocks -= u64::from(bit(bitmap, block));
+                set(bitmap, block, false);
+            }
+            if bitmap.iter().all(|byte| *byte == 0) {
+                self.groups.remove(&group);
+            }
+        }
+    }
+
+    fn highest_in(&self, group: u64) -> Option<u64> {
+        let bitmap = self.groups.get(&group)?;
+        let index = bitmap.iter().rposition(|byte| *byte != 0)?;
+        Some(group * GROUP + index as u64 * 8 + u64::from(bitmap[index].ilog2()))
+    }
+}
+
 struct Job {
     key: Vec<u8>,
     owner: u64,
@@ -188,10 +235,10 @@ pub(crate) struct Transaction<'a, D> {
     retired_data: Vec<Range>,
     next_job: u64,
     next_object: u64,
-    allocated: BTreeSet<u64>,
-    // Blocks `allocate_data` handed out, in order, so undoing one operation
+    allocated: AllocatedBitmaps,
+    // Runs `allocate_data` handed out, in order, so undoing one operation
     // releases exactly the blocks it took.
-    allocation_log: Vec<u64>,
+    allocation_log: Vec<(u64, u64)>,
     workspace: Vec<u64>,
     refill: BTreeSet<u64>,
     release: BTreeSet<u64>,
@@ -223,8 +270,8 @@ pub(crate) struct Pending {
     retired_data: Vec<Range>,
     next_job: u64,
     next_object: u64,
-    allocated: BTreeSet<u64>,
-    allocation_log: Vec<u64>,
+    allocated: AllocatedBitmaps,
+    allocation_log: Vec<(u64, u64)>,
     workspace: Vec<u64>,
     refill: BTreeSet<u64>,
     release: BTreeSet<u64>,
@@ -237,8 +284,8 @@ pub(crate) struct Pending {
 
 impl Pending {
     /// Data blocks the batch has allocated, which `space` reports as used.
-    pub(crate) fn allocated_blocks(&self) -> usize {
-        self.allocated.len()
+    pub(crate) fn allocated_blocks(&self) -> u64 {
+        self.allocated.blocks
     }
 
     /// Run a read-only operation against the batch's catalog, so it sees edits
@@ -354,7 +401,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             retired_data: Vec::new(),
             next_job: base.next_job,
             next_object: base.next_object,
-            allocated: BTreeSet::new(),
+            allocated: AllocatedBitmaps::default(),
             allocation_log: Vec::new(),
             workspace,
             refill: BTreeSet::new(),
@@ -452,8 +499,8 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         self.next_object = undo.next_object;
         self.jobs.truncate(undo.jobs);
         self.retired_data.truncate(undo.retired_data);
-        for block in self.allocation_log.drain(undo.allocations..) {
-            self.allocated.remove(&block);
+        for (start, count) in self.allocation_log.drain(undo.allocations..) {
+            self.allocated.remove(start, count);
         }
     }
 
@@ -475,17 +522,8 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             .unwrap_or(0);
         // A put copies one path and may split every page on it and add a root.
         let per_put = 2 * (height + 2);
-        // Distinct allocation groups, one bitmap put each. Jumping to the next
-        // group keeps this per-operation check from walking every block.
-        let mut groups = 0;
-        let mut from = 0;
-        while let Some(&block) = self.allocated.range(from..).next() {
-            groups += 1;
-            match (block / GROUP + 1).checked_mul(GROUP) {
-                Some(next) => from = next,
-                None => break,
-            }
-        }
+        // One bitmap put each.
+        let groups = self.allocated.groups.len();
         let puts = self.jobs.len() + self.retired_data.len() + self.updates.len() + groups;
         let destinations = self.forest.drafts() + puts * per_put;
         // Retired pages rejoin the workspace and count as free at `seal`: the
@@ -493,15 +531,15 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         // what is already retired.
         let retired_now = self.forest.retired.len();
         let retired = retired_now + puts * (height + 1);
-        let allocated = self.allocated.len();
+        let allocated = self.allocated.blocks;
         let base = self.forest.base;
         let free = base
             .free_blocks
             .saturating_add(retired_now as u64)
-            .saturating_sub((destinations + allocated) as u64);
+            .saturating_sub(destinations as u64 + allocated);
         let raw = base
             .free_blocks
-            .saturating_sub((self.workspace.len() + allocated) as u64);
+            .saturating_sub(self.workspace.len() as u64 + allocated);
         destinations <= MAX_DRAFTS_IN_BATCH
             && destinations <= usable
             && self.workspace.len() >= destinations + MAX_PAGES
@@ -529,7 +567,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         let retired: u64 = self.retired_data.iter().map(|range| range.count).sum();
         RESERVE
             - retired
-                .min(self.allocated.len() as u64)
+                .min(self.allocated.blocks)
                 .min(MAX_BATCH_DATA as u64)
     }
 
@@ -537,8 +575,16 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
     /// near the last allocation in group `hint`, and return ascending runs. `seal`
     /// sets their bitmap bits and charges them against the foreground reserve.
     pub(crate) fn allocate_data(&mut self, count: u64, hint: u64) -> Result<Vec<(u64, u64)>> {
+        let raw = self
+            .forest
+            .base
+            .free_blocks
+            .saturating_sub(self.workspace.len() as u64 + self.allocated.blocks);
+        if count > raw {
+            return Err(Error::NoSpace);
+        }
         let groups = self.forest.base.blocks.div_ceil(GROUP);
-        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let first_new_run = self.allocation_log.len();
         let mut needed = count;
         // Without per-group free-space summaries, even full groups require a
         // bitmap lookup and word scan.
@@ -550,12 +596,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             let bitmap = self.bitmap(group)?;
             let first = group * GROUP;
             let end = (first + GROUP).min(self.forest.base.blocks);
-            // The allocation set is already saved and restored with the batch.
-            let next = self
-                .allocated
-                .range(first..end)
-                .next_back()
-                .map_or(first, |b| b + 1);
+            let next = self.allocated.highest_in(group).map_or(first, |b| b + 1);
             let next = if next == end { first } else { next };
             for (from, to) in [(next, end), (first, next)] {
                 for word in (from - first) / 64..(to - first).div_ceil(64) {
@@ -581,11 +622,10 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
                         if !self.allocated.insert(block) {
                             continue;
                         }
-                        self.allocation_log.push(block);
                         needed -= 1;
-                        match runs.last_mut() {
+                        match self.allocation_log[first_new_run..].last_mut() {
                             Some((start, run)) if *start + *run == block => *run += 1,
-                            _ => runs.push((block, 1)),
+                            _ => self.allocation_log.push((block, 1)),
                         }
                     }
                     if needed == 0 {
@@ -597,6 +637,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         if needed != 0 {
             return Err(Error::NoSpace);
         }
+        let mut runs = self.allocation_log[first_new_run..].to_vec();
         runs.sort_unstable_by_key(|(start, _)| *start);
         runs.dedup_by(|(start, count), (previous, length)| {
             if *previous + *length == *start {
@@ -612,7 +653,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
     /// Queue the contents of a block allocated by this transaction. Data pages
     /// are written with, and flushed before, the new roots.
     pub(crate) fn write_data(&mut self, block: u64, page: Page) -> Result<()> {
-        if !self.allocated.contains(&block) {
+        if !self.allocated.contains(block) {
             return Err(Error::InvalidInput("data write outside this allocation"));
         }
         self.forest.write_data(block, page)
@@ -1034,8 +1075,8 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             .iter()
             .chain(&self.release)
             .chain(&self.refill)
-            .chain(&self.allocated)
             .map(|block| block / GROUP)
+            .chain(self.allocated.groups.keys().copied())
             .collect();
         let mut allocation = self.allocation.clone();
         for group in groups {
@@ -1056,11 +1097,13 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
                 }
                 set(&mut bitmap, *block, true);
             }
-            for block in self.allocated.range(range) {
-                if bit(&bitmap, *block) {
-                    return Err(Error::InvalidInput("allocated data block was not free"));
+            if let Some(allocated) = self.allocated.groups.get(&group) {
+                for (used, new) in bitmap.iter_mut().zip(allocated) {
+                    if *used & new != 0 {
+                        return Err(Error::InvalidInput("allocated data block was not free"));
+                    }
+                    *used |= new;
                 }
-                set(&mut bitmap, *block, true);
             }
             // Retaining an implicit bitmap preserves topology during pool balance.
             allocation = self.forest.put(
@@ -1118,14 +1161,14 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             .checked_add(freed.len() as u64)
             .and_then(|free| free.checked_add(self.forest.retired.len() as u64))
             .and_then(|free| free.checked_sub(ids.len() as u64))
-            .and_then(|free| free.checked_sub(self.allocated.len() as u64))
+            .and_then(|free| free.checked_sub(self.allocated.blocks))
             .ok_or(Error::NoSpace)?;
         if !use_reserve && free_blocks < self.data_floor() {
             return Err(Error::NoSpace);
         }
         // free_blocks counts workspace slots, which cannot hold file data. Data
         // allocation must leave the reserve as raw blocks so workspace can refill.
-        if !use_reserve && !self.allocated.is_empty() {
+        if !use_reserve && self.allocated.blocks != 0 {
             let raw_after = self
                 .forest
                 .base
@@ -1133,7 +1176,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
                 .checked_sub(self.workspace.len() as u64)
                 .ok_or(Error::Corrupt("workspace exceeds free count"))?
                 .checked_add((freed.len() + self.release.len()) as u64)
-                .and_then(|raw| raw.checked_sub((self.refill.len() + self.allocated.len()) as u64));
+                .and_then(|raw| raw.checked_sub(self.refill.len() as u64 + self.allocated.blocks));
             if raw_after.is_none_or(|raw| raw < self.data_floor()) {
                 return Err(Error::NoSpace);
             }
@@ -1735,7 +1778,7 @@ mod tests {
             transaction.allocate_data(2, 0).unwrap(),
             vec![(513, 1), (GROUP - 1, 1)]
         );
-        assert_eq!(transaction.allocated.len(), 3);
+        assert_eq!(transaction.allocated.blocks, 3);
     }
 
     #[test]

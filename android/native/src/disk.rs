@@ -153,6 +153,7 @@ pub struct Partition {
     /// Consecutive writes not yet sent, starting at `pending_at`.
     pending: Vec<u8>,
     pending_at: u64,
+    failed: bool,
     /// Recent reads by offset, oldest first. Any write clears them.
     recent: Vec<(u64, Vec<u8>)>,
     /// End of the last read, to spot a sequential reader.
@@ -182,6 +183,7 @@ impl Partition {
             degraded_gpt: false,
             pending: Vec::new(),
             pending_at: 0,
+            failed: false,
             recent: Vec::new(),
             read_end: u64::MAX,
             ahead: Arc::default(),
@@ -207,7 +209,12 @@ impl Partition {
     }
 
     /// Write out the held-back bytes.
-    fn send(&mut self) -> Result<()> {
+    fn write_pending(&mut self) -> Result<()> {
+        if self.failed {
+            return Err(usb_error("write disk")(io::Error::other(
+                "an earlier USB write failed",
+            )));
+        }
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -216,7 +223,10 @@ impl Partition {
             .disk()?
             .write_at(at, &self.pending)
             .map_err(usb_error("write disk"));
-        self.pending.clear();
+        match result {
+            Ok(()) => self.pending.clear(),
+            Err(_) => self.failed = true,
+        }
         result
     }
 
@@ -342,7 +352,7 @@ impl BlockDevice for Partition {
         let sequential = offset == self.read_end && out.len() >= READ_AHEAD_MIN;
         self.read_end = offset + out.len() as u64;
         if self.pending_overlaps(offset, out.len()) {
-            self.send()?;
+            self.write_pending()?;
         }
         if self.take_ahead(offset, out) {
             self.read_ahead(self.read_end);
@@ -372,7 +382,7 @@ impl BlockDevice for Partition {
         self.drop_ahead();
         let follows = offset == self.pending_at + self.pending.len() as u64;
         if !follows || self.pending.len() + data.len() > COALESCE_BYTES {
-            self.send()?;
+            self.write_pending()?;
             self.pending_at = offset;
         }
         self.pending.extend_from_slice(data);
@@ -380,7 +390,7 @@ impl BlockDevice for Partition {
     }
 
     fn flush_durable(&mut self) -> Result<()> {
-        self.send()?;
+        self.write_pending()?;
         self.disk()?.flush().map_err(usb_error("flush disk"))
     }
 }

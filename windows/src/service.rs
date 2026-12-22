@@ -497,7 +497,7 @@ fn detach(volume: &str, eject: bool) -> Result<bool> {
         Ok(()) => eprintln!("carryfs: {volume}: unmounted {point}"),
         Err(error) => {
             eprintln!("carryfs: {volume}: {error}");
-            notify_lost(volume, &point, true);
+            notify_lost(volume, &point, "The volume was unmounted.");
         }
     }
     unregister(mounted.notification);
@@ -566,7 +566,11 @@ fn release_for_removal(volume: &str) -> bool {
                                 "carryfs: {name}: publishing failed: NTSTATUS {code:#010x}; \
                                  the next removal releases the disk"
                             );
-                            notify_lost(&name, &mounted.mount.mount_point, false);
+                            notify_lost(
+                                &name,
+                                &mounted.mount.mount_point,
+                                "Choose Safely Remove again to remove the disk anyway.",
+                            );
                         }
                     }
                 }
@@ -583,7 +587,7 @@ fn release_for_removal(volume: &str) -> bool {
             "carryfs: {volume}: the volume is faulted; changes since its last successful \
              publication are not on the disk. Removing it anyway"
         );
-        notify_lost(volume, &mounted.mount.mount_point, true);
+        notify_lost(volume, &mounted.mount.mount_point, "The disk was removed.");
     }
     let name = volume.to_string();
     let stopping = std::thread::spawn(move || {
@@ -614,7 +618,7 @@ fn release_for_removal(volume: &str) -> bool {
 /// active or disconnected user session through the session manager and
 /// returns without waiting for anyone; a disconnected user sees it on
 /// reconnecting. With nobody logged on it is only logged.
-fn notify_lost(volume: &str, point: &str, removed: bool) {
+fn notify_lost(volume: &str, point: &str, advice: &str) {
     let first = NOTIFIED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -630,11 +634,6 @@ fn notify_lost(volume: &str, point: &str, removed: bool) {
         eprintln!("carryfs: {volume}: notice suppressed");
         return;
     }
-    let advice = if removed {
-        "The disk was removed."
-    } else {
-        "Choose Safely Remove again to remove the disk anyway."
-    };
     let text = format!(
         "CarryFS could not write the latest changes to {point}.\n\nChanges made since its last \
          successful save are not on the disk. {advice} Before relying on the disk, check it with \

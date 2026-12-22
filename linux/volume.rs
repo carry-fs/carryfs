@@ -460,6 +460,21 @@ unsafe extern "C" fn carryfs_stop_timer(sb: *mut bindings::super_block) {
     }
 }
 
+/// The owner every file of the mounted volume has.
+#[no_mangle]
+unsafe extern "C" fn carryfs_owner(
+    sb: *mut bindings::super_block,
+    uid: *mut bindings::kuid_t,
+    gid: *mut bindings::kgid_t,
+) {
+    let volume = of(sb);
+    // SAFETY: glue.c passes valid pointers.
+    unsafe {
+        *uid = volume.uid;
+        *gid = volume.gid;
+    }
+}
+
 /// Remount read-only: glue.c has synced the volume, and the VFS admits no
 /// writers meanwhile.
 #[no_mangle]

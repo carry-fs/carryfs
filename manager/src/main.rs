@@ -260,8 +260,8 @@ impl State {
                 if let Some(selected) = &self.device {
                     // Take the fresh record: an erase or mount changes format and mount point.
                     // A card reader keeps its disk's ID, and whole disks may report no UUID.
-                    let replaced = Self::contents(&self.devices, &selected.id)
-                        != Self::contents(&devices, &selected.id);
+                    let replaced = Self::disk_ignoring_mounts(&self.devices, &selected.id)
+                        != Self::disk_ignoring_mounts(&devices, &selected.id);
                     match devices.iter().find(|d| {
                         d.id == selected.id && d.uuid == selected.uuid && d.bytes == selected.bytes
                     }) {
@@ -492,7 +492,7 @@ impl State {
         self.check(Check::Data, tx);
         true
     }
-    fn contents(devices: &[Device], id: &str) -> Vec<Device> {
+    fn disk_ignoring_mounts(devices: &[Device], id: &str) -> Vec<Device> {
         devices
             .iter()
             .filter(|d| d.id == id || d.parent.as_deref() == Some(id))

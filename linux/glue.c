@@ -94,7 +94,7 @@ static int carryfs_reconfigure(struct fs_context *fc)
 		if (error)
 			return error;
 	}
-	return carryfs_set_read_only(sb, read_only);
+	return read_only ? carryfs_stop_commits(sb) : carryfs_resume_commits(sb);
 }
 
 static void carryfs_free_fc(struct fs_context *fc)

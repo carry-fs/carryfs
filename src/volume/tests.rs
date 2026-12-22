@@ -2792,8 +2792,9 @@ fn damaged_file_data_leaves_the_volume_usable() {
     let mut kept = [0; 4];
     volume.read(&other, 0, &mut kept).unwrap();
     assert_eq!(&kept, b"kept");
-    volume.write(&file, 0, &vec![9; 65536]).unwrap();
-    assert_eq!(volume.read(&file, 0, &mut [0; 65536]).unwrap(), 65536);
+    volume.write(&file, 0, &vec![9; UNIT_BYTES]).unwrap();
+    let read = volume.read(&file, 0, &mut [0; UNIT_BYTES]).unwrap();
+    assert_eq!(read, UNIT_BYTES);
     volume.close_handle(file).unwrap();
     volume.close_handle(other).unwrap();
     volume.sync().unwrap();

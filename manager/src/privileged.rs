@@ -30,6 +30,11 @@ const ADAPTER: &str = "/Library/Filesystems/carryfs.fs/Contents/Resources/mount_
 static HELPER: Mutex<Option<UnixStream>> = Mutex::new(None);
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
 
+fn set_helper(helper: &mut Option<UnixStream>, stream: Option<UnixStream>) {
+    UNLOCKED.store(stream.is_some(), Ordering::Relaxed);
+    *helper = stream;
+}
+
 pub fn unlocked() -> bool {
     UNLOCKED.load(Ordering::Relaxed)
 }
@@ -37,8 +42,7 @@ pub fn unlocked() -> bool {
 /// Stop the helper; the next disk operation asks for approval again.
 pub fn lock() {
     if let Ok(mut helper) = HELPER.lock() {
-        *helper = None;
-        UNLOCKED.store(false, Ordering::Relaxed);
+        set_helper(&mut helper, None);
     }
 }
 
@@ -64,8 +68,7 @@ pub fn unlock() -> Result<()> {
         .and_then(|listener| start(&listener, &socket));
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir(&directory);
-    *helper = Some(result?);
-    UNLOCKED.store(true, Ordering::Relaxed);
+    set_helper(&mut helper, Some(result?));
     Ok(())
 }
 
@@ -164,8 +167,7 @@ fn request(message: Value) -> Result<(Value, Option<OwnedFd>)> {
         Ok((reply, fd))
     })();
     if result.is_err() && stream.peer_addr().is_err() {
-        *helper = None;
-        UNLOCKED.store(false, Ordering::Relaxed);
+        set_helper(&mut helper, None);
     }
     result
 }

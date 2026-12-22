@@ -209,7 +209,7 @@ impl Partition {
     }
 
     /// Write out the held-back bytes.
-    fn send(&mut self) -> Result<()> {
+    fn write_pending(&mut self) -> Result<()> {
         if self.failed {
             return Err(usb_error("write disk")(io::Error::other(
                 "an earlier USB write failed",
@@ -352,7 +352,7 @@ impl BlockDevice for Partition {
         let sequential = offset == self.read_end && out.len() >= READ_AHEAD_MIN;
         self.read_end = offset + out.len() as u64;
         if self.pending_overlaps(offset, out.len()) {
-            self.send()?;
+            self.write_pending()?;
         }
         if self.take_ahead(offset, out) {
             self.read_ahead(self.read_end);
@@ -382,7 +382,7 @@ impl BlockDevice for Partition {
         self.drop_ahead();
         let follows = offset == self.pending_at + self.pending.len() as u64;
         if !follows || self.pending.len() + data.len() > COALESCE_BYTES {
-            self.send()?;
+            self.write_pending()?;
             self.pending_at = offset;
         }
         self.pending.extend_from_slice(data);
@@ -390,7 +390,7 @@ impl BlockDevice for Partition {
     }
 
     fn flush_durable(&mut self) -> Result<()> {
-        self.send()?;
+        self.write_pending()?;
         self.disk()?.flush().map_err(usb_error("flush disk"))
     }
 }

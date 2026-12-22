@@ -295,8 +295,8 @@ fn sync(sb: *mut super_block) -> Result {
     }
     let mut state = volume.lock();
     let flushed = crate::write::flush(sb, &mut state);
-    commit::commit(sb, &mut state)?;
-    flushed
+    let committed = commit::commit(sb, &mut state);
+    committed.and(flushed)
 }
 
 /// `VFS_SYNC`: publish the open transaction.

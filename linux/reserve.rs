@@ -189,7 +189,7 @@ pub(crate) fn make_space(
     needed: u64,
 ) -> Result {
     let mut swept = false;
-    while available(state) < needed + write::HEADROOM {
+    while available(state) < needed + write::WRITE_HEADROOM {
         if state.writing > 0 {
             // A unit dirtied again during its data write is counted twice
             // until the write is recorded and its old blocks reclaimed.

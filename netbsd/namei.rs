@@ -189,7 +189,7 @@ fn parse(name: &[u8]) -> Result<(KVec<u8>, KVec<u8>)> {
     Ok((stored, folded))
 }
 
-fn require_headroom(state: &State) -> Result {
+fn require_removal_reserve(state: &State) -> Result {
     if state.free_blocks() < HEADROOM {
         return Err(ENOSPC);
     }
@@ -270,7 +270,7 @@ unsafe extern "C" fn carryfs_rust_create(
             if read_entry(sb, state, &key)?.is_some() {
                 return Err(EEXIST);
             }
-            require_headroom(state)?;
+            require_removal_reserve(state)?;
             let object = txn(state).next_object;
             if object >= MAX_ID - 1 {
                 return Err(ENOSPC);
@@ -323,7 +323,7 @@ unsafe extern "C" fn carryfs_rust_link(
             if read_entry(sb, state, &key)?.is_some() {
                 return Err(EEXIST);
             }
-            require_headroom(state)?;
+            require_removal_reserve(state)?;
             // An unnamed file gets its first entry; a named one another.
             let relinked = record[1] & ORPHAN != 0;
             let links = extra_links(&record);
@@ -454,7 +454,7 @@ unsafe extern "C" fn carryfs_rust_rename(
             if source.kind == DIRECTORY && from != to && holds(sb, state, source.target, to)? {
                 return Err(EINVAL);
             }
-            require_headroom(state)?;
+            require_removal_reserve(state)?;
             let mut moved = read_record(sb, state, source.target)?;
             set_u64(&mut moved, PARENT, to);
             set_time(&mut moved, CHANGED, time);

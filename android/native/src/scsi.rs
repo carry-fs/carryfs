@@ -513,6 +513,9 @@ pub(crate) mod fake {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    const MEDIUM_ERROR: u8 = 0x3;
+    const WRITE_ERROR: u8 = 0x0c;
+
     enum Phase {
         Command,
         DataIn(Vec<u8>, [u8; 13]),
@@ -537,7 +540,7 @@ pub(crate) mod fake {
         pub fail_writes: usize,
         /// Commands left to fail with UNIT ATTENTION.
         pub attentions: usize,
-        pub attention: u8,
+        pub attention_asc: u8,
         /// Data-out transfers larger than this fail with ENOMEM, as usbfs does under memory pressure.
         pub max_out: usize,
     }
@@ -563,7 +566,7 @@ pub(crate) mod fake {
                     fail_flush: false,
                     fail_writes: 0,
                     attentions: 1,
-                    attention: 0x28,
+                    attention_asc: MEDIUM_CHANGED,
                     max_out: usize::MAX,
                 })),
                 block_bytes,
@@ -592,7 +595,7 @@ pub(crate) mod fake {
                 media.attentions -= 1;
                 self.sense = [0; 18];
                 self.sense[2] = UNIT_ATTENTION;
-                self.sense[12] = media.attention;
+                self.sense[12] = media.attention_asc;
                 let csw = Self::csw(tag, len, 1);
                 return if len == 0 {
                     Phase::Status(csw)
@@ -654,8 +657,8 @@ pub(crate) mod fake {
                 0x2a | 0x8a if media.fail_writes > 0 => {
                     media.fail_writes -= 1;
                     self.sense = [0; 18];
-                    self.sense[2] = 0x03;
-                    self.sense[12] = 0x0c;
+                    self.sense[2] = MEDIUM_ERROR;
+                    self.sense[12] = WRITE_ERROR;
                     Phase::Stalled(Self::csw(tag, len, 1))
                 }
                 0x2a | 0x8a => {
@@ -817,7 +820,7 @@ mod tests {
         {
             let mut media = media.lock().unwrap();
             media.attentions = 2;
-            media.attention = 0x29;
+            media.attention_asc = 0x29;
         }
         let mut page = vec![1; 4096];
         disk.read_at(0, &mut page).unwrap();

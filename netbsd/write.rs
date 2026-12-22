@@ -511,16 +511,16 @@ fn check_space(sb: *mut super_block, object: u64, offset: u64, end: u64) -> Resu
     if fits(&state, last - first) {
         return Ok(());
     }
-    let blocks = last - first - mapped(sb, &state, object, first, last)?;
-    if blocks == 0 || fits(&state, blocks) {
+    let newly_needed = last - first - mapped(sb, &state, object, first, last)?;
+    if newly_needed == 0 || fits(&state, newly_needed) {
         return Ok(());
     }
     flush(sb, &mut state)?;
     commit::commit(sb, &mut state)?;
-    while !fits(&state, blocks) && state.reclaim_pending {
+    while !fits(&state, newly_needed) && state.reclaim_pending {
         commit::commit(sb, &mut state)?;
     }
-    if fits(&state, blocks) {
+    if fits(&state, newly_needed) {
         Ok(())
     } else {
         Err(ENOSPC)

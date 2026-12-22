@@ -170,12 +170,12 @@ struct Range {
 }
 
 #[derive(Default)]
-struct Allocated {
+struct AllocatedBitmaps {
     groups: BTreeMap<u64, Vec<u8>>,
     blocks: u64,
 }
 
-impl Allocated {
+impl AllocatedBitmaps {
     fn contains(&self, block: u64) -> bool {
         self.groups
             .get(&(block / GROUP))
@@ -209,7 +209,7 @@ impl Allocated {
         }
     }
 
-    fn last(&self, group: u64) -> Option<u64> {
+    fn highest_in(&self, group: u64) -> Option<u64> {
         let bitmap = self.groups.get(&group)?;
         let index = bitmap.iter().rposition(|byte| *byte != 0)?;
         Some(group * GROUP + index as u64 * 8 + u64::from(bitmap[index].ilog2()))
@@ -235,7 +235,7 @@ pub(crate) struct Transaction<'a, D> {
     retired_data: Vec<Range>,
     next_job: u64,
     next_object: u64,
-    allocated: Allocated,
+    allocated: AllocatedBitmaps,
     // Runs `allocate_data` handed out, in order, so undoing one operation
     // releases exactly the blocks it took.
     allocation_log: Vec<(u64, u64)>,
@@ -270,7 +270,7 @@ pub(crate) struct Pending {
     retired_data: Vec<Range>,
     next_job: u64,
     next_object: u64,
-    allocated: Allocated,
+    allocated: AllocatedBitmaps,
     allocation_log: Vec<(u64, u64)>,
     workspace: Vec<u64>,
     refill: BTreeSet<u64>,
@@ -401,7 +401,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             retired_data: Vec::new(),
             next_job: base.next_job,
             next_object: base.next_object,
-            allocated: Allocated::default(),
+            allocated: AllocatedBitmaps::default(),
             allocation_log: Vec::new(),
             workspace,
             refill: BTreeSet::new(),
@@ -584,7 +584,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             return Err(Error::NoSpace);
         }
         let groups = self.forest.base.blocks.div_ceil(GROUP);
-        let logged = self.allocation_log.len();
+        let first_new_run = self.allocation_log.len();
         let mut needed = count;
         // Without per-group free-space summaries, even full groups require a
         // bitmap lookup and word scan.
@@ -596,7 +596,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             let bitmap = self.bitmap(group)?;
             let first = group * GROUP;
             let end = (first + GROUP).min(self.forest.base.blocks);
-            let next = self.allocated.last(group).map_or(first, |b| b + 1);
+            let next = self.allocated.highest_in(group).map_or(first, |b| b + 1);
             let next = if next == end { first } else { next };
             for (from, to) in [(next, end), (first, next)] {
                 for word in (from - first) / 64..(to - first).div_ceil(64) {
@@ -623,7 +623,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
                             continue;
                         }
                         needed -= 1;
-                        match self.allocation_log[logged..].last_mut() {
+                        match self.allocation_log[first_new_run..].last_mut() {
                             Some((start, run)) if *start + *run == block => *run += 1,
                             _ => self.allocation_log.push((block, 1)),
                         }
@@ -637,7 +637,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         if needed != 0 {
             return Err(Error::NoSpace);
         }
-        let mut runs = self.allocation_log[logged..].to_vec();
+        let mut runs = self.allocation_log[first_new_run..].to_vec();
         runs.sort_unstable_by_key(|(start, _)| *start);
         runs.dedup_by(|(start, count), (previous, length)| {
             if *previous + *length == *start {

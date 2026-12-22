@@ -102,10 +102,6 @@ jobs:
               test -n "$version"
               apt-get install -y --no-install-recommends ca-certificates make gcc libc6-dev kmod \
                 "linux-headers-$version" "linux-lib-rust-$version"
-              # HWE headers may link to a directory the Rust library package does not use.
-              if [ ! -e "/usr/src/linux-headers-$version/rust" ]; then
-                ln -sfn "../linux-lib-rust-$version/rust" "/usr/src/linux-headers-$version/rust"
-              fi
               # The rustc that built the kernel, which Ubuntu versions as rustc-1.NN.
               rust=$(sed -n 's/^CONFIG_RUSTC_VERSION_TEXT="\{0,1\}rustc \([0-9]*\.[0-9]*\).*/\1/p' \
                 "/usr/src/linux-headers-$version/include/config/auto.conf")

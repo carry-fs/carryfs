@@ -261,6 +261,24 @@ fn fingerprint(path: &Path) -> u64 {
 }
 
 #[test]
+fn cli_restores_modification_times() {
+    let temp = Temp::new();
+    let source = temp.0.join("source");
+    fs::create_dir_all(source.join("directory")).unwrap();
+    fs::write(source.join("directory/file"), b"data").unwrap();
+    std::os::unix::fs::symlink("file", source.join("directory/link")).unwrap();
+    temp.pass(&["mkfs", "image", "268435456"]);
+    temp.pass(&["put", "image", "source", "/tree"]);
+    let stored = std::time::SystemTime::now();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    temp.pass(&["get", "image", "/tree", "out"]);
+    for path in ["", "directory", "directory/file", "directory/link"] {
+        let extracted = fs::symlink_metadata(temp.0.join("out").join(path)).unwrap();
+        assert!(extracted.modified().unwrap() < stored, "{path}");
+    }
+}
+
+#[test]
 fn cli_keeps_modes_on_images_that_store_them() {
     use std::os::unix::fs::PermissionsExt;
     let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;

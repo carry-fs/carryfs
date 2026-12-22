@@ -1,6 +1,6 @@
 //! Read-only inspection and recovery. Disk traversal never creates transactions.
 
-use std::fs::File;
+use std::fs::{File, FileTimes};
 use std::io::{Seek, SeekFrom, Write};
 
 use crate::format::{TreeKind, checksum_slot};
@@ -49,7 +49,9 @@ pub struct ExtractionSummary {
 /// destination symlinks, and hold directory handles to prevent path replacement
 /// from redirecting writes. Returned files must be new, writable, and seekable.
 /// The caller, which knows the source identity, is responsible for these checks.
-/// No timestamp restoration or destination durability is implied by extraction.
+/// Extraction sets a file's modification time once its data is written; the
+/// sink restores those of directories and symlinks. No destination durability
+/// is implied.
 pub trait ExtractionSink {
     /// Create a new directory at validated relative name components.
     fn create_directory(&mut self, path: &[Name], attributes: &Attributes) -> Result<()>;
@@ -439,6 +441,14 @@ impl<D: BlockDevice> Volume<D> {
                                 summary.verified_bytes += counts.bytes;
                                 summary.unreadable_ranges += counts.unreadable;
                                 result?;
+                                let modified = attributes.modification.into();
+                                file.set_times(FileTimes::new().set_modified(modified))
+                                    .map_err(|e| {
+                                        ExtractionError::Destination(Error::io(
+                                            "restore extracted times",
+                                            e,
+                                        ))
+                                    })?;
                                 summary.files += 1;
                                 path.pop();
                             }

@@ -4,7 +4,7 @@ use std::fs::File;
 #[cfg(not(windows))]
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::format::{
     BLOCK_BYTES, LEGACY_REVISION, Page, REVISION, ROOT_MAGIC, Root, TreeKind, TreeRef, decode_page,
@@ -141,6 +141,18 @@ pub enum ObjectKind {
 pub struct Timestamp {
     seconds: i64,
     nanos: u32,
+}
+
+impl From<Timestamp> for SystemTime {
+    fn from(time: Timestamp) -> Self {
+        let seconds = Duration::from_secs(time.seconds.unsigned_abs());
+        let whole = if time.seconds < 0 {
+            Self::UNIX_EPOCH - seconds
+        } else {
+            Self::UNIX_EPOCH + seconds
+        };
+        whole + Duration::from_nanos(time.nanos.into())
+    }
 }
 
 impl Timestamp {

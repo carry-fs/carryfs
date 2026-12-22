@@ -467,6 +467,11 @@ impl BlockDevice for ImageDevice {
             return crate::netbsd::flush_device(&self.file)
                 .map_err(|source| Error::io("flush_durable", source));
         }
+        #[cfg(target_os = "freebsd")]
+        if is_device_file(&self.file)? {
+            return crate::freebsd::flush_device(&self.file)
+                .map_err(|source| Error::io("flush_durable", source));
+        }
         #[cfg(target_os = "macos")]
         if is_device_file(&self.file)? {
             return flush_macos_device(&self.file)

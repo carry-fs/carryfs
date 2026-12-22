@@ -2769,7 +2769,12 @@ fn reservations_past_one_edit_split_and_keep_the_size_rules() {
 #[test]
 fn damaged_file_data_leaves_the_volume_usable() {
     let mut volume = opened();
-    let (_, firsts) = backed_file(&mut volume, "bad", 65536, &[(0, vec![7; 65536])]);
+    let (_, firsts) = backed_file(
+        &mut volume,
+        "bad",
+        UNIT_BYTES as u64,
+        &[(0, vec![7; UNIT_BYTES])],
+    );
     volume.set_deferred_checkpoints(true).unwrap();
     let other = volume.create_file(ROOT, name("unsynced")).unwrap();
     volume.write(&other, 0, b"kept").unwrap();

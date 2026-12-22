@@ -974,7 +974,6 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Create an empty regular file under `parent` and open it read-write.
-    /// On a volume that does not store attributes, `new` is ignored.
     pub fn create_file_with(
         &mut self,
         parent: ObjectId,
@@ -1141,7 +1140,6 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Reserve storage without changing existing bytes. `keep_size` preserves EOF.
-    /// First use opts this volume into the preallocation format feature.
     pub fn preallocate(
         &mut self,
         file: &Handle,

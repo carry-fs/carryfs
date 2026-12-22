@@ -806,9 +806,6 @@ impl<D: BlockDevice> CarryFs<D> {
         })
     }
 
-    /// WinFsp asks before it sets a delete disposition. A read-only mount must
-    /// refuse here: `Cleanup` cannot report an error, so a delete accepted
-    /// here would look successful and do nothing.
     /// Whether the open file has other names. WinFsp caches pages per name,
     /// so such a file stays out of Windows' cache, where one name's pages
     /// would miss a write through another.
@@ -819,6 +816,9 @@ impl<D: BlockDevice> CarryFs<D> {
         })
     }
 
+    /// WinFsp asks before it sets a delete disposition. A read-only mount must
+    /// refuse here: `Cleanup` cannot report an error, so a delete accepted
+    /// here would look successful and do nothing.
     pub fn can_delete(&self, context: u64) -> Reply<()> {
         if self.read_only {
             return Err(STATUS_MEDIA_WRITE_PROTECTED);
@@ -1231,8 +1231,6 @@ impl<D: BlockDevice> State<D> {
         Ok((object, kind, normalized))
     }
 
-    /// The parent directory, the final name, and the parent's stored spelling,
-    /// for a path that is not the root.
     /// Whether `path` spells the entry `name` in `parent`, by the volume's
     /// name rules rather than its UTF-16 bytes.
     fn names_entry(&mut self, path: &[u16], parent: ObjectId, name: &Name) -> bool {
@@ -1240,6 +1238,8 @@ impl<D: BlockDevice> State<D> {
             .is_ok_and(|(found, last, _)| found == parent && last.collides_with(name))
     }
 
+    /// The parent directory, the final name, and the parent's stored spelling,
+    /// for a path that is not the root.
     fn parent(&mut self, path: &[u16]) -> Reply<(ObjectId, Name, Vec<u16>)> {
         let (prefix, last) = split(path).ok_or(STATUS_ACCESS_DENIED)?;
         let name = component(last)?;

@@ -857,9 +857,6 @@ fn write_run(
     bio
 }
 
-/// Remove `object`'s extents within logical blocks `start..end`, keeping the
-/// parts outside and retiring the blocks inside except `reused` ones, which
-/// the caller maps again; the blocks removed.
 /// An extent: logical start, physical start, count, and whether unwritten.
 type ExtentRun = (u64, u64, u64, bool);
 
@@ -907,6 +904,9 @@ fn read_extents(
     Ok((floor, found))
 }
 
+/// Remove `object`'s extents within logical blocks `start..end`, keeping the
+/// parts outside and retiring the blocks inside except `reused` ones, which
+/// the caller maps again; the blocks removed.
 fn remove_extents(
     sb: *mut bindings::super_block,
     state: &mut State,
@@ -993,8 +993,6 @@ fn put_raw_extent(
     )
 }
 
-/// Map `count` blocks from `logical` to `physical`, extending the extent
-/// that ends just before when both runs continue it.
 /// Map `count` blocks from `physical` at `logical`, extending `before`, the
 /// catalog's last extent at or before `logical`, when they continue it.
 /// Returns the extent that maps them.

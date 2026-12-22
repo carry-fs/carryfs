@@ -215,8 +215,7 @@ impl Txn {
     }
 
     /// Reclaim data from generations both roots hold, up to 64 records and
-    /// `RECLAIM_BLOCKS`. The larger block budget keeps pace with rewrites;
-    /// FORMAT.md section 6 initially specifies 1,024 blocks. Split oversized
+    /// `RECLAIM_BLOCKS`, which keeps pace with rewrites. Split oversized
     /// ranges so none can stall reclamation. Return whether the batch filled.
     pub(crate) fn reclaim(
         &mut self,

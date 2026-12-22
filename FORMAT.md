@@ -607,7 +607,7 @@ A replacement rename uses this same path for an open destination object.
 | Work | Initial ceiling |
 |---|---|
 | File bytes accepted by one write call | 1 MiB; caller loops over short writes |
-| Dirty file data retained | 4 MiB |
+| Unflushed file data in a userspace batch | 16 MiB |
 | Replacement ordinary metadata in one publication | 4,096 pages, 16 MiB |
 | Superseded ordinary metadata per publication | 4,096 pages |
 | Workspace bank output per publication | At most 51 additional pages |
@@ -617,13 +617,14 @@ A replacement rename uses this same path for an open destination object.
 | Clean metadata cache | 32 MiB, including cached allocation pages |
 | Directory page returned to caller | 64 entries |
 | Open handles | 4,096 per volume |
-| Cleanup batch | At most 64 records and 1,024 data blocks |
+| Userspace cleanup step | 32 records and 512 data blocks of retired ranges, and as much from each of up to 16 detached trees |
+| Kernel cleanup batch | 64 records and 65,536 data blocks |
 | Maintenance headroom | 16,384 free blocks, 64 MiB |
 
 These are explicit initial implementation limits, not measured optimal values.
 Buffers and work queues must have additional fixed bounds, not scale with volume
 size. An adapter can combine short core transfers while preserving error results.
-The core may sync earlier to stay within the dirty-data budget. Sync publishes
+The core may sync earlier to stay within the file-data budget. Sync publishes
 pending user changes; it need not drain the entire cleanup backlog.
 
 The planner has no accounting retries. Cumulative draft/read limits and the

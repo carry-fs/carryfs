@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Point
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import androidx.test.platform.app.InstrumentationRegistry
@@ -17,6 +18,7 @@ import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 
 /**
  * Drives the documents provider the way other apps do, on a copy of
@@ -35,9 +37,22 @@ class ProviderTest {
     }
 
     @After
-    fun eject() {
-        Drives.eject(context, Drives.IMAGE)
+    fun unmount() {
+        eject()
         image.delete()
+    }
+
+    /** Android releases a written file shortly after it is closed; until then the image is busy. */
+    private fun eject() {
+        val deadline = SystemClock.uptimeMillis() + 10_000
+        while (true) {
+            try {
+                return Drives.eject(context, Drives.IMAGE)
+            } catch (e: IOException) {
+                if (e.message != "image is already in use" || SystemClock.uptimeMillis() > deadline) throw e
+                Thread.sleep(20)
+            }
+        }
     }
 
     private fun root(): Uri {
@@ -113,7 +128,7 @@ class ProviderTest {
         assertEquals(listOf("hello.txt", "kept.txt", "links"), names(root))
 
         // Eject publishes everything; a fresh mount must read the same bytes.
-        Drives.eject(context, Drives.IMAGE)
+        eject()
         Drives.mountImage(context, image)
         val remounted = DocumentsContract.buildDocumentUri(
             CarryProvider.AUTHORITY,

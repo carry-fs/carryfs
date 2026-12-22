@@ -974,6 +974,53 @@ fn refresh_after_erase_shows_the_new_mounted_volume() {
 }
 
 #[test]
+fn another_card_in_the_same_reader_closes_the_erase_question() {
+    let disk = Device {
+        id: "disk8".into(),
+        parent: None,
+        name: "Reader".into(),
+        bytes: 1 << 30,
+        uuid: None,
+        filesystem: "FDisk_partition_scheme".into(),
+        mount: None,
+        whole: true,
+        internal: false,
+        kind: DeviceKind::Physical,
+    };
+    let volume = |name: &str| Device {
+        id: "disk8s1".into(),
+        parent: Some("disk8".into()),
+        name: name.into(),
+        whole: false,
+        ..disk.clone()
+    };
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.devices = vec![disk.clone(), volume("PHOTOS")];
+        s.device = Some(disk.clone());
+        s.ask(SheetKind::Erase);
+        let mounted = Device {
+            mount: Some("/Volumes/PHOTOS".into()),
+            ..volume("PHOTOS")
+        };
+        s.apply(Ok(Update::Devices(vec![disk.clone(), mounted])));
+    });
+    assert!(rt.state.sheet.is_some());
+    rt.update(|s, _| {
+        s.apply(Ok(Update::Devices(vec![disk.clone(), volume("WORK")])));
+    });
+    assert!(rt.state.sheet.is_none());
+    rt.update(|s, _| {
+        let larger = Device {
+            bytes: 2 << 30,
+            ..disk.clone()
+        };
+        s.apply(Ok(Update::Devices(vec![larger])));
+    });
+    assert!(rt.state.device.is_none());
+}
+
+#[test]
 fn first_aid_on_an_unopened_volume_keeps_its_results() {
     let fixture = Fixture::new();
     let browser = Browser::open(fixture.image()).unwrap();

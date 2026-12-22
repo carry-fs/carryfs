@@ -259,11 +259,25 @@ impl State {
                 self.status = "Disks refreshed".into();
                 if let Some(selected) = &self.device {
                     // Take the fresh record: an erase or mount changes format and mount point.
-                    match devices
-                        .iter()
-                        .find(|d| d.id == selected.id && d.uuid == selected.uuid)
-                    {
-                        Some(fresh) => self.device = Some(fresh.clone()),
+                    // A card reader keeps its disk's ID, and whole disks may report no UUID.
+                    let replaced = Self::contents(&self.devices, &selected.id)
+                        != Self::contents(&devices, &selected.id);
+                    match devices.iter().find(|d| {
+                        d.id == selected.id && d.uuid == selected.uuid && d.bytes == selected.bytes
+                    }) {
+                        Some(fresh) => {
+                            self.device = Some(fresh.clone());
+                            if replaced
+                                && self.sheet.as_ref().is_some_and(|s| {
+                                    s.kind == SheetKind::Erase && s.phase == Phase::Ask
+                                })
+                            {
+                                self.sheet = None;
+                                self.error = true;
+                                self.status =
+                                    "The disk changed. Check it, then choose Erase again.".into();
+                            }
+                        }
                         None => {
                             self.stop_background();
                             self.device = None;
@@ -471,6 +485,17 @@ impl State {
         }
         self.check(Check::Data, tx);
         true
+    }
+    /// The disk `id` and its partitions in `devices`, wherever they are mounted.
+    fn contents(devices: &[Device], id: &str) -> Vec<Device> {
+        devices
+            .iter()
+            .filter(|d| d.id == id || d.parent.as_deref() == Some(id))
+            .map(|d| Device {
+                mount: None,
+                ..d.clone()
+            })
+            .collect()
     }
     /// Open `kind`'s sheet at its question.
     fn ask(&mut self, kind: SheetKind) {

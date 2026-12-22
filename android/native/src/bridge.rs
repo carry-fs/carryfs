@@ -16,7 +16,7 @@ use jni::sys::{jboolean, jbyteArray, jint, jlong, jlongArray, jstring};
 
 use crate::disk::{ImageFile, SharedDisk};
 use crate::scsi::Disk;
-use crate::session::{Entry, Session};
+use crate::session::{EjectError, Entry, Session};
 use crate::uas::{self, Uas};
 use crate::usbfs::{self, Usbfs};
 
@@ -95,7 +95,23 @@ fn with_volume<T>(
     op(&mut state)
 }
 
-fn release(drive: i64, eject: bool) -> Result<(), Error> {
+fn eject(drive: i64, discard_unsavable: bool) -> Result<(), EjectError> {
+    release(drive, |session| session.eject(drive, discard_unsavable))
+}
+
+fn detach(drive: i64) -> Result<(), Error> {
+    release(drive, |session| {
+        session.detach(drive);
+        Ok(())
+    })
+}
+
+/// Drop the drive once `op` let go of it. A failure keeps it mounted until it
+/// is ejected or unplugged.
+fn release<E: From<Error>>(
+    drive: i64,
+    op: impl FnOnce(&mut Session) -> Result<(), E>,
+) -> Result<(), E> {
     let session = REGISTRY
         .lock()
         .map_err(|_| Error::Faulted)?
@@ -106,12 +122,7 @@ fn release(drive: i64, eject: bool) -> Result<(), Error> {
         return Ok(());
     };
     let mut state = session.lock().map_err(|_| Error::Faulted)?;
-    // A failed eject keeps the drive mounted until it is ejected or unplugged.
-    if eject {
-        state.eject(drive)?;
-    } else {
-        state.detach(drive);
-    }
+    op(&mut state)?;
     let mut registry = REGISTRY.lock().map_err(|_| Error::Faulted)?;
     if registry
         .drives
@@ -349,8 +360,15 @@ pub extern "system" fn Java_com_carryfs_android_Native_eject<'local>(
     mut env: JNIEnv<'local>,
     _: JClass<'local>,
     drive: jlong,
-) {
-    call(&mut env, (), |_| Ok(release(drive, true)?));
+    discard_unsavable: jboolean,
+) -> jstring {
+    call(&mut env, null_mut(), |env| {
+        match eject(drive, discard_unsavable != 0) {
+            Ok(()) => Ok(null_mut()),
+            Err(EjectError::Unsavable(error)) => Ok(env.new_string(error.to_string())?.into_raw()),
+            Err(EjectError::Failed(error)) => Err(error.into()),
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -359,7 +377,7 @@ pub extern "system" fn Java_com_carryfs_android_Native_detach<'local>(
     _: JClass<'local>,
     drive: jlong,
 ) {
-    let _ = release(drive, false);
+    let _ = detach(drive);
 }
 
 #[unsafe(no_mangle)]
@@ -707,8 +725,8 @@ mod tests {
         worker.join().unwrap();
         other.join().unwrap();
         assert!(result.unwrap().is_ok());
-        release(1, false).unwrap();
-        release(2, false).unwrap();
+        detach(1).unwrap();
+        detach(2).unwrap();
     }
 
     #[test]
@@ -725,18 +743,21 @@ mod tests {
         .unwrap();
 
         media.lock().unwrap().fail_flush = true;
-        assert!(matches!(release(drive, true), Err(Error::Io { .. })));
+        assert!(matches!(
+            eject(drive, false),
+            Err(EjectError::Unsavable(Error::Io { .. }))
+        ));
         assert!(matches!(mount(drive, disk.clone()), Err(Error::Busy)));
         // Still registered, though the rejected flush faulted the volume.
         assert!(with_volume(volume, |_| Ok(())).is_ok());
 
-        release(drive, false).unwrap();
+        detach(drive).unwrap();
         media.lock().unwrap().fail_flush = false;
         assert_eq!(mount(drive, disk).unwrap().len(), 1);
         assert!(matches!(
             with_volume(volume, |session| session.label(volume)),
             Err(Error::Ejected)
         ));
-        release(drive, false).unwrap();
+        detach(drive).unwrap();
     }
 }

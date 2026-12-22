@@ -35,9 +35,20 @@ struct Mounted {
     next_link: i64,
     /// The writable range of a CarryFS 0.1.0 volume, mounted read-only until upgraded.
     legacy: Option<Partition>,
-    /// An eject failed because the volume faulted, so the next one discards
-    /// its unpublished changes.
-    loss_reported: bool,
+}
+
+/// Why a drive stays mounted after `Session::eject`.
+#[derive(Debug)]
+pub enum EjectError {
+    /// A volume faulted, so it can never publish its changes.
+    Unsavable(Error),
+    Failed(Error),
+}
+
+impl From<Error> for EjectError {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
 }
 
 #[derive(Clone)]
@@ -73,7 +84,6 @@ impl Mounted {
             link_ids: BTreeMap::new(),
             next_link: 0,
             legacy,
-            loss_reported: false,
         })
     }
 }
@@ -149,28 +159,36 @@ impl Session {
         self.mount_warnings.remove(&drive).unwrap_or_default()
     }
 
-    /// Publish and release a drive. On an error everything stays mounted. A
-    /// faulted volume can never publish, so its error is returned once and
-    /// ejecting again discards its unpublished changes.
-    pub fn eject(&mut self, drive: i64) -> Result<()> {
+    /// Publish and release a drive. On an error everything stays mounted.
+    /// `discard_unsavable` gives up the unpublished changes of volumes that
+    /// have already faulted.
+    pub fn eject(
+        &mut self,
+        drive: i64,
+        discard_unsavable: bool,
+    ) -> std::result::Result<(), EjectError> {
         let volumes = || {
             self.volumes
                 .values()
                 .filter(|mounted| mounted.drive == drive)
         };
         if volumes().any(|mounted| mounted.files.values().any(|file| file.writable)) {
-            return Err(Error::Busy);
+            return Err(Error::Busy.into());
         }
         for mounted in self
             .volumes
             .values_mut()
             .filter(|mounted| mounted.drive == drive)
         {
-            if !mounted.loss_reported
-                && let Err(error) = mounted.volume.sync()
-            {
-                mounted.loss_reported = mounted.volume.is_faulted();
-                return Err(error);
+            if discard_unsavable && mounted.volume.is_faulted() {
+                continue;
+            }
+            if let Err(error) = mounted.volume.sync() {
+                return Err(if mounted.volume.is_faulted() {
+                    EjectError::Unsavable(error)
+                } else {
+                    EjectError::Failed(error)
+                });
             }
         }
         self.detach(drive);
@@ -716,7 +734,7 @@ mod tests {
         assert!(!session.read_only(volume).unwrap());
         assert!(!session.needs_upgrade(volume).unwrap());
         session.create(volume, root, "a.txt", false).unwrap();
-        session.eject(7).unwrap();
+        session.eject(7, false).unwrap();
 
         let volume = session.mount(7, disk).unwrap()[0];
         assert!(!session.needs_upgrade(volume).unwrap());
@@ -746,7 +764,7 @@ mod tests {
         assert_eq!(session.size(volume, open).unwrap(), data.len() as u64);
         let late = session.open(volume, file, false, false).unwrap();
         session.close(volume, open).unwrap();
-        session.eject(7).unwrap();
+        session.eject(7, false).unwrap();
         assert!(session.list(volume, root).is_err());
         session.close(volume, late).unwrap();
 
@@ -800,10 +818,13 @@ mod tests {
         let doc = session.create(volume, 1, "busy", false).unwrap();
         let handle = session.open(volume, doc, true, false).unwrap();
         let drive = session.mounted_mut(volume).unwrap().drive;
-        assert!(matches!(session.eject(drive), Err(Error::Busy)));
+        assert!(matches!(
+            session.eject(drive, true),
+            Err(EjectError::Failed(Error::Busy))
+        ));
         session.write(volume, handle, 0, b"still open").unwrap();
         session.close(volume, handle).unwrap();
-        session.eject(drive).unwrap();
+        session.eject(drive, false).unwrap();
     }
 
     #[test]
@@ -825,7 +846,10 @@ mod tests {
             .unwrap();
 
         media.lock().unwrap().fail_flush = true;
-        assert!(matches!(session.eject(7), Err(Error::Io { .. })));
+        assert!(matches!(
+            session.eject(7, false),
+            Err(EjectError::Unsavable(Error::Io { .. }))
+        ));
         assert!(matches!(session.mount(7, disk.clone()), Err(Error::Busy)));
         assert!(session.volume(volumes[0]).unwrap().is_faulted());
         assert!(session.read_only(volumes[1]).is_ok());
@@ -869,7 +893,7 @@ mod tests {
         core.link(object(file).unwrap(), parent, link.clone())
             .unwrap();
         core.remove(parent, &link, RemoveKind::File).unwrap();
-        session.eject(7).unwrap();
+        session.eject(7, false).unwrap();
 
         let volume = session.mount(7, disk).unwrap()[0];
         let id = session.list(volume, a).unwrap()[0].id;
@@ -880,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn a_faulted_drive_can_be_ejected_once_the_failure_was_reported() {
+    fn a_faulted_drive_is_ejected_only_when_told_to_discard() {
         use crate::scsi::{Disk, fake::FakeUsb};
         use std::sync::{Arc, Mutex};
 
@@ -895,8 +919,13 @@ mod tests {
             .unwrap();
         media.lock().unwrap().fail_flush = true;
         assert_eq!(session.maintain().len(), 1);
-        assert!(session.eject(7).is_err());
-        session.eject(7).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                session.eject(7, false),
+                Err(EjectError::Unsavable(_))
+            ));
+        }
+        session.eject(7, true).unwrap();
         media.lock().unwrap().fail_flush = false;
         assert_eq!(session.mount(7, disk).unwrap().len(), 1);
     }

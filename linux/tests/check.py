@@ -16,6 +16,7 @@ import hashlib
 import mmap
 import os
 import random
+import re
 import resource
 import shutil
 import signal
@@ -35,13 +36,15 @@ def check_kernel_diagnostics():
     diagnostics = subprocess.check_output(["dmesg", "--notime"], text=True)
     markers = ("BUG:", "Oops:", "WARNING:", "panicked", "Call Trace:")
     # KVM can expose an AMD CPU that reports this warning before CarryFS is loaded.
+    # dmesg --notime may still prefix the boot message with the T0 caller ID.
     srso_warning = (
         "Speculative Return Stack Overflow: WARNING: See "
         "https://kernel.org/doc/html/latest/admin-guide/hw-vuln/srso.html for mitigation options."
     )
     failures = [
         line for line in diagnostics.splitlines()
-        if line != srso_warning and any(marker in line for marker in markers)
+        if any(marker in line for marker in markers)
+        and re.sub(r"^\[ *T0\] ", "", line) != srso_warning
     ]
     if failures:
         raise RuntimeError("Kernel diagnostics found:\n" + "\n".join(failures))

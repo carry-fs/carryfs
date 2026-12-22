@@ -295,7 +295,6 @@ fn sync(sb: *mut super_block) -> Result {
     }
     let mut state = volume.lock();
     let flushed = crate::write::flush(sb, &mut state);
-    // Even then: publishing removals is what frees space for the next flush.
     commit::commit(sb, &mut state)?;
     flushed
 }

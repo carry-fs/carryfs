@@ -35,6 +35,7 @@ const OUT_PIECE: usize = 16 << 10;
 const NOT_READY: u8 = 0x2;
 const ILLEGAL_REQUEST: u8 = 0x5;
 const UNIT_ATTENTION: u8 = 0x6;
+const MEDIUM_CHANGED: u8 = 0x28;
 
 pub enum Data<'a> {
     None,
@@ -116,7 +117,6 @@ enum Medium {
     /// The disk may still report the medium it starts with as new.
     Starting,
     Present,
-    /// The capacity and every mounted volume belong to a medium that is gone.
     Replaced,
 }
 
@@ -347,7 +347,7 @@ impl<P: Protocol> Disk<P> {
     }
 
     /// Run a command, retrying the unit attentions a device reports after a
-    /// reset. Once the disk is open, a medium change fails every later command.
+    /// reset.
     fn run(&mut self, cdb: &[u8], data: Data<'_>) -> Result<usize, Failure> {
         let mut batch = [(cdb, data)];
         Ok(self.run_batch(&mut batch)?[0])
@@ -364,7 +364,7 @@ impl<P: Protocol> Disk<P> {
             match self.protocol.commands(batch) {
                 Err(Failure::Sense {
                     key: UNIT_ATTENTION,
-                    asc: 0x28,
+                    asc: MEDIUM_CHANGED,
                     ..
                 }) if self.medium == Medium::Present => self.medium = Medium::Replaced,
                 Err(Failure::Sense {
@@ -534,11 +534,9 @@ pub(crate) mod fake {
         /// The current WCE flag, if the device reports the caching mode page.
         pub write_cache_enabled: Option<bool>,
         pub fail_flush: bool,
-        /// WRITE commands left to fail.
         pub fail_writes: usize,
         /// Commands left to fail with UNIT ATTENTION.
         pub attentions: usize,
-        /// Its additional sense code.
         pub attention: u8,
         /// Data-out transfers larger than this fail with ENOMEM, as usbfs does under memory pressure.
         pub max_out: usize,
@@ -656,8 +654,8 @@ pub(crate) mod fake {
                 0x2a | 0x8a if media.fail_writes > 0 => {
                     media.fail_writes -= 1;
                     self.sense = [0; 18];
-                    self.sense[2] = 0x03; // Medium error.
-                    self.sense[12] = 0x0c; // Write error.
+                    self.sense[2] = 0x03;
+                    self.sense[12] = 0x0c;
                     Phase::Stalled(Self::csw(tag, len, 1))
                 }
                 0x2a | 0x8a => {

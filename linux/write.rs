@@ -1481,8 +1481,6 @@ unsafe extern "C" fn carryfs_preallocate(raw: *mut bindings::inode, offset: u64,
     let result = (|| -> Result {
         let end = offset.checked_add(length).filter(|end| *end <= i64::MAX as u64).ok_or(EFBIG)?;
         let sb = inode.super_block().as_ptr();
-        // Units are allocated one by one, so refuse a range that cannot fit
-        // before the first.
         {
             let mut state = volume::of(sb).lock();
             if state.faulted { return Err(EIO); }

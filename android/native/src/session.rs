@@ -35,7 +35,6 @@ struct Mounted {
     next_link: i64,
     /// The writable range of a CarryFS 0.1.0 volume, mounted read-only until upgraded.
     legacy: Option<Partition>,
-    /// An eject reported that the volume faulted; the next one lets it go.
     fault_reported: bool,
 }
 
@@ -149,8 +148,6 @@ impl Session {
     }
 
     /// Keep all volumes and handles registered until the drive is safe to remove.
-    /// A faulted volume fails one eject, to report its lost changes, and is
-    /// then released: nothing more can be saved.
     pub fn eject(&mut self, drive: i64) -> Result<()> {
         let volumes = || {
             self.volumes
@@ -852,7 +849,6 @@ mod tests {
         let file = session.open(volume, id, true, false).unwrap();
         session.write(volume, file, 0, &[7; 65536]).unwrap();
         media.lock().unwrap().fail_writes = 1;
-        // Reading back held-back bytes sends them.
         assert!(session.read(volume, file, 0, &mut [0; 65536]).is_err());
         assert!(session.sync(volume).is_err());
     }

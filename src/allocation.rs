@@ -169,8 +169,6 @@ struct Range {
     count: u64,
 }
 
-/// Data blocks a transaction has allocated, as one bitmap per touched
-/// allocation group, so a reservation of any size stays small in memory.
 #[derive(Default)]
 struct Allocated {
     groups: BTreeMap<u64, Vec<u8>>,
@@ -211,7 +209,6 @@ impl Allocated {
         }
     }
 
-    /// The highest allocated block of `group`.
     fn last(&self, group: u64) -> Option<u64> {
         let bitmap = self.groups.get(&group)?;
         let index = bitmap.iter().rposition(|byte| *byte != 0)?;
@@ -587,7 +584,6 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             return Err(Error::NoSpace);
         }
         let groups = self.forest.base.blocks.div_ceil(GROUP);
-        // Runs are logged as they are taken, so a failure part way is undone too.
         let logged = self.allocation_log.len();
         let mut needed = count;
         // Without per-group free-space summaries, even full groups require a

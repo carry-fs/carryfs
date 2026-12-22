@@ -153,8 +153,6 @@ pub struct Partition {
     /// Consecutive writes not yet sent, starting at `pending_at`.
     pending: Vec<u8>,
     pending_at: u64,
-    /// A write failed. The core already took it as written, so nothing after
-    /// it may reach the disk.
     failed: bool,
     /// Recent reads by offset, oldest first. Any write clears them.
     recent: Vec<(u64, Vec<u8>)>,

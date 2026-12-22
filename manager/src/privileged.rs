@@ -28,8 +28,6 @@ pub const FLAG: &str = "--privileged-helper";
 const ADAPTER: &str = "/Library/Filesystems/carryfs.fs/Contents/Resources/mount_carryfs";
 
 static HELPER: Mutex<Option<UnixStream>> = Mutex::new(None);
-/// Whether `HELPER` holds a connection. A worker keeps `HELPER` locked through
-/// the password dialog and slow requests, and the UI must not wait for it.
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
 
 pub fn unlocked() -> bool {

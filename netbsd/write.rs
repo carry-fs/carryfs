@@ -320,8 +320,7 @@ fn pending_unit<'a>(
     Ok(&mut state.pending.units[at].data[..])
 }
 
-/// Write the pending units and record them. The caller holds the lock. After
-/// an error they stay pending, so the next flush writes them once space frees.
+/// Write the pending units and record them. The caller holds the lock.
 pub(crate) fn flush(sb: *mut super_block, state: &mut Locked<'_>) -> Result {
     if state.pending.units.is_empty() {
         return Ok(());
@@ -512,15 +511,15 @@ fn check_space(sb: *mut super_block, object: u64, offset: u64, end: u64) -> Resu
     if fits(&state, last - first) {
         return Ok(());
     }
-    // Rewriting mapped blocks borrows from the reserve instead.
     let blocks = last - first - mapped(sb, &state, object, first, last)?;
     if blocks == 0 || fits(&state, blocks) {
         return Ok(());
     }
     flush(sb, &mut state)?;
-    // The first commit retires replaced blocks and the second reclaims them.
     commit::commit(sb, &mut state)?;
-    commit::commit(sb, &mut state)?;
+    while !fits(&state, blocks) && state.reclaim_pending {
+        commit::commit(sb, &mut state)?;
+    }
     if fits(&state, blocks) {
         Ok(())
     } else {

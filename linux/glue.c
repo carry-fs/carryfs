@@ -117,7 +117,6 @@ static int carryfs_init_fs_context(struct fs_context *fc)
 	if (!opts)
 		return -ENOMEM;
 	if (fc->purpose == FS_CONTEXT_FOR_RECONFIGURE) {
-		/* Every inode has the mount's owner. */
 		opts->uid = d_inode(fc->root)->i_uid;
 		opts->gid = d_inode(fc->root)->i_gid;
 	} else {

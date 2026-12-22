@@ -367,8 +367,7 @@ impl State {
         self.damaged = None;
         self.selected = None;
     }
-    /// Whether a task is running, which the status then says: it refuses others.
-    fn busy(&mut self) -> bool {
+    fn refuse_if_busy(&mut self) -> bool {
         if self.pending.is_some() {
             self.status = format!("Wait for “{}” to finish, then try again.", self.task);
         }
@@ -381,7 +380,7 @@ impl State {
         tx: &mut Tx,
         job: impl FnOnce(Arc<operation::Control>) -> platform::Result<Update> + Send + 'static,
     ) {
-        if self.busy() {
+        if self.refuse_if_busy() {
             return;
         }
         // Discovery and installs leave the volume alone; other tasks may need it.
@@ -493,7 +492,6 @@ impl State {
         self.check(Check::Data, tx);
         true
     }
-    /// The disk `id` and its partitions in `devices`, wherever they are mounted.
     fn contents(devices: &[Device], id: &str) -> Vec<Device> {
         devices
             .iter()
@@ -531,7 +529,7 @@ impl State {
         tx: &mut Tx,
         job: impl FnOnce(Arc<operation::Control>) -> platform::Result<Update> + Send + 'static,
     ) {
-        if self.busy() {
+        if self.refuse_if_busy() {
             return;
         }
         if let Some(sheet) = &mut self.sheet {
@@ -540,7 +538,7 @@ impl State {
         self.start(name, cancellable, tx, job);
     }
     fn open(&mut self, path: PathBuf, tx: &mut Tx) {
-        if self.busy() {
+        if self.refuse_if_busy() {
             return;
         }
         let requested_target = path.display().to_string();
@@ -552,7 +550,7 @@ impl State {
         self.target = requested_target;
     }
     fn select_device(&mut self, device: Device, tx: &mut Tx) {
-        if self.busy() {
+        if self.refuse_if_busy() {
             return;
         }
         let requested_target = format!("{} · {}", device.name, device.id);
@@ -676,7 +674,7 @@ impl State {
         });
     }
     fn erase(&mut self, tx: &mut Tx) {
-        if self.busy() {
+        if self.refuse_if_busy() {
             return;
         }
         let Some(device) = self.device.clone() else {
@@ -717,7 +715,7 @@ impl State {
     }
     #[cfg(not(windows))]
     fn unlock(&mut self, tx: &mut Tx) {
-        if self.busy() {
+        if self.refuse_if_busy() {
             return;
         }
         if unlocked() {
@@ -745,7 +743,7 @@ impl State {
         });
     }
     fn device_action(&mut self, action: DeviceAction, tx: &mut Tx) {
-        if self.busy() {
+        if self.refuse_if_busy() {
             return;
         }
         if let Some(device) = self.device.clone() {

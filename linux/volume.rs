@@ -460,10 +460,7 @@ unsafe extern "C" fn carryfs_stop_timer(sb: *mut bindings::super_block) {
     }
 }
 
-/// Stop the periodic commit of a volume being remounted read-only, or restart
-/// it. glue.c has synced the volume, and the VFS admits no writers meanwhile.
-/// A volume mounted read-only has no workspace list to write with, and a
-/// faulted one needs its state read again: both need a new mount.
+/// glue.c has synced the volume, and the VFS admits no writers meanwhile.
 #[no_mangle]
 unsafe extern "C" fn carryfs_set_read_only(sb: *mut bindings::super_block, read_only: bool) -> c_int {
     let volume = of(sb);

@@ -29,7 +29,6 @@ fn cli() -> Result<Command> {
 /// standard input and reads `/dev/fd/0`.
 fn device_source(command: &mut Command, device: &crate::platform::Device) -> Result<()> {
     let file = crate::platform::device_file(device)?;
-    // Recheck after authorization, as `platform::open_device` does.
     crate::platform::details(device)?;
     command
         .stdin(file)

@@ -189,8 +189,6 @@ fn parse(name: &[u8]) -> Result<(KVec<u8>, KVec<u8>)> {
     Ok((stored, folded))
 }
 
-/// Refuse a change that can grow the catalog when it would eat into the space
-/// that removals need.
 fn require_headroom(state: &State) -> Result {
     if state.free_blocks() < HEADROOM {
         return Err(ENOSPC);

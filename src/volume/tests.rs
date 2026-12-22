@@ -2792,7 +2792,6 @@ fn damaged_file_data_leaves_the_volume_usable() {
     let mut kept = [0; 4];
     volume.read(&other, 0, &mut kept).unwrap();
     assert_eq!(&kept, b"kept");
-    // Replacing the whole unit needs none of its damaged bytes.
     volume.write(&file, 0, &vec![9; 65536]).unwrap();
     assert_eq!(volume.read(&file, 0, &mut [0; 65536]).unwrap(), 65536);
     volume.close_handle(file).unwrap();

@@ -253,7 +253,6 @@ pub fn discover() -> Result<Vec<Device>> {
     #[cfg(target_os = "macos")]
     {
         let devices = parse_inventory(&diskutil(&["list", "-plist"])?)?;
-        // A disk can vanish or fail to answer meanwhile; keep what the list said.
         Ok(devices
             .into_iter()
             .map(|device| {
@@ -591,7 +590,6 @@ fn erase_with_diskutil(fresh: &Device, name: &str) -> Result<String> {
 
 /// Let an unmounted CarryFS partition store permissions and the hidden flag.
 pub fn upgrade(device: &Device) -> Result<String> {
-    // Ask first: the device can change while the password dialog is open.
     #[cfg(target_os = "macos")]
     crate::privileged::unlock()?;
     let fresh = details(device)?;

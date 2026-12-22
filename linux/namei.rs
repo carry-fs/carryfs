@@ -212,8 +212,6 @@ fn entry_value(target: u64, kind: u8, stored: &[u8]) -> Result<KVec<u8>> {
     Ok(value)
 }
 
-/// Refuse a change that can grow the catalog when it would eat into the space
-/// that removals need.
 fn require_headroom(state: &State) -> Result {
     if crate::reserve::available(state) < HEADROOM {
         return Err(ENOSPC);

@@ -294,8 +294,10 @@ fn sync(sb: *mut super_block) -> Result {
         return Ok(());
     }
     let mut state = volume.lock();
-    crate::write::flush(sb, &mut state)?;
-    commit::commit(sb, &mut state)
+    let flushed = crate::write::flush(sb, &mut state);
+    // Even then: publishing removals is what frees space for the next flush.
+    commit::commit(sb, &mut state)?;
+    flushed
 }
 
 /// `VFS_SYNC`: publish the open transaction.

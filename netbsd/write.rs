@@ -19,7 +19,7 @@ use kernel::prelude::*;
 
 use crate::edit::{Disk, Txn};
 use crate::file::{carryfs_write_runs, read_unit, unit_blocks, unit_valid, Run, UNIT_BLOCKS};
-use crate::namei::{begin, edit, now, read_record, set_time, set_u64, txn, write_record, ALLOCATED, CHANGED, MODIFIED, SIZE};
+use crate::namei::{begin, edit, now, read_record, set_time, set_u64, txn, write_record, ALLOCATED, CHANGED, HEADROOM, MODIFIED, SIZE};
 use crate::node::Time;
 use crate::ondisk::crc::{DataUnitCrc, UNIT_BYTES};
 use crate::ondisk::format::{
@@ -27,7 +27,7 @@ use crate::ondisk::format::{
     EXTENT_UNWRITTEN, MAINTENANCE_RESERVE,
 };
 use crate::tree::{self, be_u64, le_u64, Tree};
-use crate::volume::{Locked, State};
+use crate::volume::{of, Locked, State};
 use crate::{commit, errno, status};
 
 unsafe extern "C" {
@@ -320,7 +320,8 @@ fn pending_unit<'a>(
     Ok(&mut state.pending.units[at].data[..])
 }
 
-/// Write the pending units and record them. The caller holds the lock.
+/// Write the pending units and record them. The caller holds the lock. After
+/// an error they stay pending, so the next flush writes them once space frees.
 pub(crate) fn flush(sb: *mut super_block, state: &mut Locked<'_>) -> Result {
     if state.pending.units.is_empty() {
         return Ok(());
@@ -338,13 +339,18 @@ pub(crate) fn flush(sb: *mut super_block, state: &mut Locked<'_>) -> Result {
         spare: KVec::new(),
     };
     let result = write_pending(sb, state, &mut batch);
+    if result.is_err() {
+        state.pending.units = batch.units;
+        state.pending.owners = batch.owners;
+        return result;
+    }
     for unit in batch.units {
         if state.pending.spare.len() < PENDING_UNITS {
             // Only a cache: a buffer that finds no room is freed.
             let _ = state.pending.spare.push(unit.data, GFP_KERNEL);
         }
     }
-    result
+    Ok(())
 }
 
 /// Write `pending`'s units to new blocks, replacing their extents and
@@ -489,6 +495,39 @@ fn record(
     write_record(state, disk, object, &record)
 }
 
+/// Whether `VOP_WRITE` may dirty bytes `offset..end` of `object`: writeback
+/// reports ENOSPC too late for the writer to see it.
+#[no_mangle]
+unsafe extern "C" fn carryfs_rust_check_space(sb: *mut super_block, object: u64, offset: u64, end: u64) -> c_int {
+    status(check_space(sb, object, offset, end))
+}
+
+fn check_space(sb: *mut super_block, object: u64, offset: u64, end: u64) -> Result {
+    let mut state = of(sb).lock();
+    let first = offset / UNIT_BYTES as u64 * UNIT_BLOCKS;
+    let last = end.div_ceil(UNIT_BYTES as u64) * UNIT_BLOCKS;
+    let fits = |state: &State, blocks: u64| {
+        state.free_blocks() >= blocks + state.pending.units.len() as u64 * UNIT_BLOCKS + HEADROOM
+    };
+    if fits(&state, last - first) {
+        return Ok(());
+    }
+    // Rewriting mapped blocks borrows from the reserve instead.
+    let blocks = last - first - mapped(sb, &state, object, first, last)?;
+    if blocks == 0 || fits(&state, blocks) {
+        return Ok(());
+    }
+    flush(sb, &mut state)?;
+    // The first commit retires replaced blocks and the second reclaims them.
+    commit::commit(sb, &mut state)?;
+    commit::commit(sb, &mut state)?;
+    if fits(&state, blocks) {
+        Ok(())
+    } else {
+        Err(ENOSPC)
+    }
+}
+
 /// `VOP_STRATEGY` write: `len` bytes at `data` are `object`'s from
 /// `offset`, page-aligned, of a file whose size in the page cache is
 /// `cached`. The times are the vnode's; `allocated` gets the file's
@@ -576,6 +615,9 @@ fn truncate(sb: *mut super_block, object: u64, size: u64) -> Result<u64> {
     let old = {
         // The written-back pages first: the catalog then holds all data.
         let mut state = begin(sb)?;
+        if size == 0 {
+            state.pending.discard(object);
+        }
         flush(sb, &mut state)?;
         le_u64(&read_record(sb, &state, object)?, SIZE)
     };

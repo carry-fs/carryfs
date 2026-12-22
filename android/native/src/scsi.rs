@@ -514,6 +514,8 @@ pub(crate) mod fake {
         /// The current WCE flag, if the device reports the caching mode page.
         pub write_cache_enabled: Option<bool>,
         pub fail_flush: bool,
+        /// WRITE commands left to fail.
+        pub fail_writes: usize,
         /// Commands left to fail with UNIT ATTENTION.
         pub attentions: usize,
         /// Data-out transfers larger than this fail with ENOMEM, as usbfs does under memory pressure.
@@ -539,6 +541,7 @@ pub(crate) mod fake {
                     rejects_flush: false,
                     write_cache_enabled: None,
                     fail_flush: false,
+                    fail_writes: 0,
                     attentions: 1,
                     max_out: usize::MAX,
                 })),
@@ -626,6 +629,13 @@ pub(crate) mod fake {
                         }
                     }
                     data_in(data)
+                }
+                0x2a | 0x8a if media.fail_writes > 0 => {
+                    media.fail_writes -= 1;
+                    self.sense = [0; 18];
+                    self.sense[2] = 0x03; // Medium error.
+                    self.sense[12] = 0x0c; // Write error.
+                    Phase::Stalled(Self::csw(tag, len, 1))
                 }
                 0x2a | 0x8a => {
                     media.writes += 1;

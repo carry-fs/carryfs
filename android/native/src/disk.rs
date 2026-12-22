@@ -153,6 +153,9 @@ pub struct Partition {
     /// Consecutive writes not yet sent, starting at `pending_at`.
     pending: Vec<u8>,
     pending_at: u64,
+    /// A write failed. The core already took it as written, so nothing after
+    /// it may reach the disk.
+    failed: bool,
     /// Recent reads by offset, oldest first. Any write clears them.
     recent: Vec<(u64, Vec<u8>)>,
     /// End of the last read, to spot a sequential reader.
@@ -182,6 +185,7 @@ impl Partition {
             degraded_gpt: false,
             pending: Vec::new(),
             pending_at: 0,
+            failed: false,
             recent: Vec::new(),
             read_end: u64::MAX,
             ahead: Arc::default(),
@@ -208,6 +212,11 @@ impl Partition {
 
     /// Write out the held-back bytes.
     fn send(&mut self) -> Result<()> {
+        if self.failed {
+            return Err(usb_error("write disk")(io::Error::other(
+                "an earlier USB write failed",
+            )));
+        }
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -216,7 +225,10 @@ impl Partition {
             .disk()?
             .write_at(at, &self.pending)
             .map_err(usb_error("write disk"));
-        self.pending.clear();
+        match result {
+            Ok(()) => self.pending.clear(),
+            Err(_) => self.failed = true,
+        }
         result
     }
 

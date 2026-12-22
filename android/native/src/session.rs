@@ -823,6 +823,29 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_write_is_not_forgotten() {
+        use crate::scsi::{Disk, fake::FakeUsb};
+        use std::sync::{Arc, Mutex};
+
+        let transport = FakeUsb::new(512, 300 * MIB);
+        let media = transport.media.clone();
+        let disk: SharedDisk = Arc::new(Mutex::new(Disk::open(transport).unwrap()));
+        format(&disk, 0, 300 * MIB);
+        let mut session = Session::default();
+        let volume = session.mount(7, disk).unwrap()[0];
+        let id = session
+            .create(volume, ROOT.get() as i64, "data", false)
+            .unwrap();
+        session.sync(volume).unwrap();
+        let file = session.open(volume, id, true, false).unwrap();
+        session.write(volume, file, 0, &[7; 65536]).unwrap();
+        media.lock().unwrap().fail_writes = 1;
+        // Reading back held-back bytes sends them.
+        assert!(session.read(volume, file, 0, &mut [0; 65536]).is_err());
+        assert!(session.sync(volume).is_err());
+    }
+
+    #[test]
     fn create_numbers_taken_names() {
         let (mut session, volume, _) = mounted();
         let root = ROOT.get() as i64;

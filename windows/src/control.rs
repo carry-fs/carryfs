@@ -28,8 +28,10 @@ use crate::{Result, wide};
 
 pub const PIPE: &str = r"\\.\pipe\CarryFS";
 
-/// SYSTEM and administrators get full access; interactive users read and write.
-const SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+/// SYSTEM and administrators get full access. Interactive users get
+/// FILE_GENERIC_READ and FILE_WRITE_DATA: GENERIC_WRITE would also let them
+/// create an instance of the pipe and pose as the service.
+const SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12008b;;;IU)";
 
 /// Requests are short; a longer line is refused rather than buffered.
 const MAX_REQUEST: u64 = 512;

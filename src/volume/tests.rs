@@ -1413,7 +1413,7 @@ fn read_verifies_backed_units_holes_and_padding() {
     flip(&mut volume, firsts[1] + 3, 17);
     assert!(matches!(
         volume.read(&file, 65_536, &mut across),
-        Err(Error::Corruption {
+        Err(Error::DamagedData {
             reason: "file data checksum mismatch",
             ..
         })
@@ -1424,7 +1424,7 @@ fn read_verifies_backed_units_holes_and_padding() {
     flip(&mut volume, firsts[2], 100);
     assert!(matches!(
         volume.read(&file, 3 * 65_536, &mut across),
-        Err(Error::Corruption {
+        Err(Error::DamagedData {
             reason: "nonzero data past EOF",
             ..
         })
@@ -1504,7 +1504,7 @@ fn contiguous_reads_verify_group_boundaries_partial_units_and_device_errors() {
     out.fill(0xff);
     assert!(matches!(
         volume.read(&file, offset as u64, &mut out[..2 * UNIT_BYTES + 1]),
-        Err(Error::Corruption {
+        Err(Error::DamagedData {
             reason: "file data checksum mismatch",
             ..
         })
@@ -1513,7 +1513,7 @@ fn contiguous_reads_verify_group_boundaries_partial_units_and_device_errors() {
     media.borrow_mut().durable.get_mut(&blocks[2]).unwrap().0[17] = 1;
     assert!(matches!(
         volume.read(&file, offset as u64, &mut out),
-        Err(Error::Corruption {
+        Err(Error::DamagedData {
             reason: "nonzero data past EOF",
             ..
         })
@@ -1552,7 +1552,7 @@ fn contiguous_full_units_cross_checksum_groups_and_reject_damage() {
     media.borrow_mut().durable.get_mut(&blocks[1]).unwrap().0[20] ^= 1;
     assert!(matches!(
         volume.read(&file, offset as u64, &mut out),
-        Err(Error::Corruption {
+        Err(Error::DamagedData {
             reason: "file data checksum mismatch",
             ..
         })
@@ -1880,20 +1880,10 @@ fn damaged_units_accept_only_complete_overwrites() {
     let generation = volume.info().unwrap().generation;
     assert!(matches!(
         volume.write(&file, 100, b"partial"),
-        Err(Error::Corruption { .. })
+        Err(Error::DamagedData { .. })
     ));
     assert_eq!(volume.info().unwrap().generation, generation);
 
-    assert!(matches!(
-        volume.write(&file, 0, &pattern(9)),
-        Err(Error::Faulted)
-    ));
-    volume.close_handle(file).unwrap();
-    let mut volume =
-        Volume::open(FaultDevice::new(durable(&volume), MountMode::ReadWrite)).unwrap();
-    let file = volume
-        .open_file(ROOT, &name("damaged.bin"), Access::ReadWrite)
-        .unwrap();
     let replacement = pattern(9);
     assert_eq!(volume.write(&file, 0, &replacement).unwrap(), 65_536);
     let mut out = vec![0; 2 * 65_536];
@@ -2735,60 +2725,38 @@ fn inspection_returns_destination_io_errors_without_reporting_source_damage() {
 }
 
 #[test]
-fn regression_corruption_must_fault_mutations() {
-    for detect_by_write in [false, true] {
-        let mut volume = opened();
-        let (_, firsts) = backed_file(
-            &mut volume,
-            "bad",
-            131072,
-            &[(0, vec![7; 65536]), (1, vec![9; 65536])],
+fn damaged_file_data_leaves_the_volume_usable() {
+    let mut volume = opened();
+    let (_, firsts) = backed_file(&mut volume, "bad", 65536, &[(0, vec![7; 65536])]);
+    volume.set_deferred_checkpoints(true).unwrap();
+    let other = volume.create_file(ROOT, name("unsynced")).unwrap();
+    volume.write(&other, 0, b"kept").unwrap();
+    let file = volume
+        .open_file(ROOT, &name("bad"), Access::ReadWrite)
+        .unwrap();
+    let media = volume.device.as_ref().unwrap().media.clone();
+    media.borrow_mut().durable.get_mut(&firsts[0]).unwrap().0[17] ^= 1;
+    for result in [
+        volume.read(&file, 0, &mut [0; 1]),
+        volume.write(&file, 17, b"x"),
+    ] {
+        assert!(
+            matches!(result, Err(Error::DamagedData { .. })),
+            "{result:?}"
         );
-        let file = volume
-            .open_file(ROOT, &name("bad"), Access::ReadWrite)
-            .unwrap();
-        let media = volume.device.as_ref().unwrap().media.clone();
-        media.borrow_mut().durable.get_mut(&firsts[0]).unwrap().0[17] ^= 1;
-        let failure = if detect_by_write {
-            volume.write(&file, 17, b"x")
-        } else {
-            volume.read(&file, 0, &mut [0; 1])
-        };
-        assert!(matches!(failure, Err(Error::Corruption { .. })));
-        let events = media.borrow().events.len();
-        assert!(matches!(
-            volume.write(&file, 65536, &vec![5; 65536]),
-            Err(Error::Faulted)
-        ));
-        assert!(matches!(volume.write(&file, 0, b""), Err(Error::Faulted)));
-        assert!(matches!(volume.truncate(&file, 0), Err(Error::Faulted)));
-        assert!(matches!(
-            volume.set_attributes(&file, AttributeChange::default()),
-            Err(Error::Faulted)
-        ));
-        assert!(matches!(
-            volume.create_file(ROOT, name("new")),
-            Err(Error::Faulted)
-        ));
-        assert!(matches!(
-            volume.remove(ROOT, &name("bad"), RemoveKind::File),
-            Err(Error::Faulted)
-        ));
-        assert!(matches!(
-            volume.rename(ROOT, &name("bad"), ROOT, name("bad"), Replace::Allowed),
-            Err(Error::Faulted)
-        ));
-        assert!(matches!(volume.sync(), Err(Error::Faulted)));
-        let mut good = [0; 1];
-        assert_eq!(volume.read(&file, 65536, &mut good).unwrap(), 1);
-        assert_eq!(good, [9]);
-        volume.close_handle(file).unwrap();
-        let reader = volume.open_file(ROOT, &name("bad"), Access::Read).unwrap();
-        assert_eq!(volume.read(&reader, 65536, &mut good).unwrap(), 1);
-        volume.close_handle(reader).unwrap();
-        assert!(matches!(volume.eject(), Err(Error::Faulted)));
-        assert_eq!(media.borrow().events.len(), events);
     }
+    assert!(!volume.is_faulted());
+    volume.sync().unwrap();
+    let mut kept = [0; 4];
+    volume.read(&other, 0, &mut kept).unwrap();
+    assert_eq!(&kept, b"kept");
+    // Replacing the whole unit needs none of its damaged bytes.
+    volume.write(&file, 0, &vec![9; 65536]).unwrap();
+    assert_eq!(volume.read(&file, 0, &mut [0; 65536]).unwrap(), 65536);
+    volume.close_handle(file).unwrap();
+    volume.close_handle(other).unwrap();
+    volume.sync().unwrap();
+    checked(&volume);
 }
 
 #[test]

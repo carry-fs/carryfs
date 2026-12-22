@@ -1874,7 +1874,10 @@ pub fn status(error: &Error) -> NtStatus {
             eprintln!("carryfs: {error}");
             STATUS_UNEXPECTED_IO_ERROR
         }
-        Error::Corrupt(_) | Error::Corruption { .. } | Error::UnsupportedFormat => {
+        Error::Corrupt(_)
+        | Error::Corruption { .. }
+        | Error::DamagedData { .. }
+        | Error::UnsupportedFormat => {
             eprintln!("carryfs: {error}");
             STATUS_FILE_CORRUPT_ERROR
         }

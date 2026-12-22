@@ -471,7 +471,7 @@ fn wrong_address_writes_are_reported_by_scrub_or_rejected_but_never_repaired() {
             let mut bytes = vec![0; UNIT_BYTES];
             let error = reader.read(&handle, 0, &mut bytes).unwrap_err();
             assert!(
-                matches!(error, Error::Corruption { .. }),
+                matches!(error, Error::DamagedData { .. }),
                 "{file}: {error:?}"
             );
             reader.close_handle(handle).unwrap();

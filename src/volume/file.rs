@@ -835,7 +835,7 @@ fn read_contiguous<D: BlockDevice>(
                 reason: "backed data unit has no checksum",
             })?;
         if data_unit_crc(&forest.base.uuid, object, unit, unit_bytes)? != crc {
-            return Err(Error::Corruption {
+            return Err(Error::DamagedData {
                 block,
                 reason: "file data checksum mismatch",
             });
@@ -946,14 +946,14 @@ pub(super) fn inspect_unit<D: BlockDevice>(
     }
     let block = first_physical.unwrap_or_default();
     if !all_zero(&bytes[valid..]) {
-        return Err(UnitError::Data(Error::Corruption {
+        return Err(UnitError::Data(Error::DamagedData {
             block,
             reason: "nonzero data past EOF",
         }));
     }
     bytes.truncate(valid);
     if data_unit_crc(&forest.base.uuid, object, unit, &bytes)? != crc {
-        return Err(UnitError::Data(Error::Corruption {
+        return Err(UnitError::Data(Error::DamagedData {
             block,
             reason: "file data checksum mismatch",
         }));

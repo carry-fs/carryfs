@@ -101,7 +101,7 @@ impl From<&Error> for Failure {
                  may be failing."
             }
             Error::NoSpace => "The disk is full.",
-            Error::Corrupt(_) | Error::Corruption { .. } => {
+            Error::Corrupt(_) | Error::Corruption { .. } | Error::DamagedData { .. } => {
                 "CarryFS found damaged data on the disk."
             }
             Error::Faulted => "An earlier error stopped CarryFS from saving.",

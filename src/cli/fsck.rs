@@ -109,7 +109,11 @@ pub(crate) fn main(args: Vec<OsString>) -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             let code = match error.downcast_ref::<carryfs_core::Error>() {
-                Some(carryfs_core::Error::Corrupt(_) | carryfs_core::Error::Corruption { .. }) => 4,
+                Some(
+                    carryfs_core::Error::Corrupt(_)
+                    | carryfs_core::Error::Corruption { .. }
+                    | carryfs_core::Error::DamagedData { .. },
+                ) => 4,
                 _ => 8,
             };
             eprintln!("fsck.carryfs: {error}");

@@ -707,7 +707,8 @@ remain distinct from ASCII letters.
 | Writable open of a revision 1 volume | NeedsUpgrade; no writes |
 | Malformed metadata or checksum mismatch | Corruption with object/block/unit context |
 | I/O error during output or mirroring | Faulted instance; no further mutation/reclamation |
-| Corruption discovered on a writable volume | Fault mutation/reclamation; allow only independently verified reads |
+| File data checksum mismatch | Error for that request only; the volume stays writable |
+| Metadata corruption discovered on a writable volume | Fault mutation/reclamation; allow only independently verified reads |
 | Failed sync/eject | Return error; never report safe removal |
 
 A read-only structural check validates root selection, tree identity/order,

@@ -128,6 +128,9 @@ use error::{code::ENOMEM, Result};
 /// A vector whose growth reports failure, like the Linux kernel's `KVec`.
 pub struct KVec<T>(alloc::vec::Vec<T>);
 
+/// Linux's vector that falls back to `vmalloc`, which `kmem_alloc` does here.
+pub type KVVec<T> = KVec<T>;
+
 impl<T> KVec<T> {
     pub const fn new() -> Self {
         Self(alloc::vec::Vec::new())
@@ -444,5 +447,5 @@ pub mod prelude {
     pub use crate::alloc_flags::GFP_KERNEL;
     pub use crate::error::code::*;
     pub use crate::error::{Error, Result};
-    pub use crate::{pr_err, pr_info, pr_warn, KBox, KVec};
+    pub use crate::{pr_err, pr_info, pr_warn, KBox, KVVec, KVec};
 }

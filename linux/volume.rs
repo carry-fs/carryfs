@@ -43,8 +43,9 @@ pub(crate) struct State {
     pub(crate) root: Root,
     /// The open transaction of a writable mount.
     pub(crate) txn: Option<Txn>,
-    /// The committed workspace list of a writable mount.
-    pub(crate) slots: KVec<u64>,
+    /// The committed workspace list of a writable mount. About 100 KiB, too
+    /// large to need contiguous memory at every commit.
+    pub(crate) slots: KVVec<u64>,
     /// Set after a failed publication or an edit that stopped part-way;
     /// FORMAT.md section 3 allows no further mutation until remount.
     pub(crate) faulted: bool,
@@ -582,7 +583,7 @@ unsafe fn fill_super(sb: *mut bindings::super_block, uid: u32, gid: u32, silent:
             state <- new_mutex!(State {
                 root,
                 txn: None,
-                slots: KVec::new(),
+                slots: KVVec::new(),
                 faulted: false,
                 hint: 0,
                 timer: 0,

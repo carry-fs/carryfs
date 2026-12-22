@@ -40,8 +40,11 @@ object Native {
     /** Mount the CarryFS volumes of a disk image, standing in for a USB drive. */
     @JvmStatic external fun mountImage(drive: Long, path: String): LongArray
     @JvmStatic external fun takeMountWarning(drive: Long): String
-    /** Close every file, publish, and release the drive. */
-    @JvmStatic external fun eject(drive: Long)
+    /**
+     * Publish and release the drive. Returns null, or keeps the drive mounted and returns why a volume can no
+     * longer publish. [discardUnsavable] releases it anyway, without that volume's unpublished changes.
+     */
+    @JvmStatic external fun eject(drive: Long, discardUnsavable: Boolean): String?
     /** Forget a drive that was unplugged. Unpublished changes are lost. */
     @JvmStatic external fun detach(drive: Long)
 

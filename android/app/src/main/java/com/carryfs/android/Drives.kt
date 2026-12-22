@@ -36,6 +36,9 @@ object Drives {
         @Volatile var status = emptyMap<Long, VolumeStatus>()
             private set
 
+        /** The user was told that unsaved changes are lost, so the next eject discards them. */
+        var lossReported = false
+
         fun refresh() {
             status = volumes.associateWith { volume ->
                 VolumeStatus(
@@ -131,10 +134,13 @@ object Drives {
         changed(context)
     }
 
-    /** Release the drive only after all its volumes publish successfully. */
+    /** Release the drive only after its volumes publish, or after the user was told that one can't. */
     fun eject(context: Context, key: Long) = synchronized(lock(key)) {
         val drive = drives[key] ?: return@synchronized
-        Native.eject(key)
+        Native.eject(key, drive.lossReported)?.let { reason ->
+            drive.lossReported = true
+            throw IOException("${reason.trimEnd('.')}. Unsaved changes are lost. Eject again to release the drive")
+        }
         drives.remove(key)
         drive.release()
         changed(context)

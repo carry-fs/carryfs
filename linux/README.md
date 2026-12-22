@@ -23,7 +23,7 @@ checks each of these, says which is missing, and builds the module. CI (the
 
 | Distribution | Kernel | Packages |
 |---|---|---|
-| Ubuntu 26.04 | 7.0 | `linux-headers-$(uname -r) linux-lib-rust-$(uname -r) rustc-1.93` |
+| Ubuntu 26.04 | 7.0, 7.3 | `linux-headers-$(uname -r) linux-lib-rust-$(uname -r) rustc-1.93` |
 | Fedora 45 | 7.2 | `kernel-devel rust` |
 | Arch | 7.2 | `linux-headers rust` |
 

@@ -46,13 +46,17 @@ pub fn lock() {
     }
 }
 
+/// Proof that the administrator approved. Approval takes time, so check the
+/// device after getting it.
+pub struct Unlocked(());
+
 /// Ask for administrator approval once; later calls reuse the helper.
-pub fn unlock() -> Result<()> {
+pub fn unlock() -> Result<Unlocked> {
     let mut helper = HELPER
         .lock()
         .map_err(|_| "The administrator helper is unavailable")?;
     if helper.is_some() {
-        return Ok(());
+        return Ok(Unlocked(()));
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -69,7 +73,7 @@ pub fn unlock() -> Result<()> {
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir(&directory);
     set_helper(&mut helper, Some(result?));
-    Ok(())
+    Ok(Unlocked(()))
 }
 
 fn start(listener: &UnixListener, socket: &Path) -> Result<UnixStream> {
@@ -182,8 +186,7 @@ pub fn open_device(id: &str) -> Result<File> {
 }
 
 /// Let the volume on `id` store permissions with the installed adapter.
-pub fn upgrade(id: &str) -> Result<String> {
-    unlock()?;
+pub fn upgrade(_: &Unlocked, id: &str) -> Result<String> {
     output(request(json!({"op": "upgrade", "device": id}))?.0)
 }
 

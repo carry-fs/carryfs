@@ -246,6 +246,17 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
+    /// Drop the written units, keeping their buffers.
+    fn written(&mut self) {
+        self.owners = KVec::new();
+        for unit in core::mem::take(&mut self.units) {
+            if self.spare.len() < PENDING_UNITS {
+                // Only a cache: a buffer that finds no room is freed.
+                let _ = self.spare.push(unit.data, GFP_KERNEL);
+            }
+        }
+    }
+
     fn position(&self, object: u64, index: u64) -> core::result::Result<usize, usize> {
         self.units
             .binary_search_by(|unit| (unit.object, unit.index).cmp(&(object, index)))
@@ -332,23 +343,12 @@ pub(crate) fn flush(sb: *mut super_block, state: &mut Locked<'_>) -> Result {
     if state.txn.is_none() {
         state.txn = Some(Txn::new(&state.root, state.hint)?);
     }
-    let mut batch = Pending {
-        units: core::mem::take(&mut state.pending.units),
-        owners: core::mem::take(&mut state.pending.owners),
-        spare: KVec::new(),
-    };
-    let result = write_pending(sb, state, &mut batch);
-    if result.is_err() {
-        state.pending.units = batch.units;
-        state.pending.owners = batch.owners;
-        return result;
-    }
-    for unit in batch.units {
-        if state.pending.spare.len() < PENDING_UNITS {
-            // Only a cache: a buffer that finds no room is freed.
-            let _ = state.pending.spare.push(unit.data, GFP_KERNEL);
-        }
-    }
+    // Out of `state` only while it is borrowed; a failed batch stays pending.
+    let mut pending = core::mem::take(&mut state.pending);
+    let result = write_pending(sb, state, &mut pending);
+    state.pending = pending;
+    result?;
+    state.pending.written();
     Ok(())
 }
 

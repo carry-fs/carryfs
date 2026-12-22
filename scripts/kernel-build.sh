@@ -31,6 +31,16 @@ config=$kdir/include/config/auto.conf
 echo "kernel-build: headers $kdir"
 
 grep -q '^CONFIG_RUST=y' "$config" || fail "this kernel is built without Rust support (CONFIG_RUST)"
+# Ubuntu's HWE headers link rust/ to a directory no package provides. Build
+# against links to the headers and the installed libraries instead.
+libraries=${kdir/linux-headers-/linux-lib-rust-}/rust
+if [[ ! -e $kdir/rust && -f $libraries/libkernel.rmeta ]]; then
+	overlay=$(mktemp -d)
+	trap 'rm -rf "$overlay"' EXIT
+	find "$kdir" -mindepth 1 -maxdepth 1 ! -name rust -exec ln -s -t "$overlay" {} +
+	ln -s "$libraries" "$overlay/rust"
+	kdir=$overlay
+fi
 [[ -f $kdir/rust/libkernel.rmeta ]] ||
 	fail "the headers lack the kernel's Rust libraries (rust/libkernel.rmeta); Ubuntu ships them as linux-lib-rust-<version>"
 

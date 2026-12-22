@@ -16,6 +16,7 @@ struct writeback_control;
 
 /* Implemented in Rust. */
 int carryfs_fill_super(struct super_block *sb, u32 uid, u32 gid, int silent);
+void carryfs_owner(struct super_block *sb, kuid_t *uid, kgid_t *gid);
 void carryfs_free_volume(void *volume);
 void carryfs_stop_timer(struct super_block *sb);
 int carryfs_stop_commits(struct super_block *sb);

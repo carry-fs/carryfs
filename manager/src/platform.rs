@@ -350,15 +350,17 @@ pub fn details(device: &Device) -> Result<Device> {
 
 /// The raw node of an unmounted device, read-only, opened by the
 /// administrator helper; it asks for approval once per session. On Windows
-/// the elevated manager opens the partition so that nothing else can.
-pub fn device_file(device: &Device) -> Result<fs::File> {
+/// the elevated manager opens the partition so that nothing else can. Also
+/// the device's state once open: approval takes time, and the user may have
+/// mounted or reattached it meanwhile.
+pub fn device_file(device: &Device) -> Result<(fs::File, Device)> {
     #[cfg(target_os = "macos")]
-    {
-        crate::privileged::open_device(&device.id)
-    }
+    let file = crate::privileged::open_device(&device.id)?;
     #[cfg(windows)]
+    let file = windows::device_file(device)?;
+    #[cfg(any(target_os = "macos", windows))]
     {
-        windows::device_file(device)
+        Ok((file, details(device)?))
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -372,33 +374,18 @@ pub fn open_device(device: &Device) -> Result<carryfs_core::ImageDevice> {
     if fresh.mount.is_some() {
         return Err("Unmount the volume before inspecting or recovering it.".into());
     }
+    let (file, opened) = device_file(&fresh)?;
+    if opened.mount.is_some() {
+        return Err("The volume was mounted while opening it. Unmount and try again.".into());
+    }
+    // Windows opened it unshared.
     #[cfg(target_os = "macos")]
-    {
-        let file = device_file(&fresh)?;
-        file.try_lock()
-            .map_err(|e| format!("The device is in use: {e}"))?;
-        // Recheck after authorization: the user may have mounted or reattached it meanwhile.
-        let after = details(&fresh)?;
-        if after.mount.is_some() {
-            return Err("The volume was mounted while opening it. Unmount and try again.".into());
-        }
-        Ok(carryfs_core::ImageDevice::from_device_file(
-            file,
-            fresh.bytes,
-        )?)
-    }
-    #[cfg(windows)]
-    {
-        // Opened unshared: neither the service nor Windows can mount it now.
-        Ok(carryfs_core::ImageDevice::from_device_file(
-            device_file(&fresh)?,
-            fresh.bytes,
-        )?)
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        Err("Device reads are currently available on macOS and Windows.".into())
-    }
+    file.try_lock()
+        .map_err(|e| format!("The device is in use: {e}"))?;
+    Ok(carryfs_core::ImageDevice::from_device_file(
+        file,
+        fresh.bytes,
+    )?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -591,14 +578,14 @@ fn erase_with_diskutil(fresh: &Device, name: &str) -> Result<String> {
 /// Let an unmounted CarryFS partition store permissions and the hidden flag.
 pub fn upgrade(device: &Device) -> Result<String> {
     #[cfg(target_os = "macos")]
-    crate::privileged::unlock()?;
+    let unlocked = crate::privileged::unlock()?;
     let fresh = details(device)?;
     if fresh.protected() || fresh.whole || !fresh.carryfs() || fresh.mount.is_some() {
         return Err("Upgrading requires an unmounted external CarryFS partition.".into());
     }
     #[cfg(target_os = "macos")]
     {
-        crate::privileged::upgrade(&fresh.id)
+        crate::privileged::upgrade(&unlocked, &fresh.id)
     }
     #[cfg(windows)]
     {

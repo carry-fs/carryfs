@@ -142,6 +142,24 @@ impl Window {
     }
 }
 
+/// Consecutive writes held back to go out together, starting at `at`.
+#[derive(Clone)]
+enum Pending {
+    Held {
+        at: u64,
+        bytes: Vec<u8>,
+    },
+    /// The disk refused them. The partition takes no more writes.
+    Lost {
+        at: u64,
+        len: usize,
+    },
+}
+
+fn earlier_write_failed() -> Error {
+    usb_error("write disk")(io::Error::other("an earlier USB write failed"))
+}
+
 /// A byte range of a disk that holds a CarryFS volume.
 #[derive(Clone)]
 pub struct Partition {
@@ -150,10 +168,7 @@ pub struct Partition {
     geometry: Geometry,
     mode: MountMode,
     pub(crate) degraded_gpt: bool,
-    /// Consecutive writes not yet sent, starting at `pending_at`.
-    pending: Vec<u8>,
-    pending_at: u64,
-    failed: bool,
+    pending: Pending,
     /// Recent reads by offset, oldest first. Any write clears them.
     recent: Vec<(u64, Vec<u8>)>,
     /// End of the last read, to spot a sequential reader.
@@ -181,9 +196,10 @@ impl Partition {
                 MountMode::ReadWrite
             },
             degraded_gpt: false,
-            pending: Vec::new(),
-            pending_at: 0,
-            failed: false,
+            pending: Pending::Held {
+                at: 0,
+                bytes: Vec::new(),
+            },
             recent: Vec::new(),
             read_end: u64::MAX,
             ahead: Arc::default(),
@@ -210,23 +226,27 @@ impl Partition {
 
     /// Write out the held-back bytes.
     fn write_pending(&mut self) -> Result<()> {
-        if self.failed {
-            return Err(usb_error("write disk")(io::Error::other(
-                "an earlier USB write failed",
-            )));
-        }
-        if self.pending.is_empty() {
+        let Pending::Held { at, bytes } = &mut self.pending else {
+            return Err(earlier_write_failed());
+        };
+        if bytes.is_empty() {
             return Ok(());
         }
-        let at = self.range(self.pending_at, self.pending.len())?;
-        let result = self
-            .disk()?
-            .write_at(at, &self.pending)
-            .map_err(usb_error("write disk"));
-        match result {
-            Ok(()) => self.pending.clear(),
-            Err(_) => self.failed = true,
-        }
+        let (at, mut bytes) = (*at, std::mem::take(bytes));
+        let result = self.range(at, bytes.len()).and_then(|start| {
+            self.disk()?
+                .write_at(start, &bytes)
+                .map_err(usb_error("write disk"))
+        });
+        self.pending = if result.is_ok() {
+            bytes.clear();
+            Pending::Held { at, bytes }
+        } else {
+            Pending::Lost {
+                at,
+                len: bytes.len(),
+            }
+        };
         result
     }
 
@@ -311,8 +331,11 @@ impl Partition {
     }
 
     fn pending_overlaps(&self, offset: u64, len: usize) -> bool {
-        let end = self.pending_at + self.pending.len() as u64;
-        !self.pending.is_empty() && offset < end && offset + len as u64 > self.pending_at
+        let (at, pending) = match &self.pending {
+            Pending::Held { at, bytes } => (*at, bytes.len()),
+            Pending::Lost { at, len } => (*at, *len),
+        };
+        pending != 0 && offset < at + pending as u64 && offset + len as u64 > at
     }
 }
 
@@ -380,12 +403,18 @@ impl BlockDevice for Partition {
         self.range(offset, data.len())?;
         self.recent.clear();
         self.drop_ahead();
-        let follows = offset == self.pending_at + self.pending.len() as u64;
-        if !follows || self.pending.len() + data.len() > COALESCE_BYTES {
+        let joins = matches!(&self.pending, Pending::Held { at, bytes }
+            if offset == at + bytes.len() as u64 && bytes.len() + data.len() <= COALESCE_BYTES);
+        if !joins {
             self.write_pending()?;
-            self.pending_at = offset;
         }
-        self.pending.extend_from_slice(data);
+        let Pending::Held { at, bytes } = &mut self.pending else {
+            return Err(earlier_write_failed());
+        };
+        if !joins {
+            *at = offset;
+        }
+        bytes.extend_from_slice(data);
         Ok(())
     }
 
@@ -674,6 +703,22 @@ pub(crate) mod tests {
         assert_eq!(writes(), run + 1);
         partition.flush_durable().unwrap();
         assert_eq!((writes(), media.lock().unwrap().flushes), (run + 2, 1));
+    }
+
+    #[test]
+    fn a_failed_write_refuses_later_ones() {
+        let usb = FakeUsb::new(512, 64 * MIB);
+        let media = usb.media.clone();
+        let disk: SharedDisk = Arc::new(Mutex::new(Disk::open(usb).unwrap()));
+        let mut partition = Partition::new(&disk, MIB, 32 * MIB);
+        partition.write_all_at(0, &[1; 4096]).unwrap();
+        media.lock().unwrap().fail_writes = 1;
+        assert!(partition.flush_durable().is_err());
+
+        assert!(partition.write_all_at(4096, &[2; 4096]).is_err());
+        assert!(partition.flush_durable().is_err());
+        assert!(partition.read_exact_at(0, &mut [0; 4096]).is_err());
+        partition.read_exact_at(MIB, &mut [0; 4096]).unwrap();
     }
 
     #[test]

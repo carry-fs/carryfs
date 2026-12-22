@@ -776,6 +776,41 @@ def fill(path, chunk):
         os.close(fd)
 
 
+def full_metadata(volume):
+    """A volume filled to ENOSPC refuses links, but still removes files, and
+    a preallocation that cannot fit takes no space."""
+    root = volume.mount()
+    before = os.statvfs(root).f_bfree
+    with open(root / "huge", "wb") as f:
+        try:
+            os.posix_fallocate(f.fileno(), 0, 1 << 40)
+            raise AssertionError("1 TiB fit")
+        except OSError as error:
+            assert error.errno == errno.ENOSPC, error
+        assert os.fstat(f.fileno()).st_blocks == 0
+    os.sync()
+    assert before - os.statvfs(root).f_bfree < 64
+    names = [root / f"file-{index}" for index in range(4)]
+    for path in names:
+        path.write_bytes(bytes(65536))
+    for chunk in (1 << 20, 4096):
+        fill(root / f"fill-{chunk}", chunk)
+    links = 0
+    try:
+        while links < 200_000:
+            os.link(names[links % 4], root / f"{links:07d}-{'x' * 199}")
+            links += 1
+        raise AssertionError("links never ran out of space")
+    except OSError as error:
+        assert error.errno == errno.ENOSPC, error
+    os.unlink(names[0])
+    os.truncate(root / f"fill-{1 << 20}", 0)
+    os.sync()
+    (root / "after").write_bytes(b"writable")
+    volume.unmount()
+    print(f"  full metadata: {links} links, then removals; {volume.check()}")
+
+
 def full_write(volume):
     """Writes to a full volume fail with ENOSPC instead of being accepted
     and lost at writeback; dirtied units' space reservations all return."""
@@ -1019,6 +1054,8 @@ def checks(args, work):
     reclaim(Volume(args.cli, work, "reclaim", 512))
     print("full write")
     full_write(Volume(args.cli, work, "full-write", 512))
+    print("full metadata")
+    full_metadata(Volume(args.cli, work, "full-metadata", 256))
     print("punch race")
     punch_race(Volume(args.cli, work, "punch-race", 256))
     print("orphan")

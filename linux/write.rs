@@ -27,8 +27,8 @@ use crate::namei::{
 };
 use crate::ondisk::crc::{DataUnitCrc, UNIT_BYTES};
 use crate::ondisk::format::{
-    checksum_slot, compact_group, set_checksum_slot, TreeKind, BLOCK_BYTES, CHECKSUM_GROUP_BYTES,
-    MAINTENANCE_RESERVE, EXTENT_UNWRITTEN,
+    checksum_slot, compact_group, set_checksum_slot, TreeKind, ALLOCATION_GROUP_BLOCKS, BLOCK_BYTES,
+    CHECKSUM_GROUP_BYTES, MAINTENANCE_RESERVE, EXTENT_UNWRITTEN,
 };
 use crate::tree::{self, be_u64, le_u64, Tree};
 use crate::vfs::{Folio, Inode};
@@ -1483,6 +1483,22 @@ unsafe extern "C" fn carryfs_preallocate(raw: *mut bindings::inode, offset: u64,
     let result = (|| -> Result {
         let end = offset.checked_add(length).filter(|end| *end <= i64::MAX as u64).ok_or(EFBIG)?;
         let sb = inode.super_block().as_ptr();
+        // Units are allocated one by one, so refuse a range that cannot fit
+        // before the first.
+        {
+            let mut state = volume::of(sb).lock();
+            if state.faulted { return Err(EIO); }
+            let mut first = offset / UNIT_BYTES as u64 * UNIT_BLOCKS;
+            let last = end.div_ceil(UNIT_BYTES as u64) * UNIT_BLOCKS;
+            let mut wanted = 0;
+            while first < last {
+                let next = last.min(first + ALLOCATION_GROUP_BLOCKS);
+                wanted += next - first - mapped_blocks(sb, &state, inode.object(), first, next)?;
+                if wanted > state.root.blocks { return Err(ENOSPC); }
+                first = next;
+            }
+            reserve::make_space(sb, &mut state, wanted)?;
+        }
         for index in offset / UNIT_BYTES as u64..=(end - 1) / UNIT_BYTES as u64 {
             mutate(sb, |state, disk| {
                 let first = index * UNIT_BLOCKS;

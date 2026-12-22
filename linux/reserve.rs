@@ -154,8 +154,7 @@ pub(crate) fn available_to(state: &State, object: u64, units: impl Iterator<Item
 }
 
 /// Reserve `units` of `inode` that hold no reservation, with a folio in one
-/// of them locked. Waits for data writes in flight, commits to reclaim
-/// retired data, then sweeps idle reservations, before failing with ENOSPC.
+/// of them locked.
 pub(crate) fn reserve(
     sb: *mut bindings::super_block,
     state: &mut Locked<'_>,
@@ -174,8 +173,23 @@ pub(crate) fn reserve(
         needed += blocks;
     }
     if wanted.is_empty() { return Ok(()); }
+    if needed > 0 { make_space(sb, state, needed)?; }
+    for (unit, blocks) in wanted.iter().copied() {
+        state.reservations.add(inode, unit, blocks)?;
+    }
+    Ok(())
+}
+
+/// Wait until `needed` blocks are available beyond the headroom. Waits for
+/// data writes in flight, commits to reclaim retired data, then sweeps idle
+/// reservations, before failing with ENOSPC.
+pub(crate) fn make_space(
+    sb: *mut bindings::super_block,
+    state: &mut Locked<'_>,
+    needed: u64,
+) -> Result {
     let mut swept = false;
-    while needed > 0 && available(state) < needed + write::HEADROOM {
+    while available(state) < needed + write::HEADROOM {
         if state.writing > 0 {
             // A unit dirtied again during its data write is counted twice
             // until the write is recorded and its old blocks reclaimed.
@@ -188,9 +202,6 @@ pub(crate) fn reserve(
         } else {
             return Err(ENOSPC);
         }
-    }
-    for (unit, blocks) in wanted.iter().copied() {
-        state.reservations.add(inode, unit, blocks)?;
     }
     Ok(())
 }

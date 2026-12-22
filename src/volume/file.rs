@@ -961,6 +961,11 @@ pub(super) fn inspect_unit<D: BlockDevice>(
     Ok(Some(bytes))
 }
 
+/// The most one edit reserves: half of what its metadata budget covers when
+/// free space is contiguous.
+const RESERVATION: u64 = if cfg!(test) { 2 << 20 } else { 32 << 30 };
+const MIN_RESERVATION: u64 = if cfg!(test) { 1 << 20 } else { 64 << 20 };
+
 impl<D: BlockDevice> Volume<D> {
     /// Create an empty regular file under `parent` with default attributes
     /// and open it read-write.
@@ -1150,8 +1155,8 @@ impl<D: BlockDevice> Volume<D> {
         })
     }
 
-    /// Set the size, then reserve `0..length`, as one commit: a failed
-    /// reservation leaves the file as it was.
+    /// Set the size and reserve `0..length`. A range that does not fit leaves
+    /// the file as it was.
     pub fn truncate_and_preallocate(
         &mut self,
         file: &Handle,
@@ -1165,7 +1170,8 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Reserve `offset..offset + length` and apply the size `resized` returns
-    /// for the current one, in a single edit.
+    /// for the current one: in a single edit up to `RESERVATION`, and past it
+    /// in several, after checking that the whole range fits.
     fn preallocate_resized(
         &mut self,
         file: &Handle,
@@ -1185,26 +1191,88 @@ impl<D: BlockDevice> Volume<D> {
             .checked_add(length)
             .filter(|end| *end <= i64::MAX as u64)
             .ok_or(Error::LimitExceeded)?;
-        if self.attributes(object)?.kind != ObjectKind::File {
+        let current = self.attributes(object)?;
+        if current.kind != ObjectKind::File {
             return Err(Error::WrongType);
+        }
+        if length > RESERVATION {
+            let kept = resized(current.size)
+                .filter(|size| *size <= current.size)
+                .unwrap_or(end);
+            self.check_reservation(object, offset, end, kept)?;
         }
         let now = Timestamp::now()?;
         let mut hint = self.data_hint;
-        self.edit(|transaction| {
-            let key = inode_key(object.0);
-            let mut inode = transaction
-                .forest
-                .lookup_with(&transaction.catalog, TreeKind::Catalog, &key, Inode::decode)?
-                .ok_or(Error::NotFound)?;
-            if let Some(size) = resized(inode.size) {
-                resize(transaction, object.0, &mut inode, size, &mut hint)?;
-                inode.modification = now;
+        let mut step = RESERVATION;
+        let mut from = offset;
+        while from < end {
+            let until = end.min(from.saturating_add(step));
+            let result = self.edit(|transaction| {
+                let key = inode_key(object.0);
+                let mut inode = transaction
+                    .forest
+                    .lookup_with(&transaction.catalog, TreeKind::Catalog, &key, Inode::decode)?
+                    .ok_or(Error::NotFound)?;
+                // Shrinking drops reservations past EOF, so it comes first;
+                // growing comes last, once the whole range is reserved.
+                if let Some(size) = resized(inode.size)
+                    && (if size <= inode.size {
+                        from == offset
+                    } else {
+                        until == end
+                    })
+                {
+                    resize(transaction, object.0, &mut inode, size, &mut hint)?;
+                    inode.modification = now;
+                }
+                reserve(transaction, object.0, &mut inode, from, until, &mut hint)?;
+                inode.metadata_change = now;
+                put(transaction, &key, &inode.encode())
+            });
+            match result {
+                Ok(()) => from = until,
+                // Fragmented free space takes more metadata per byte.
+                Err(Error::LimitExceeded) if until - from > MIN_RESERVATION => {
+                    step = (until - from) / 2;
+                }
+                Err(error) => return Err(error),
             }
-            reserve(transaction, object.0, &mut inode, offset, end, &mut hint)?;
-            inode.metadata_change = now;
-            put(transaction, &key, &inode.encode())
-        })?;
+        }
         self.data_hint = hint;
+        Ok(())
+    }
+
+    /// Fail with `NoSpace` unless `offset..end` fits, counting blocks mapped
+    /// below `kept` as reserved already.
+    fn check_reservation(
+        &mut self,
+        object: ObjectId,
+        offset: u64,
+        end: u64,
+        kept: u64,
+    ) -> Result<()> {
+        let first = offset / UNIT_BYTES as u64 * BLOCKS_PER_UNIT;
+        let until = end.div_ceil(UNIT_BYTES as u64) * BLOCKS_PER_UNIT;
+        let kept = kept.div_ceil(BLOCK_BYTES as u64).min(until);
+        let mut wanted = until - first;
+        let mut cursor = first;
+        loop {
+            let extents = self.read_catalog(|forest, catalog| {
+                extents_from(forest, &catalog, object.0, cursor, until)
+            })?;
+            let Some(last) = extents.last() else { break };
+            cursor = last.end()?;
+            for extent in &extents {
+                let mapped = extent.end()?.min(kept);
+                wanted -= mapped.saturating_sub(extent.logical.max(first));
+            }
+        }
+        // Metadata grows by about one page per allocation group, and
+        // workspace slots count as free but hold no file data.
+        let metadata = wanted.div_ceil(GROUP) * 2 + crate::workspace::CAPACITY as u64;
+        if wanted.saturating_add(metadata) > self.space()?.available_blocks {
+            return Err(Error::NoSpace);
+        }
         Ok(())
     }
 

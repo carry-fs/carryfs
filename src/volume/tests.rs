@@ -2725,6 +2725,48 @@ fn inspection_returns_destination_io_errors_without_reporting_source_damage() {
 }
 
 #[test]
+fn oversized_reservations_fail_before_scanning_for_space() {
+    let mut volume = opened();
+    let file = volume.create_file(ROOT, name("huge")).unwrap();
+    let reads = volume.device.as_ref().unwrap().media.borrow().reads;
+    let result = volume.preallocate(&file, 0, 1 << 50, true);
+    assert!(matches!(result, Err(Error::NoSpace)), "{result:?}");
+    assert!(volume.device.as_ref().unwrap().media.borrow().reads - reads < 16);
+    volume.close_handle(file).unwrap();
+}
+
+#[test]
+fn reservations_past_one_edit_split_and_keep_the_size_rules() {
+    const MIB: u64 = 1 << 20;
+    let mut volume = opened();
+    let file = volume.create_file(ROOT, name("split")).unwrap();
+    volume.write(&file, 0, b"start").unwrap();
+    volume.write(&file, 5 * MIB, b"end").unwrap();
+    let state = |volume: &mut Volume<FaultDevice>| {
+        let attributes = volume.handle_attributes(&file).unwrap();
+        (attributes.size, attributes.allocated_bytes)
+    };
+    let before = state(&mut volume);
+    let free = volume.space().unwrap().available_blocks * BLOCK_BYTES as u64;
+    let result = volume.preallocate(&file, 0, free, false);
+    assert!(matches!(result, Err(Error::NoSpace)), "{result:?}");
+    assert_eq!(state(&mut volume), before);
+
+    volume.preallocate(&file, 0, 9 * MIB, true).unwrap();
+    assert_eq!(state(&mut volume), (before.0, 9 * MIB));
+    volume.preallocate(&file, 0, 11 * MIB, false).unwrap();
+    assert_eq!(state(&mut volume), (11 * MIB, 11 * MIB));
+    let mut start = [0; 5];
+    volume.read(&file, 0, &mut start).unwrap();
+    assert_eq!(&start, b"start");
+    volume.truncate_and_preallocate(&file, 3, 7 * MIB).unwrap();
+    assert_eq!(state(&mut volume), (3, 7 * MIB));
+    volume.close_handle(file).unwrap();
+    volume.sync().unwrap();
+    checked(&volume);
+}
+
+#[test]
 fn damaged_file_data_leaves_the_volume_usable() {
     let mut volume = opened();
     let (_, firsts) = backed_file(&mut volume, "bad", 65536, &[(0, vec![7; 65536])]);

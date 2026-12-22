@@ -755,7 +755,7 @@ impl<D: BlockDevice> Volume<D> {
         let batched = self
             .batch
             .as_ref()
-            .map_or(0, |batch| batch.allocated_blocks() as u64);
+            .map_or(0, |batch| batch.allocated_blocks());
         let free_blocks = self.info()?.free_blocks.saturating_sub(batched);
         Ok(Space {
             block_bytes: BLOCK_BYTES as u32,

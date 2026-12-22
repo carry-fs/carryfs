@@ -212,6 +212,15 @@ fn entry_value(target: u64, kind: u8, stored: &[u8]) -> Result<KVec<u8>> {
     Ok(value)
 }
 
+/// Refuse a change that can grow the catalog when it would eat into the space
+/// that removals need.
+fn require_headroom(state: &State) -> Result {
+    if crate::reserve::available(state) < HEADROOM {
+        return Err(ENOSPC);
+    }
+    Ok(())
+}
+
 /// Add `delta` children to directory `dir` and stamp its times.
 fn touch_parent(
     sb: *mut bindings::super_block,
@@ -291,9 +300,7 @@ fn create_object(
         if dentry.is_some() && read_entry(sb, state, &key)?.is_some() {
             return Err(EEXIST);
         }
-        if crate::reserve::available(state) < HEADROOM {
-            return Err(ENOSPC);
-        }
+        require_headroom(state)?;
         let object = txn(state).next_object;
         if object >= MAX_ID - 1 {
             return Err(ENOSPC);
@@ -377,6 +384,7 @@ unsafe extern "C" fn link(
             if read_entry(sb, state, &key)?.is_some() {
                 return Err(EEXIST);
             }
+            require_headroom(state)?;
             // An unnamed file gets its first entry; a named one another.
             let relinked = record[1] & ORPHAN != 0;
             let links = extra_links(&record);
@@ -622,6 +630,7 @@ fn exchange_entries(
     );
     let keys = [entry_key(from, &old_folded)?, entry_key(to, &new_folded)?];
     mutate(sb, |state, disk| {
+        require_headroom(state)?;
         // Read everything first: a failure after the first edit faults the volume.
         let mut values = [
             read_entry_value(sb, state, &keys[0])?,
@@ -705,6 +714,7 @@ fn rename_entry(
                 _ => {}
             }
         }
+        require_headroom(state)?;
         let mut moved = read_record(sb, state, source.target)?;
         set_u64(&mut moved, PARENT, to);
         set_time(&mut moved, CHANGED, time);

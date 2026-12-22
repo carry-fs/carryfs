@@ -17,7 +17,10 @@ use std::{
     },
     path::Path,
     process::Command,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,15 +28,19 @@ pub const FLAG: &str = "--privileged-helper";
 const ADAPTER: &str = "/Library/Filesystems/carryfs.fs/Contents/Resources/mount_carryfs";
 
 static HELPER: Mutex<Option<UnixStream>> = Mutex::new(None);
+/// Whether `HELPER` holds a connection. A worker keeps `HELPER` locked through
+/// the password dialog and slow requests, and the UI must not wait for it.
+static UNLOCKED: AtomicBool = AtomicBool::new(false);
 
 pub fn unlocked() -> bool {
-    HELPER.lock().is_ok_and(|helper| helper.is_some())
+    UNLOCKED.load(Ordering::Relaxed)
 }
 
 /// Stop the helper; the next disk operation asks for approval again.
 pub fn lock() {
     if let Ok(mut helper) = HELPER.lock() {
         *helper = None;
+        UNLOCKED.store(false, Ordering::Relaxed);
     }
 }
 
@@ -60,6 +67,7 @@ pub fn unlock() -> Result<()> {
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir(&directory);
     *helper = Some(result?);
+    UNLOCKED.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -159,6 +167,7 @@ fn request(message: Value) -> Result<(Value, Option<OwnedFd>)> {
     })();
     if result.is_err() && stream.peer_addr().is_err() {
         *helper = None;
+        UNLOCKED.store(false, Ordering::Relaxed);
     }
     result
 }

@@ -253,7 +253,16 @@ pub fn discover() -> Result<Vec<Device>> {
     #[cfg(target_os = "macos")]
     {
         let devices = parse_inventory(&diskutil(&["list", "-plist"])?)?;
-        devices.iter().map(details).collect()
+        // A disk can vanish or fail to answer meanwhile; keep what the list said.
+        Ok(devices
+            .into_iter()
+            .map(|device| {
+                details(&device).unwrap_or_else(|error| {
+                    eprintln!("CarryFS Manager: {}: {error}", device.id);
+                    device
+                })
+            })
+            .collect())
     }
     #[cfg(windows)]
     return windows::discover();

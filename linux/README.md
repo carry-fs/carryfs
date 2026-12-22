@@ -57,7 +57,9 @@ it, and through FUSE otherwise; `-i` skips the helper. The driver needs 4 KiB ke
 yet. Like vfat and exfat, it accepts `uid=` and `gid=`, which default to the
 mounting user. Files and directories report their stored permissions, or 0644
 and 0755 when none is stored. `ro` mounts read-only and writes nothing, not
-even a root mirror. A volume that CarryFS 0.1.0 formatted mounts only with
+even a root mirror. `remount,ro` works once no file is open for writing, and
+`remount,rw` reverts it; a volume first mounted with `ro` needs a new mount to
+become writable. So does changing `uid=` or `gid=`. A volume that CarryFS 0.1.0 formatted mounts only with
 `ro` until you run `carryfs-fuse upgrade` on it.
 
 ## Allocation and unnamed files

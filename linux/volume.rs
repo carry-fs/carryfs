@@ -460,6 +460,32 @@ unsafe extern "C" fn carryfs_stop_timer(sb: *mut bindings::super_block) {
     }
 }
 
+/// Stop the periodic commit of a volume being remounted read-only, or restart
+/// it. glue.c has synced the volume, and the VFS admits no writers meanwhile.
+/// A volume mounted read-only has no workspace list to write with, and a
+/// faulted one needs its state read again: both need a new mount.
+#[no_mangle]
+unsafe extern "C" fn carryfs_set_read_only(sb: *mut bindings::super_block, read_only: bool) -> c_int {
+    let volume = of(sb);
+    if read_only {
+        let timer = core::mem::take(&mut volume.lock().timer);
+        // SAFETY: `take` made this the only stop; the lock is not held, since
+        // the timer's work takes it.
+        unsafe { glue::carryfs_timer_stop(timer as *mut c_void) };
+        return 0;
+    }
+    if !volume.writable || volume.faulted() {
+        return EBUSY.to_errno();
+    }
+    // SAFETY: `kill_sb` stops the timer before the volume goes away.
+    let timer = unsafe { glue::carryfs_timer_start(sb) };
+    if timer.is_null() {
+        return ENOMEM.to_errno();
+    }
+    volume.lock().timer = timer as usize;
+    0
+}
+
 /// The mount's background work for glue.c, or null if it has none.
 #[no_mangle]
 unsafe extern "C" fn carryfs_volume_background(sb: *mut bindings::super_block) -> *mut c_void {

@@ -370,11 +370,43 @@ def unsupported_mount_options(volume):
     finally:
         detach(loop)
     volume.mount()
-    for option in ("sync", "dirsync"):
-        result = subprocess.run(["mount", "-i", "-o", f"remount,{option}", volume.point], capture_output=True)
-        assert result.returncode != 0, f"unsupported {option} remount succeeded"
+    for option in ("sync", "dirsync", "uid=1234", "gid=1234"):
+        assert remount(volume, option) != 0, f"unsupported {option} remount succeeded"
     volume.unmount()
     print(f"  unsupported mount options: {volume.check()}")
+
+
+def remount(volume, options):
+    return subprocess.run(["mount", "-i", "-o", f"remount,{options}", volume.point], capture_output=True).returncode
+
+
+def read_only_remount(volume):
+    """`remount,ro` commits everything and then writes nothing."""
+    root = volume.mount()
+    (root / "before").write_bytes(b"x" * 100_000)
+    with open(root / "open", "wb"):
+        assert remount(volume, "ro") != 0, "remounted read-only under a writer"
+    assert remount(volume, "ro") == 0
+    try:
+        (root / "refused").touch()
+        raise AssertionError("created a file on a read-only mount")
+    except OSError as error:
+        assert error.errno == errno.EROFS, error
+    copy = Volume.__new__(Volume)
+    copy.cli, copy.image = volume.cli, volume.image.with_suffix(".copy")
+    run("cp", "--sparse=always", volume.image, copy.image)
+    print(f"  read-only remount: {copy.check(scrub=True)}")
+    image = hashlib.sha256(volume.image.read_bytes()).digest()
+    time.sleep(6)
+    assert hashlib.sha256(volume.image.read_bytes()).digest() == image, "written while read-only"
+    assert remount(volume, "rw") == 0
+    (root / "after").write_bytes(b"y")
+    volume.unmount()
+    root = volume.mount("ro")
+    assert (root / "after").read_bytes() == b"y"
+    assert remount(volume, "rw") != 0, "a read-only mount became writable"
+    volume.unmount()
+    print(f"  writable again: {volume.check()}")
 
 
 def corrupt_records(volume):
@@ -1038,6 +1070,8 @@ def checks(args, work):
     corrupt_records(Volume(args.cli, work, "corrupt-records", 256))
     print("unsupported mount options")
     unsupported_mount_options(Volume(args.cli, work, "unsupported-options", 256))
+    print("read-only remount")
+    read_only_remount(Volume(args.cli, work, "read-only-remount", 256))
     print("direct append")
     direct_append(Volume(args.cli, work, "direct-append", 512))
     print("large folios")

@@ -77,12 +77,24 @@ static int carryfs_get_tree(struct fs_context *fc)
 
 static int carryfs_reconfigure(struct fs_context *fc)
 {
+	struct carryfs_mount_options *opts = fc->fs_private;
+	struct super_block *sb = fc->root->d_sb;
+	struct inode *inode = d_inode(fc->root);
+	bool read_only = fc->sb_flags & SB_RDONLY;
+	int error;
+
 	if (fc->sb_flags & (SB_SYNCHRONOUS | SB_DIRSYNC))
 		return -EOPNOTSUPP;
-	/* Switching between read-only and read-write needs a remount. */
-	if ((fc->sb_flags ^ fc->root->d_sb->s_flags) & SB_RDONLY)
-		return -EBUSY;
-	return 0;
+	if (!uid_eq(opts->uid, inode->i_uid) || !gid_eq(opts->gid, inode->i_gid))
+		return invalf(fc, "carryfs: changing uid or gid needs a new mount");
+	if (read_only == sb_rdonly(sb))
+		return 0;
+	if (read_only) {
+		error = sync_filesystem(sb);
+		if (error)
+			return error;
+	}
+	return carryfs_set_read_only(sb, read_only);
 }
 
 static void carryfs_free_fc(struct fs_context *fc)
@@ -104,9 +116,15 @@ static int carryfs_init_fs_context(struct fs_context *fc)
 	opts = kzalloc(sizeof(*opts), GFP_KERNEL);
 	if (!opts)
 		return -ENOMEM;
-	/* Like vfat and exfat: the files belong to whoever mounts the volume. */
-	opts->uid = current_fsuid();
-	opts->gid = current_fsgid();
+	if (fc->purpose == FS_CONTEXT_FOR_RECONFIGURE) {
+		/* Every inode has the mount's owner. */
+		opts->uid = d_inode(fc->root)->i_uid;
+		opts->gid = d_inode(fc->root)->i_gid;
+	} else {
+		/* Like vfat and exfat: the files belong to whoever mounts the volume. */
+		opts->uid = current_fsuid();
+		opts->gid = current_fsgid();
+	}
 	fc->fs_private = opts;
 	fc->ops = &carryfs_context_ops;
 	return 0;

@@ -18,6 +18,7 @@ struct writeback_control;
 int carryfs_fill_super(struct super_block *sb, u32 uid, u32 gid, int silent);
 void carryfs_free_volume(void *volume);
 void carryfs_stop_timer(struct super_block *sb);
+int carryfs_set_read_only(struct super_block *sb, bool read_only);
 void carryfs_periodic_commit(struct super_block *sb);
 struct inode *carryfs_iget(struct super_block *sb, u64 ino, umode_t type, const void *known);
 int carryfs_reserve_folio(struct inode *inode, u64 index);

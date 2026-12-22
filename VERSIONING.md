@@ -12,16 +12,18 @@ The root `Cargo.toml` holds it in `[workspace.package] version`, and every
 crate inherits it with `version.workspace = true`. The macOS bundle repeats it
 in `CFBundleShortVersionString` in
 `fuse/packaging/carryfs.fs/Contents/Info.plist`, and the manager, which is its
-own Cargo workspace, repeats it in `manager/Cargo.toml`.
-`packaging/stage-release.sh` refuses to stage a package when they differ, and
-the release workflow refuses a tag that does not match `Cargo.toml`.
+own Cargo workspace, repeats it in `manager/Cargo.toml`. So do the NetBSD
+driver's `netbsd/Cargo.toml` and `netbsd/kernel/Cargo.toml`.
+`packaging/stage-release.sh` refuses to stage a package when the bundle or the
+manager differs, and the release workflow refuses a tag that does not match
+`Cargo.toml`.
 
 `carryfs`, `carryfs-fuse` and `carryfs-windows` print the version and the
 format revisions they write and read:
 
 ```
 $ carryfs --version
-carryfs 0.2.0 (format revision 2; reads revisions 1-2)
+carryfs 0.2.1 (format revision 2; reads revisions 1-2)
 ```
 
 Ask for that line first in a bug report.
@@ -82,9 +84,8 @@ in this repository, such as `ui-v1.4.0`, and its own release index.
 
 ## Cutting a release
 
-1. Set the version in `Cargo.toml`, `manager/Cargo.toml`, and the bundle's
-   `Info.plist`, then run `cargo build` in the root and in `manager/` so both
-   `Cargo.lock` files follow.
+1. Set the version in the files above, then run `cargo update --workspace` in
+   the root, `manager/`, `netbsd/`, and `fuzz/` so every `Cargo.lock` follows.
 2. Update `RELEASE_NOTES.md`. GitHub uses it as the release text. Its
    compatibility section names the format revision, which earlier releases
    can open new volumes, the upgrade steps, and command changes.

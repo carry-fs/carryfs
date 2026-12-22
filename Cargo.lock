@@ -22,7 +22,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "carryfs-android"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "carryfs-core",
  "carryfs-ondisk",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "carryfs-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "carryfs-ondisk",
  "libc",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "carryfs-fuse"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "carryfs-core",
  "fuser",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "carryfs-macos"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "carryfs-core",
  "libc",
@@ -57,11 +57,11 @@ dependencies = [
 
 [[package]]
 name = "carryfs-ondisk"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "carryfs-windows"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "carryfs-core",
  "windows-sys 0.61.2",

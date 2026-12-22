@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "carryfs-netbsd"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "carryfs-netbsd-kernel",
 ]
 
 [[package]]
 name = "carryfs-netbsd-kernel"
-version = "0.2.0"
+version = "0.2.1"

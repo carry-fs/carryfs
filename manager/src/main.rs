@@ -367,6 +367,13 @@ impl State {
         self.damaged = None;
         self.selected = None;
     }
+    /// Whether a task is running, which the status then says: it refuses others.
+    fn busy(&mut self) -> bool {
+        if self.pending.is_some() {
+            self.status = format!("Wait for “{}” to finish, then try again.", self.task);
+        }
+        self.pending.is_some()
+    }
     fn start(
         &mut self,
         name: &str,
@@ -374,7 +381,7 @@ impl State {
         tx: &mut Tx,
         job: impl FnOnce(Arc<operation::Control>) -> platform::Result<Update> + Send + 'static,
     ) {
-        if self.pending.is_some() {
+        if self.busy() {
             return;
         }
         // Discovery and installs leave the volume alone; other tasks may need it.
@@ -524,7 +531,7 @@ impl State {
         tx: &mut Tx,
         job: impl FnOnce(Arc<operation::Control>) -> platform::Result<Update> + Send + 'static,
     ) {
-        if self.pending.is_some() {
+        if self.busy() {
             return;
         }
         if let Some(sheet) = &mut self.sheet {
@@ -533,7 +540,7 @@ impl State {
         self.start(name, cancellable, tx, job);
     }
     fn open(&mut self, path: PathBuf, tx: &mut Tx) {
-        if self.pending.is_some() {
+        if self.busy() {
             return;
         }
         let requested_target = path.display().to_string();
@@ -545,7 +552,7 @@ impl State {
         self.target = requested_target;
     }
     fn select_device(&mut self, device: Device, tx: &mut Tx) {
-        if self.pending.is_some() {
+        if self.busy() {
             return;
         }
         let requested_target = format!("{} · {}", device.name, device.id);
@@ -669,6 +676,9 @@ impl State {
         });
     }
     fn erase(&mut self, tx: &mut Tx) {
+        if self.busy() {
+            return;
+        }
         let Some(device) = self.device.clone() else {
             return;
         };
@@ -707,6 +717,9 @@ impl State {
     }
     #[cfg(not(windows))]
     fn unlock(&mut self, tx: &mut Tx) {
+        if self.busy() {
+            return;
+        }
         if unlocked() {
             #[cfg(target_os = "macos")]
             privileged::lock();
@@ -732,6 +745,9 @@ impl State {
         });
     }
     fn device_action(&mut self, action: DeviceAction, tx: &mut Tx) {
+        if self.busy() {
+            return;
+        }
         if let Some(device) = self.device.clone() {
             self.browser = None;
             self.damaged = None;

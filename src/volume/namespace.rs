@@ -521,6 +521,42 @@ impl<D: BlockDevice> Volume<D> {
         self.read_catalog_with_cache(false, read)
     }
 
+    /// Run `read` with a catalog `Forest` and its root `TreeRef` (or open batch
+    /// `Edge`), avoiding an upfront `forest.root()` read when uncached.
+    pub(super) fn with_catalog_forest<T>(
+        &mut self,
+        reuse_readonly_cache: bool,
+        read: impl FnOnce(
+            &mut Forest<'_, D>,
+            std::result::Result<crate::tree::Edge, crate::format::TreeRef>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        self.readable()?;
+        let result = (|| {
+            let device = self.device.as_mut().ok_or(Error::Ejected)?;
+            let root = self
+                .root
+                .as_ref()
+                .ok_or(Error::InvalidInput("volume is not published"))?;
+            if let Some(batch) = self.batch.as_mut() {
+                return batch.read(device, root, &mut self.cache, |forest, catalog| {
+                    read(forest, Ok(catalog))
+                });
+            }
+            let cache = if device.mode() == MountMode::ReadWrite
+                || self.inspection_metadata_cache
+                || (reuse_readonly_cache && self.readonly_metadata_cache)
+            {
+                Some(&mut self.cache)
+            } else {
+                None
+            };
+            let mut forest = Forest::cached(device, root, cache)?;
+            read(&mut forest, Err(root.catalog))
+        })();
+        self.record_corruption(result)
+    }
+
     fn read_catalog_with_cache<T>(
         &mut self,
         reuse_readonly_cache: bool,

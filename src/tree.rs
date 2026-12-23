@@ -2273,51 +2273,114 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
     }
 
     /// The record with the greatest key less than or equal to `key`.
+    #[cfg(test)]
     pub fn floor(&mut self, root: &Edge, kind: TreeKind, key: &[u8]) -> Result<Option<Record>> {
+        self.floor_with(root, kind, key, |k, v| Ok((k.to_vec(), v.to_vec())))
+    }
+
+    /// Zero-allocation version of [`Self::floor`], decoding the matching
+    /// `(key, value)` directly while its leaf is borrowed. Checks the finger
+    /// cache first and decodes uncached pages on the stack.
+    pub fn floor_with<T>(
+        &mut self,
+        root: &Edge,
+        kind: TreeKind,
+        key: &[u8],
+        mut read: impl FnMut(&[u8], &[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if let Link::Disk(root_ref) = root.link
+            && let Some(cache) = self.cache.as_deref()
+            && let Some(finger) = cache
+                .finger
+                .filter(|finger| finger.root == root_ref && finger.kind == kind)
+            && let Some(Entries::Leaf(records)) = cache
+                .nodes
+                .get(&(finger.leaf.block, finger.leaf.generation, kind))
+                .map(|node| &node.entries)
+            && let Some(last) = records.len().checked_sub(1)
+            && fast_cmp(key, records.key(0)).is_ge()
+            && fast_cmp(key, records.key(last)).is_le()
+        {
+            let index = records
+                .partition_point(|candidate| fast_cmp(candidate, key).is_le())
+                .saturating_sub(1);
+            let (found_key, found_val) = records.record(index);
+            let value = read(found_key, found_val)?;
+            self.count_read()?;
+            return Ok(Some(value));
+        }
         if self.cache.is_none()
             && let Link::Disk(mut reference) = root.link
         {
+            let mut page = [0u8; BLOCK_BYTES];
             let mut parent_generation = self.base.generation;
             let mut expected_level = Some(root.level);
-            let mut expected_min: Option<Key> = Some(root.minimum.clone());
+            let mut min_buf = [0u8; 512];
+            let mut min_heap: Option<Key> = None;
+            let mut min_len = if root.minimum.len() <= min_buf.len() {
+                min_buf[..root.minimum.len()].copy_from_slice(&root.minimum);
+                root.minimum.len()
+            } else {
+                min_heap = Some(root.minimum.clone());
+                usize::MAX
+            };
             let mut expected_blocks = Some(root.data_blocks);
             loop {
-                let (actual, records) =
-                    self.disk_page_at(reference, kind, parent_generation, expected_level)?;
-                if let Some(min) = &expected_min
-                    && actual.minimum != *min
-                {
+                self.count_read()?;
+                let offset = reference
+                    .block
+                    .checked_mul(BLOCK_BYTES as u64)
+                    .ok_or(Error::Corrupt("tree page offset overflow"))?;
+                self.device.read_metadata_exact_at(offset, &mut page)?;
+                let decoded = carryfs_ondisk::format::decode_page(
+                    &page,
+                    reference,
+                    &self.base.uuid,
+                    kind,
+                    parent_generation,
+                    expected_level,
+                    self.base.blocks,
+                )?;
+                let expected = if min_len == usize::MAX {
+                    min_heap.as_deref().unwrap_or(&[])
+                } else {
+                    &min_buf[..min_len]
+                };
+                let actual_min = decoded.records().next().map_or(&[][..], |(k, _)| k);
+                if actual_min != expected {
                     return Err(Error::Corrupt("tree edge does not match its page"));
                 }
                 if let Some(blocks) = expected_blocks
-                    && actual.data_blocks != blocks
+                    && decoded.data_blocks != blocks
                 {
                     return Err(Error::Corrupt("tree edge does not match its page"));
                 }
-                if actual.level == 0 {
-                    let index =
-                        records.partition_point(|candidate| fast_cmp(candidate, key).is_le());
-                    return Ok(index.checked_sub(1).map(|index| {
-                        let (k, v) = records.record(index);
-                        (k.to_vec(), v.to_vec())
-                    }));
-                }
-                let index = records.partition_point(|minimum| fast_cmp(minimum, key).is_le());
-                let Some(index) = index.checked_sub(1) else {
+                let Some((_, mut records)) = decoded.floor_record(key, fast_cmp, &mut []) else {
                     return Ok(None);
                 };
-                let (child_key, child_val) = records.record(index);
-                if child_key.is_empty() {
+                let (found_key, found_val) =
+                    records.next().ok_or(Error::Corrupt("tree page record"))?;
+                if decoded.level == 0 {
+                    return Ok(Some(read(found_key, found_val)?));
+                }
+                if found_key.is_empty() {
                     return Err(Error::Corrupt("child minimum or level mismatch"));
                 }
-                let child_ref = tree_ref(child_val)?;
+                let child_ref = tree_ref(found_val)?;
                 if child_ref.generation > reference.generation {
                     return Err(Error::Corrupt("child generation exceeds parent"));
                 }
                 parent_generation = reference.generation;
                 reference = child_ref;
-                expected_level = Some(actual.level - 1);
-                expected_min = Some(Key::from(child_key));
+                expected_level = Some(decoded.level - 1);
+                if found_key.len() <= min_buf.len() {
+                    min_buf[..found_key.len()].copy_from_slice(found_key);
+                    min_len = found_key.len();
+                    min_heap = None;
+                } else {
+                    min_heap = Some(Key::from(found_key));
+                    min_len = usize::MAX;
+                }
                 expected_blocks = None;
             }
         }
@@ -2328,8 +2391,8 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                     let index =
                         records.partition_point(|candidate| fast_cmp(candidate, key).is_le());
                     Err(index.checked_sub(1).map(|index| {
-                        let (key, value) = records.record(index);
-                        (key.to_vec(), value.to_vec())
+                        let (k, v) = records.record(index);
+                        read(k, v)
                     }))
                 }
                 // Each child's minimum is at most `key` and the next child's
@@ -2345,7 +2408,18 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             })?;
             match step {
                 Ok(child) => edge = child,
-                Err(found) => return Ok(found),
+                Err(found) => {
+                    if let (Link::Disk(root_ref), Link::Disk(leaf), Some(cache)) =
+                        (root.link, edge.link, self.cache.as_deref_mut())
+                    {
+                        cache.finger = Some(Finger {
+                            root: root_ref,
+                            kind,
+                            leaf,
+                        });
+                    }
+                    return found.transpose();
+                }
             }
         }
     }
@@ -2377,6 +2451,119 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             Ok(true)
         })?;
         Ok(out)
+    }
+
+    /// Streaming range scan starting directly from a published disk root,
+    /// avoiding a separate `root()` read when uncached. Returns the validated
+    /// root `Edge` so callers can reuse it for any follow-up lookups.
+    pub fn scan_root_before_with(
+        &mut self,
+        root_ref: TreeRef,
+        kind: TreeKind,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<Edge> {
+        if self.cache.is_some() {
+            let root = self.root(root_ref, kind)?;
+            self.scan_before_with(&root, kind, start, end, limit, visit)?;
+            return Ok(root);
+        }
+        let past = |key: &[u8]| end.is_some_and(|end| fast_cmp(key, end).is_ge());
+        if limit > 64 {
+            return Err(Error::LimitExceeded);
+        }
+        let mut count = 0usize;
+        let mut last_key: Option<Key> = None;
+        let mut ended = false;
+        let mut root_edge: Option<Edge> = None;
+        struct ScanFrame {
+            reference: TreeRef,
+            parent_generation: u64,
+            expected_level: Option<u8>,
+            expected_min: Option<Key>,
+            expected_blocks: Option<u64>,
+        }
+        let mut pending = vec![ScanFrame {
+            reference: root_ref,
+            parent_generation: self.base.generation,
+            expected_level: None,
+            expected_min: None,
+            expected_blocks: None,
+        }];
+        while let Some(ScanFrame {
+            reference,
+            parent_generation,
+            expected_level,
+            expected_min,
+            expected_blocks,
+        }) = pending.pop()
+        {
+            if count == limit || ended {
+                break;
+            }
+            let (actual, records) =
+                self.disk_page_at(reference, kind, parent_generation, expected_level)?;
+            if expected_min
+                .as_ref()
+                .is_some_and(|min| actual.minimum != *min)
+                || expected_blocks.is_some_and(|blocks| actual.data_blocks != blocks)
+            {
+                return Err(Error::Corrupt("tree edge does not match its page"));
+            }
+            if root_edge.is_none() {
+                root_edge = Some(actual.clone());
+            }
+            if actual.level == 0 {
+                let first = records.partition_point(|key| fast_cmp(key, start).is_lt());
+                for (key, value) in records.iter().skip(first) {
+                    if past(key) {
+                        ended = true;
+                        break;
+                    }
+                    if last_key
+                        .as_ref()
+                        .is_some_and(|last| fast_cmp(last.as_ref(), key).is_ge())
+                    {
+                        return Err(Error::Corrupt("overlapping child key ranges"));
+                    }
+                    last_key = Some(Key::from(key));
+                    count += 1;
+                    if !visit(key, value)? || count == limit {
+                        ended = true;
+                        break;
+                    }
+                }
+            } else {
+                let first = records
+                    .partition_point(|minimum| fast_cmp(minimum, start).is_le())
+                    .saturating_sub(1);
+                let last = records.partition_point(|minimum| !past(minimum));
+                let wanted = first + 1 + (limit - count);
+                for index in (first.min(last)..last.min(wanted)).rev() {
+                    let (child_key, child_val) = records.record(index);
+                    if child_key.is_empty() {
+                        return Err(Error::Corrupt("child minimum or level mismatch"));
+                    }
+                    let child_ref = tree_ref(child_val)?;
+                    if child_ref.generation > reference.generation {
+                        return Err(Error::Corrupt("child generation exceeds parent"));
+                    }
+                    pending.push(ScanFrame {
+                        reference: child_ref,
+                        parent_generation: reference.generation,
+                        expected_level: Some(actual.level - 1),
+                        expected_min: Some(Key::from(child_key)),
+                        expected_blocks: None,
+                    });
+                }
+            }
+        }
+        match root_edge {
+            Some(edge) => Ok(edge),
+            None => self.root(root_ref, kind),
+        }
     }
 
     /// Streaming version of `scan_before` that visits `(key, value)` slices

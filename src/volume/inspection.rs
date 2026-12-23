@@ -4,10 +4,10 @@ use std::fs::{File, FileTimes};
 use std::io::{Seek, SeekFrom, Write};
 
 use crate::format::TreeKind;
-use crate::tree::{Forest, u64_be};
+use crate::tree::u64_be;
 use crate::{BlockDevice, CheckSummary, Error, MountMode, Name, Result};
 
-use super::file::{UnitError, group_key, inspect_unit_into};
+use super::file::{Extent, UnitError, extent_key, group_key, inspect_unit_into};
 use super::namespace::{Inode, inode_key};
 use super::{Attributes, DirectoryCursor, DirectoryEntry, Handle, ObjectId, ObjectKind, Volume};
 
@@ -263,32 +263,76 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     // Enumerate checksum records, not logical file offsets, so a multi-terabyte
-    // hole takes no reads. A fresh forest per checksum group bounds cached work
-    // and its read budget, while the group's 256 units share one catalog reader.
+    // hole takes no reads. On the first pass we scan from `extent_key(0)` so
+    // small/medium files fetch their extents, first checksum group, and
+    // whether any further group exists in a single catalog descent.
     fn inspect_file(
         &mut self,
         object: ObjectId,
         size: u64,
         mut scan: FileScan<'_>,
     ) -> std::result::Result<(), ExtractionError> {
-        let mut start = group_key(object.0, 0).to_vec();
+        let mut group_prefix = [0u8; 9];
+        group_prefix[..8].copy_from_slice(&object.0.to_be_bytes());
+        group_prefix[8] = 4;
+        let mut object_end = group_prefix;
+        object_end[8] = 5;
+        let file_end_blocks = size.div_ceil(4096);
+        let mut start = extent_key(object.0, 0).to_vec();
+        let mut first_pass = true;
+        let mut unit_buf = Vec::new();
         loop {
-            let read = |forest: &mut Forest<'_, D>, catalog| {
-                let Some((key, value)) = forest.scan(&catalog, TreeKind::Catalog, &start, 1)?.pop()
-                else {
+            let mut has_more = false;
+            let mut seen = 0usize;
+            let limit = if first_pass { 64 } else { 2 };
+            let outcome = self.with_catalog_forest(scan.reuse_cache, |forest, root| {
+                let mut held = Vec::new();
+                let mut found_group: Option<(Vec<u8>, Vec<u8>)> = None;
+                let visit = |key: &[u8], value: &[u8]| {
+                    seen += 1;
+                    if first_pass && key.len() == 17 && key[8] == 3 {
+                        if let Some(extent) = Extent::of_slices(object.0, key, value)? {
+                            held.push(extent);
+                        }
+                        return Ok(true);
+                    }
+                    if key.len() == 17 && key[..9] == group_prefix {
+                        if found_group.is_none() {
+                            found_group = Some((key.to_vec(), value.to_vec()));
+                            return Ok(true);
+                        }
+                        has_more = true;
+                    }
+                    Ok(false)
+                };
+                let catalog = match root {
+                    Ok(catalog) => {
+                        forest.scan_before_with(
+                            &catalog,
+                            TreeKind::Catalog,
+                            &start,
+                            Some(&object_end),
+                            limit,
+                            visit,
+                        )?;
+                        catalog
+                    }
+                    Err(root_ref) => forest.scan_root_before_with(
+                        root_ref,
+                        TreeKind::Catalog,
+                        &start,
+                        Some(&object_end),
+                        limit,
+                        visit,
+                    )?,
+                };
+                let Some((key, value)) = found_group.take() else {
                     return Ok(None);
                 };
-                if key.len() != 17 || key[..9] != start[..9] {
-                    return Ok(None);
-                }
                 let group = u64_be(&key[9..])?;
                 let present = value
                     .get(..32)
                     .ok_or(Error::Corrupt("checksum group slot"))?;
-                // Extents ahead of the units of this group, carried between them.
-                // The walk covers the whole file, so they have no end.
-                let mut held = Vec::new();
-                let mut unit_buf = Vec::new();
                 let mut destination = Ok(());
                 'slots: for (byte_idx, &byte) in present.iter().enumerate() {
                     let mut mask = byte;
@@ -311,7 +355,7 @@ impl<D: BlockDevice> Volume<D> {
                             size,
                             unit,
                             Some(&value),
-                            Some((&mut held, u64::MAX)),
+                            Some((&mut held, file_end_blocks)),
                             &mut unit_buf,
                         ) {
                             Ok(true) => {
@@ -343,21 +387,30 @@ impl<D: BlockDevice> Volume<D> {
                     }
                 }
                 Ok(Some((key, destination)))
-            };
-            let group = if scan.reuse_cache {
-                self.read_catalog(read)?
-            } else {
-                self.read_catalog_fresh(read)?
-            };
-            let Some((key, destination)) = group else {
-                break;
-            };
-            destination?;
-            if let Some(progress) = scan.progress.as_mut() {
-                progress(scan.counts.bytes);
+            })?;
+            match outcome {
+                Some((key, destination)) => {
+                    destination?;
+                    if let Some(progress) = scan.progress.as_mut() {
+                        progress(scan.counts.bytes);
+                    }
+                    if !has_more {
+                        break;
+                    }
+                    first_pass = false;
+                    start = key;
+                    start.push(0);
+                }
+                None => {
+                    if first_pass && seen == 64 {
+                        // More than 64 extents preceded group 0; jump straight to group 0.
+                        first_pass = false;
+                        start = group_key(object.0, 0).to_vec();
+                        continue;
+                    }
+                    break;
+                }
             }
-            start = key;
-            start.push(0);
         }
         Ok(())
     }

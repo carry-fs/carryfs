@@ -279,33 +279,49 @@ impl Session {
         parent: ObjectId,
         children: Vec<DirectoryEntry>,
     ) -> Result<Vec<Entry>> {
-        let mut listed = Vec::new();
         // Documents have no symlinks; they stay reachable from desktops.
-        for child in children {
-            if child.kind != ObjectKind::Symlink {
-                let (mut entry, links) = entry(&mut mounted.volume, child.object, &child.name)?;
-                // The inode's parent is only a hint, so it can't find this name again.
-                let elsewhere = entry.parent != parent.get() as i64;
-                entry.parent = parent.get() as i64;
-                let key = (parent, child.name.stored().to_vec());
-                if let Some(&id) = mounted.link_ids.get(&key) {
-                    entry.id = id;
-                } else if (links > 1 || elsewhere) && child.kind == ObjectKind::File {
-                    mounted.next_link -= 1;
-                    let id = mounted.next_link;
-                    mounted.link_ids.insert(key, id);
-                    mounted.links.insert(
-                        id,
-                        LinkName {
-                            object: child.object,
-                            parent,
-                            name: child.name,
-                        },
-                    );
-                    entry.id = id;
-                }
-                listed.push(entry);
+        let visible: Vec<DirectoryEntry> = children
+            .into_iter()
+            .filter(|child| child.kind != ObjectKind::Symlink)
+            .collect();
+        if visible.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<ObjectId> = visible.iter().map(|child| child.object).collect();
+        let batch = mounted.volume.attributes_batch(&ids)?;
+        let mut listed = Vec::with_capacity(visible.len());
+        for (child, attributes) in visible.into_iter().zip(batch) {
+            let attributes = attributes.ok_or(Error::NotFound)?;
+            let links = attributes.links;
+            let mut entry = Entry {
+                id: child.object.get() as i64,
+                parent: attributes.parent.get() as i64,
+                name: String::from_utf8_lossy(child.name.stored()).into_owned(),
+                directory: attributes.kind == ObjectKind::Directory,
+                size: attributes.size,
+                modified_ms: millis(attributes.modification),
+            };
+            // The inode's parent is only a hint, so it can't find this name again.
+            let elsewhere = entry.parent != parent.get() as i64;
+            entry.parent = parent.get() as i64;
+            let key = (parent, child.name.stored().to_vec());
+            if let Some(&id) = mounted.link_ids.get(&key) {
+                entry.id = id;
+            } else if (links > 1 || elsewhere) && child.kind == ObjectKind::File {
+                mounted.next_link -= 1;
+                let id = mounted.next_link;
+                mounted.link_ids.insert(key, id);
+                mounted.links.insert(
+                    id,
+                    LinkName {
+                        object: child.object,
+                        parent,
+                        name: child.name,
+                    },
+                );
+                entry.id = id;
             }
+            listed.push(entry);
         }
         Ok(listed)
     }

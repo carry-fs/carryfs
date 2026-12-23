@@ -187,6 +187,31 @@ impl Known {
         Ok(attributes)
     }
 
+    /// Pre-warm cached attributes for a batch of objects in one catalog pass.
+    fn warm<D: BlockDevice>(&mut self, volume: &mut Volume<D>, objects: &[ObjectId]) -> Reply<()> {
+        if volume.is_faulted() {
+            return Err(status(&Error::Faulted));
+        }
+        let missing: Vec<ObjectId> = objects
+            .iter()
+            .copied()
+            .filter(|object| !self.attributes.contains_key(&object.get()))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let batch = volume.attributes_batch(&missing).map_err(|e| status(&e))?;
+        if self.attributes.len() + missing.len() > KNOWN_ATTRIBUTES {
+            self.attributes.clear();
+        }
+        for (object, attributes) in missing.into_iter().zip(batch) {
+            if let Some(attributes) = attributes {
+                self.attributes.insert(object.get(), attributes);
+            }
+        }
+        Ok(())
+    }
+
     /// Before and after a request that changes sizes or times.
     fn forget_attributes(&mut self) {
         if !self.attributes.is_empty() {
@@ -984,7 +1009,8 @@ impl<D: BlockDevice> CarryFs<D> {
                 };
             }
             let handle = &get(&s.open, context)?.handle;
-            let mut returned = None;
+            let mut returned: Option<Vec<u16>> = None;
+            let mut name = Vec::new();
             let ended = loop {
                 let Some(entry) = pending.front() else {
                     if !more {
@@ -998,12 +1024,15 @@ impl<D: BlockDevice> CarryFs<D> {
                     if page.entries.is_empty() {
                         break true;
                     }
+                    let ids: Vec<ObjectId> =
+                        page.entries.iter().map(|entry| entry.object).collect();
+                    s.known.warm(&mut s.volume, &ids)?;
                     more = page.cursor.is_some();
                     pending = page.entries.into();
                     continue;
                 };
                 let child = s.known.attributes(&mut s.volume, entry.object)?;
-                let mut name = Vec::new();
+                name.clear();
                 push_alias(&mut name, &entry.name)?;
                 if !add(
                     &name,
@@ -1011,7 +1040,13 @@ impl<D: BlockDevice> CarryFs<D> {
                 ) {
                     break false;
                 }
-                returned = Some(name);
+                match &mut returned {
+                    Some(slot) => {
+                        slot.clear();
+                        slot.extend_from_slice(&name);
+                    }
+                    None => returned = Some(name.clone()),
+                }
                 after = pending.pop_front().map(|entry| entry.name);
             };
             // WinFsp's buffer filled inside a page: keep its tail for the call

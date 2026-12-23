@@ -995,9 +995,9 @@ impl Listing {
     }
 
     /// Buffer the `count` entries from listing index `first` on and read their
-    /// attributes with `attr`, for the plus request expected next. A failure
-    /// here only ends the read-ahead: the request reads what is missing
-    /// itself and reports the error.
+    /// attributes in one catalog batch, for the plus request expected next. A
+    /// failure here only ends the read-ahead: the request reads what is
+    /// missing itself and reports the error.
     #[cfg(target_os = "linux")]
     fn prepare<D: BlockDevice>(
         &mut self,
@@ -1005,7 +1005,7 @@ impl Listing {
         first: u64,
         count: usize,
         edits: u64,
-        mut attr: impl FnMut(&mut Volume<D>, ObjectId) -> Option<FileAttr>,
+        mut to_attr: impl FnMut(ObjectId, &Attributes) -> Option<FileAttr>,
     ) {
         self.ahead = Ahead::default();
         if self.refresh || first < self.start {
@@ -1026,15 +1026,23 @@ impl Listing {
             self.entries.pop_front();
             self.start += 1;
         }
-        let mut attrs = Vec::with_capacity(count);
-        for entry in self
+        let objects: Vec<ObjectId> = self
             .entries
             .iter()
             .skip((first - self.start) as usize)
             .take(count)
-        {
-            match attr(volume, entry.object) {
-                Some(attr) => attrs.push((entry.object.get(), attr)),
+            .map(|entry| entry.object)
+            .collect();
+        let Ok(batch) = volume.attributes_batch(&objects) else {
+            return;
+        };
+        let mut attrs = Vec::with_capacity(objects.len());
+        for (object, attributes) in objects.into_iter().zip(batch) {
+            let Some(attributes) = attributes else {
+                break;
+            };
+            match to_attr(object, &attributes) {
+                Some(attr) => attrs.push((object.get(), attr)),
                 None => break,
             }
         }
@@ -2090,10 +2098,13 @@ impl<D: BlockDevice> CarryFs<D> {
             if let Some(Open::Directory(listing)) = s.open.get_mut(&u64::from(fh))
                 && let Some(first) = next.checked_sub(2)
             {
-                listing.prepare(&mut s.volume, first, count + 8, edits, |volume, object| {
-                    let attributes = volume.attributes(object).ok()?;
-                    self.attr(object, &attributes).ok()
-                });
+                listing.prepare(
+                    &mut s.volume,
+                    first,
+                    count + 8,
+                    edits,
+                    |object, attributes| self.attr(object, attributes).ok(),
+                );
             }
             Ok(())
         });

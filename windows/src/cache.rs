@@ -13,7 +13,34 @@
 //! 4 KiB. The core allows any order among writes before a flush, and the flush
 //! barrier itself is unchanged.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic hasher for trusted internal block-aligned offsets.
+#[derive(Default)]
+struct BlockHasher(u64);
+
+impl Hasher for BlockHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(byte);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 31)
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<BlockHasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<BlockHasher>>;
 
 pub const BLOCK: usize = 4096;
 /// 64 MiB of clean blocks; dirty blocks are never evicted.
@@ -27,7 +54,7 @@ pub const MAX_DIRTY: usize = 4 << 20;
 
 #[derive(Default)]
 pub struct Cache {
-    blocks: HashMap<u64, Box<[u8]>>,
+    blocks: FastMap<u64, Box<[u8]>>,
     /// Insertion order for eviction; may name blocks already removed.
     order: VecDeque<u64>,
     /// Written but not yet sent to the device.
@@ -35,19 +62,41 @@ pub struct Cache {
     /// Sent to the background writer but not yet written, with the number of
     /// queued runs covering each block. The device still holds older bytes,
     /// so these blocks must stay cached for `merge` to cover them.
-    in_flight: HashMap<u64, u32>,
+    in_flight: FastMap<u64, u32>,
 }
 
 impl Cache {
     /// Copy `out.len()` bytes at `offset` from the cache when every block is
     /// present. Only whole blocks are cached.
     pub fn read(&self, offset: u64, out: &mut [u8]) -> bool {
-        if !aligned(offset, out.len()) {
+        if self.blocks.is_empty() || !aligned(offset, out.len()) {
             return false;
         }
-        let blocks = (out.len() / BLOCK) as u64;
+        if out.len() == BLOCK {
+            let Some(block) = self.blocks.get(&offset) else {
+                return false;
+            };
+            out.copy_from_slice(block);
+            return true;
+        }
+        let blocks = out.len() / BLOCK;
+        if blocks <= 16 {
+            let mut found = [&[][..]; 16];
+            for (index, slot) in found.iter_mut().take(blocks).enumerate() {
+                let Some(block) = self.blocks.get(&(offset + (index * BLOCK) as u64)) else {
+                    return false;
+                };
+                *slot = block;
+            }
+            for (block, chunk) in found[..blocks].iter().zip(out.chunks_mut(BLOCK)) {
+                chunk.copy_from_slice(block);
+            }
+            return true;
+        }
         // Check coverage first: copying a prefix before a miss costs more than the second lookup.
-        if !(0..blocks).all(|index| self.blocks.contains_key(&(offset + index * BLOCK as u64))) {
+        if !(0..blocks as u64)
+            .all(|index| self.blocks.contains_key(&(offset + index * BLOCK as u64)))
+        {
             return false;
         }
         for (delta, chunk) in (0..).step_by(BLOCK).zip(out.chunks_mut(BLOCK)) {
@@ -63,7 +112,10 @@ impl Cache {
         }
         for (delta, chunk) in (0..).step_by(BLOCK).zip(data.chunks(BLOCK)) {
             let key = offset + delta as u64;
-            if self.blocks.insert(key, chunk.into()).is_none() {
+            if let Some(existing) = self.blocks.get_mut(&key) {
+                existing.copy_from_slice(chunk);
+            } else {
+                self.blocks.insert(key, chunk.into());
                 self.order.push_back(key);
             }
         }
@@ -93,7 +145,7 @@ impl Cache {
     /// Copy the cached blocks of a range over bytes just read from the device,
     /// without caching the rest: for file data, which would evict metadata.
     pub fn overlay(&self, offset: u64, data: &mut [u8]) {
-        if !aligned(offset, data.len()) {
+        if self.blocks.is_empty() || !aligned(offset, data.len()) {
             return;
         }
         for (delta, chunk) in (0..).step_by(BLOCK).zip(data.chunks_mut(BLOCK)) {
@@ -107,6 +159,9 @@ impl Cache {
     /// again. File data is written in long runs and rarely read back soon;
     /// keeping it evicts the metadata every operation reads.
     pub fn drop_clean(&mut self, offset: u64, len: usize) {
+        if self.blocks.is_empty() {
+            return;
+        }
         for key in (offset..offset + len as u64).step_by(BLOCK) {
             if !self.dirty.contains(&key) && !self.in_flight.contains_key(&key) {
                 self.blocks.remove(&key);
@@ -119,7 +174,7 @@ impl Cache {
         // before the queue outgrows the cache.
         if self.order.len() > 2 * CAPACITY {
             let blocks = &self.blocks;
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastSet::default();
             self.order
                 .retain(|key| blocks.contains_key(key) && seen.insert(*key));
         }
@@ -176,6 +231,9 @@ impl Cache {
     /// Whether any block of the range is held or queued, so the device may not
     /// have its latest bytes yet.
     pub fn pending(&self, offset: u64, len: usize) -> bool {
+        if self.dirty.is_empty() && self.in_flight.is_empty() {
+            return false;
+        }
         let first = offset - offset % BLOCK as u64;
         (first..offset + len as u64)
             .step_by(BLOCK)
@@ -190,6 +248,9 @@ impl Cache {
     /// Contiguous runs of dirty blocks, each at most `MAX_RUN` bytes, in
     /// offset order. The blocks stay cached and are no longer dirty.
     pub fn take_dirty(&mut self) -> Vec<(u64, Vec<u8>)> {
+        if self.dirty.is_empty() {
+            return Vec::new();
+        }
         let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
         for key in std::mem::take(&mut self.dirty) {
             let block = &self.blocks[&key];
@@ -208,6 +269,9 @@ impl Cache {
     /// Forget every block overlapping a range whose device contents are about
     /// to change, so a failed write cannot leave stale bytes cached.
     pub fn forget(&mut self, offset: u64, len: usize) {
+        if self.blocks.is_empty() && self.dirty.is_empty() {
+            return;
+        }
         let first = offset - offset % BLOCK as u64;
         let end = offset + len as u64;
         let mut key = first;

@@ -203,6 +203,11 @@ impl<'a> PageView<'a> {
         self.count == 0
     }
 
+    /// Length of the encoded record payload in bytes (including 4-byte record headers).
+    pub fn payload_len(&self) -> usize {
+        self.payload.len()
+    }
+
     /// The page's records in key order. `decode_page` validated the layout,
     /// so iteration cannot fail.
     pub fn records(&self) -> Records<'a> {
@@ -217,53 +222,128 @@ impl<'a> PageView<'a> {
     /// The index of the last record whose key is at most `key` in `order`,
     /// and the records from it on; `None` when every key is greater.
     ///
-    /// `offsets` is scratch for the record offsets of a binary search; a
-    /// page with more records than it holds is searched linearly.
+    /// `offsets` is kept for API compatibility; the search scans forward in
+    /// small strides and bisects only the matching stride without indexing
+    /// the whole page.
     pub fn floor_record(
         &self,
         key: &[u8],
         order: impl Fn(&[u8], &[u8]) -> core::cmp::Ordering,
-        offsets: &mut [u16],
+        _offsets: &mut [u16],
     ) -> Option<(usize, Records<'a>)> {
-        let greater = |record: &[u8]| {
-            split_record(record)
-                .is_none_or(|(found, _, _)| order(found, key) == core::cmp::Ordering::Greater)
-        };
-        let from = |offset: usize, index: usize| Records {
-            payload: self.payload.get(offset..).unwrap_or_default(),
-            remaining: self.count - index,
-        };
-        let Some(offsets) = offsets.get_mut(..self.count) else {
-            // Linear: the last record before the first greater key.
-            let mut records = self.records();
-            let mut found = None;
-            for index in 0..self.count {
-                if greater(records.payload) {
-                    break;
+        const STRIDE: usize = 8;
+        if self.count == 0 {
+            return None;
+        }
+        let payload = self.payload;
+        let len = payload.len();
+        let mut pos = 0usize;
+        let mut index = 0usize;
+        let mut prev_pos = 0usize;
+        let mut has_prev = false;
+        // Positions of records in the current stride window [window_start..].
+        let mut window = [0usize; STRIDE];
+
+        while index < self.count {
+            let step = (self.count - index).min(STRIDE);
+            let mut cursor = pos;
+            let mut last_key_start = 0usize;
+            let mut last_key_end = 0usize;
+            for slot in &mut window[..step] {
+                if cursor + 4 > len {
+                    return None;
                 }
-                found = Some((index, records.clone()));
-                records.next();
+                let hdr = u32::from_le_bytes([
+                    payload[cursor],
+                    payload[cursor + 1],
+                    payload[cursor + 2],
+                    payload[cursor + 3],
+                ]);
+                let key_bytes = (hdr & 0xFFFF) as usize;
+                let value_bytes = (hdr >> 16) as usize;
+                let key_start = cursor + 4;
+                let key_end = key_start + key_bytes;
+                let next = key_end + value_bytes;
+                if next > len {
+                    return None;
+                }
+                *slot = cursor;
+                last_key_start = key_start;
+                last_key_end = key_end;
+                cursor = next;
             }
-            return found;
-        };
-        let mut position = 0;
-        for slot in offsets.iter_mut() {
-            *slot = position as u16;
-            let (key, value, _) = split_record(self.payload.get(position..)?)?;
-            position += 4 + key.len() + value.len();
-        }
-        // The first record whose key is greater, by bisection.
-        let (mut low, mut high) = (0, self.count);
-        while low < high {
-            let middle = (low + high) / 2;
-            if greater(self.payload.get(usize::from(offsets[middle])..)?) {
-                high = middle;
-            } else {
-                low = middle + 1;
+            // Test the last record in this stride window.
+            let probe = &payload[last_key_start..last_key_end];
+            match order(probe, key) {
+                core::cmp::Ordering::Less => {
+                    prev_pos = window[step - 1];
+                    has_prev = true;
+                    index += step;
+                    pos = cursor;
+                }
+                core::cmp::Ordering::Equal => {
+                    let hit = index + step - 1;
+                    let off = window[step - 1];
+                    return Some((
+                        hit,
+                        Records {
+                            payload: &payload[off..],
+                            remaining: self.count - hit,
+                        },
+                    ));
+                }
+                core::cmp::Ordering::Greater => {
+                    // Binary search within window[0..step - 1] (last element is > key).
+                    let mut low = 0usize;
+                    let mut high = step - 1;
+                    while low < high {
+                        let mid = (low + high) / 2;
+                        let off = window[mid];
+                        let key_bytes =
+                            usize::from(u16::from_le_bytes([payload[off], payload[off + 1]]));
+                        let found = &payload[off + 4..off + 4 + key_bytes];
+                        if order(found, key) == core::cmp::Ordering::Greater {
+                            high = mid;
+                        } else {
+                            low = mid + 1;
+                        }
+                    }
+                    if low == 0 {
+                        if !has_prev {
+                            return None;
+                        }
+                        let hit = index - 1;
+                        return Some((
+                            hit,
+                            Records {
+                                payload: &payload[prev_pos..],
+                                remaining: self.count - hit,
+                            },
+                        ));
+                    }
+                    let hit = index + low - 1;
+                    let off = window[low - 1];
+                    return Some((
+                        hit,
+                        Records {
+                            payload: &payload[off..],
+                            remaining: self.count - hit,
+                        },
+                    ));
+                }
             }
         }
-        let index = low.checked_sub(1)?;
-        Some((index, from(usize::from(offsets[index]), index)))
+        if !has_prev {
+            return None;
+        }
+        let hit = self.count - 1;
+        Some((
+            hit,
+            Records {
+                payload: &payload[prev_pos..],
+                remaining: 1,
+            },
+        ))
     }
 }
 
@@ -440,9 +520,30 @@ fn read_ref(bytes: &[u8], offset: usize, reason: &'static str) -> Result<TreeRef
 }
 
 /// Whether every byte is zero.
+#[inline]
 pub fn all_zero(bytes: &[u8]) -> bool {
-    // No early exit: valid bytes are all zero, and the OR loop vectorizes.
-    bytes.iter().fold(0, |acc, &byte| acc | byte) == 0
+    let (blocks, rest) = bytes.as_chunks::<32>();
+    let mut acc0 = 0u64;
+    let mut acc1 = 0u64;
+    let mut acc2 = 0u64;
+    let mut acc3 = 0u64;
+    for block in blocks {
+        let (words, _) = block.as_chunks::<8>();
+        acc0 |= u64::from_ne_bytes(words[0]);
+        acc1 |= u64::from_ne_bytes(words[1]);
+        acc2 |= u64::from_ne_bytes(words[2]);
+        acc3 |= u64::from_ne_bytes(words[3]);
+    }
+    let mut acc = acc0 | acc1 | acc2 | acc3;
+    let (words, tail) = rest.as_chunks::<8>();
+    for word in words {
+        acc |= u64::from_ne_bytes(*word);
+    }
+    let mut tail_acc = 0u8;
+    for &byte in tail {
+        tail_acc |= byte;
+    }
+    acc == 0 && tail_acc == 0
 }
 
 /// Whether `block` is the root of either workspace bank.
@@ -480,10 +581,23 @@ fn validate_page_ref(
     blocks: u64,
     mode: Validation,
 ) -> Result<()> {
-    if kind != TreeKind::Workspace {
-        return validate_tree_ref(reference, blocks, mode);
-    }
     validate_blocks(blocks, mode)?;
+    validate_page_ref_unchecked_blocks(reference, kind, blocks, mode)
+}
+
+#[inline]
+fn validate_page_ref_unchecked_blocks(
+    reference: TreeRef,
+    kind: TreeKind,
+    blocks: u64,
+    mode: Validation,
+) -> Result<()> {
+    if kind != TreeKind::Workspace {
+        if reference.generation == 0 || !is_nonreserved_block(reference.block, blocks) {
+            return Err(violation(mode, "invalid tree reference"));
+        }
+        return Ok(());
+    }
     if reference.generation == 0 || !is_bank_block(reference.block, blocks) {
         return Err(violation(mode, "invalid workspace page reference"));
     }
@@ -733,43 +847,49 @@ pub fn validate_owner_id(owner: u64, mode: Validation) -> Result<()> {
     Ok(())
 }
 
+#[inline]
+fn key_ge(a: &[u8], b: &[u8]) -> bool {
+    if a.len() >= 8 && b.len() >= 8 {
+        let x = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+        let y = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        if x != y {
+            return x > y;
+        }
+        return a[8..] >= b[8..];
+    }
+    a >= b
+}
+
+#[inline]
 fn validate_catalog_key(key: &[u8], mode: Validation) -> Result<u8> {
     if key.len() < 9 {
         return Err(violation(mode, "catalog key is too short"));
     }
-    validate_owner_id(
-        u64::from_be_bytes(
-            key[0..8]
-                .try_into()
-                .map_err(|_| violation(mode, "catalog owner ID"))?,
-        ),
-        mode,
-    )?;
+    let owner = u64::from_be_bytes([
+        key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+    ]);
+    validate_owner_id(owner, mode)?;
     let kind = key[8];
     match kind {
         1 if key.len() == 9 => Ok(kind),
-        2 if (10..=774).contains(&key.len()) && str::from_utf8(&key[9..]).is_ok() => Ok(kind),
+        2 if (10..=774).contains(&key.len())
+            && (key[9..].is_ascii() || str::from_utf8(&key[9..]).is_ok()) =>
+        {
+            Ok(kind)
+        }
         3 | 4 if key.len() == 17 => Ok(kind),
         _ => Err(violation(mode, "invalid catalog key")),
     }
 }
 
+#[inline]
 fn validate_timestamp(bytes: &[u8], offset: usize, mode: Validation) -> Result<()> {
-    let seconds = i64::from_le_bytes(
-        bytes[offset..offset + 8]
-            .try_into()
-            .map_err(|_| violation(mode, "timestamp seconds"))?,
-    );
-    let nanos = u32::from_le_bytes(
-        bytes[offset + 8..offset + 12]
-            .try_into()
-            .map_err(|_| violation(mode, "timestamp nanoseconds"))?,
-    );
-    let reserved = u32::from_le_bytes(
-        bytes[offset + 12..offset + 16]
-            .try_into()
-            .map_err(|_| violation(mode, "timestamp reserved bytes"))?,
-    );
+    let slice = &bytes[offset..offset + 16];
+    let seconds = i64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]);
+    let nanos = u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
+    let reserved = u32::from_le_bytes([slice[12], slice[13], slice[14], slice[15]]);
     validate_timestamp_range(seconds, nanos, mode)?;
     if reserved != 0 {
         return Err(violation(mode, "timestamp reserved bytes"));
@@ -794,14 +914,15 @@ pub fn validate_symlink_target(target: &[u8], mode: Validation) -> Result<()> {
 
 /// Check an inode record value.
 pub fn validate_inode(value: &[u8], blocks: u64, mode: Validation) -> Result<()> {
-    let object_type = *value
-        .first()
-        .ok_or_else(|| violation(mode, "invalid inode length"))?;
+    if value.len() < 128 {
+        return Err(violation(mode, "invalid inode length"));
+    }
+    let object_type = value[0];
     if !(1..=3).contains(&object_type) {
         return Err(violation(mode, "invalid inode type"));
     }
     // A symlink's target follows the fixed 128 bytes; other inodes end there.
-    if value.len() < 128 || (object_type != 3 && value.len() != 128) {
+    if object_type != 3 && value.len() != 128 {
         return Err(violation(mode, "invalid inode length"));
     }
     // Flag bit 0 marks an orphan. Only a symlink may set bit 1, its Windows
@@ -809,7 +930,7 @@ pub fn validate_inode(value: &[u8], blocks: u64, mode: Validation) -> Result<()>
     if value[1] & !7 != 0
         || (value[1] & 6 != 0 && object_type != 3)
         || value[1] & 6 == 4
-        || !all_zero(&value[5..8])
+        || (value[5] | value[6] | value[7]) != 0
         || !all_zero(&value[INODE_EXTRA_LINKS + 4..128])
     {
         return Err(violation(mode, "invalid inode flags or reserved bytes"));
@@ -828,26 +949,18 @@ pub fn validate_inode(value: &[u8], blocks: u64, mode: Validation) -> Result<()>
     {
         return Err(violation(mode, "invalid inode mode or attributes"));
     }
-    let parent = u64::from_le_bytes(
-        value[8..16]
-            .try_into()
-            .map_err(|_| violation(mode, "inode parent"))?,
-    );
-    let size = u64::from_le_bytes(
-        value[16..24]
-            .try_into()
-            .map_err(|_| violation(mode, "inode size"))?,
-    );
-    let allocated = u64::from_le_bytes(
-        value[24..32]
-            .try_into()
-            .map_err(|_| violation(mode, "inode allocation"))?,
-    );
-    let children = u64::from_le_bytes(
-        value[32..40]
-            .try_into()
-            .map_err(|_| violation(mode, "inode child count"))?,
-    );
+    let parent = u64::from_le_bytes([
+        value[8], value[9], value[10], value[11], value[12], value[13], value[14], value[15],
+    ]);
+    let size = u64::from_le_bytes([
+        value[16], value[17], value[18], value[19], value[20], value[21], value[22], value[23],
+    ]);
+    let allocated = u64::from_le_bytes([
+        value[24], value[25], value[26], value[27], value[28], value[29], value[30], value[31],
+    ]);
+    let children = u64::from_le_bytes([
+        value[32], value[33], value[34], value[35], value[36], value[37], value[38], value[39],
+    ]);
     validate_owner_id(parent, mode)?;
     if size > MAX_FILE_BYTES || allocated > blocks || children > MAX_ID {
         return Err(violation(mode, "inode range"));
@@ -873,11 +986,9 @@ pub fn validate_directory_entry(value: &[u8], mode: Validation) -> Result<()> {
     if value.len() < 12 {
         return Err(violation(mode, "directory entry is too short"));
     }
-    let target = u64::from_le_bytes(
-        value[0..8]
-            .try_into()
-            .map_err(|_| violation(mode, "directory target"))?,
-    );
+    let target = u64::from_le_bytes([
+        value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
+    ]);
     validate_owner_id(target, mode)?;
     if !(1..=3).contains(&value[8]) {
         return Err(violation(mode, "invalid directory entry type"));
@@ -885,14 +996,10 @@ pub fn validate_directory_entry(value: &[u8], mode: Validation) -> Result<()> {
     if value[9] != 0 {
         return Err(violation(mode, "directory entry reserved byte"));
     }
-    let name_bytes = usize::from(u16::from_le_bytes(
-        value[10..12]
-            .try_into()
-            .map_err(|_| violation(mode, "directory entry name length"))?,
-    ));
+    let name_bytes = usize::from(u16::from_le_bytes([value[10], value[11]]));
     if !(1..=255).contains(&name_bytes)
         || value.len() != 12 + name_bytes
-        || str::from_utf8(&value[12..]).is_err()
+        || (!value[12..].is_ascii() && str::from_utf8(&value[12..]).is_err())
     {
         return Err(violation(mode, "invalid directory entry name"));
     }
@@ -901,29 +1008,22 @@ pub fn validate_directory_entry(value: &[u8], mode: Validation) -> Result<()> {
 
 /// Check an extent record; returns its block count.
 pub fn validate_extent(key: &[u8], value: &[u8], blocks: u64, mode: Validation) -> Result<u64> {
-    let logical_start = u64::from_be_bytes(
-        key[9..17]
-            .try_into()
-            .map_err(|_| violation(mode, "extent logical start"))?,
-    );
+    if key.len() < 17 {
+        return Err(violation(mode, "extent logical start"));
+    }
+    let logical_start = u64::from_be_bytes([
+        key[9], key[10], key[11], key[12], key[13], key[14], key[15], key[16],
+    ]);
     if value.len() != 16 {
         return Err(violation(mode, "invalid extent length"));
     }
-    let physical_start = u64::from_le_bytes(
-        value[0..8]
-            .try_into()
-            .map_err(|_| violation(mode, "extent physical start"))?,
-    );
-    let count = u64::from(u32::from_le_bytes(
-        value[8..12]
-            .try_into()
-            .map_err(|_| violation(mode, "extent block count"))?,
-    ));
-    let reserved = u32::from_le_bytes(
-        value[12..16]
-            .try_into()
-            .map_err(|_| violation(mode, "extent reserved bytes"))?,
-    );
+    let physical_start = u64::from_le_bytes([
+        value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
+    ]);
+    let count = u64::from(u32::from_le_bytes([
+        value[8], value[9], value[10], value[11],
+    ]));
+    let reserved = u32::from_le_bytes([value[12], value[13], value[14], value[15]]);
     let physical_end = physical_start
         .checked_add(count)
         .ok_or_else(|| violation(mode, "extent physical range"))?;
@@ -943,11 +1043,12 @@ pub fn validate_extent(key: &[u8], value: &[u8], blocks: u64, mode: Validation) 
 
 /// Check a packed checksum-group record.
 pub fn validate_checksum_group(key: &[u8], value: &[u8], mode: Validation) -> Result<()> {
-    let group = u64::from_be_bytes(
-        key[9..17]
-            .try_into()
-            .map_err(|_| violation(mode, "checksum group index"))?,
-    );
+    if key.len() < 17 {
+        return Err(violation(mode, "checksum group index"));
+    }
+    let group = u64::from_be_bytes([
+        key[9], key[10], key[11], key[12], key[13], key[14], key[15], key[16],
+    ]);
     if group > MAX_CHECKSUM_GROUP
         || !(36..=CHECKSUM_GROUP_BYTES).contains(&value.len())
         || !(value.len() - 32).is_multiple_of(4)
@@ -964,19 +1065,34 @@ pub fn validate_checksum_group(key: &[u8], value: &[u8], mode: Validation) -> Re
     // Each bitmap byte covers eight four-byte checksum slots; the slots of a
     // partially stored last byte are checked one at a time.
     let (whole, tail) = value[32..].as_chunks::<32>();
-    for (slot, checksum) in tail.as_chunks::<4>().0.iter().enumerate() {
-        if value[whole.len()] & (1 << slot) == 0 && *checksum != [0; 4] {
-            return Err(violation(mode, "hole checksum is nonzero"));
+    if !tail.is_empty() {
+        let present = value[whole.len()];
+        let tail_slots = tail.as_chunks::<4>().0;
+        let mask = ((1u16 << tail_slots.len()) - 1) as u8;
+        let mut holes = !present & mask;
+        while holes != 0 {
+            let slot = holes.trailing_zeros() as usize;
+            holes &= holes - 1;
+            if tail_slots[slot] != [0; 4] {
+                return Err(violation(mode, "hole checksum is nonzero"));
+            }
         }
     }
     for (&present, checksums) in value[..32].iter().zip(whole) {
+        if present == 0xFF {
+            continue;
+        }
         if present == 0 {
-            if *checksums != [0; 32] {
+            if !all_zero(checksums) {
                 return Err(violation(mode, "hole checksum is nonzero"));
             }
         } else {
-            for (slot, checksum) in checksums.as_chunks::<4>().0.iter().enumerate() {
-                if present & (1 << slot) == 0 && *checksum != [0; 4] {
+            let slots = checksums.as_chunks::<4>().0;
+            let mut holes = !present;
+            while holes != 0 {
+                let slot = holes.trailing_zeros() as usize;
+                holes &= holes - 1;
+                if slots[slot] != [0; 4] {
                     return Err(violation(mode, "hole checksum is nonzero"));
                 }
             }
@@ -1246,8 +1362,15 @@ fn validate_internal_record(
     if value.len() != 16 {
         return Err(violation(mode, "internal value is not a tree reference"));
     }
-    let reference = read_ref(value, 0, "internal tree reference")?;
-    validate_page_ref(reference, kind, blocks, mode)?;
+    let reference = TreeRef {
+        block: u64::from_le_bytes([
+            value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
+        ]),
+        generation: u64::from_le_bytes([
+            value[8], value[9], value[10], value[11], value[12], value[13], value[14], value[15],
+        ]),
+    };
+    validate_page_ref_unchecked_blocks(reference, kind, blocks, mode)?;
     if reference.generation > page_generation {
         return Err(violation(mode, "child generation is newer than parent"));
     }
@@ -1281,80 +1404,149 @@ fn validate_records(
     if payload_end > bytes.len() {
         return Err(violation(mode, "payload range"));
     }
-    let mut position = payload_start;
+    let payload = &bytes[payload_start..payload_end];
+    if page_kind == 1 {
+        validate_leaf_records(payload, count, kind, page_generation, blocks, mode)
+    } else {
+        validate_internal_records(payload, count, kind, page_generation, blocks, mode)?;
+        Ok(0)
+    }
+}
+
+fn validate_leaf_records(
+    payload: &[u8],
+    count: usize,
+    kind: TreeKind,
+    page_generation: u64,
+    blocks: u64,
+    mode: Validation,
+) -> Result<u64> {
+    let payload_bytes = payload.len();
+    let mut position = 0usize;
     let mut data_blocks = 0u64;
     let mut previous: Option<&[u8]> = None;
-    // Which low bits the earlier children's blocks have, for internal pages.
-    let mut seen = [0u64; CHILD_BLOCK_BITS / 64];
 
     for _ in 0..count {
-        let key_bytes = usize::from(read_u16_le(bytes, position, "record key length")?);
-        let value_bytes = usize::from(read_u16_le(bytes, position + 2, "record value length")?);
+        if position + 4 > payload_bytes {
+            return Err(violation(mode, "record exceeds payload"));
+        }
+        let hdr = u32::from_le_bytes([
+            payload[position],
+            payload[position + 1],
+            payload[position + 2],
+            payload[position + 3],
+        ]);
+        let key_bytes = (hdr & 0xFFFF) as usize;
+        let value_bytes = (hdr >> 16) as usize;
         if !(1..=1024).contains(&key_bytes) {
             return Err(violation(mode, "invalid record key length"));
         }
-        let record_bytes = 4usize
-            .checked_add(key_bytes)
-            .and_then(|value| value.checked_add(value_bytes))
-            .ok_or_else(|| violation(mode, "record length"))?;
+        let record_bytes = 4 + key_bytes + value_bytes;
         if record_bytes > MAX_RECORD_BYTES {
             return Err(violation(mode, "record is too large"));
         }
-        let record_end = position
-            .checked_add(record_bytes)
-            .ok_or_else(|| violation(mode, "record range"))?;
-        if record_end > payload_end {
+        let record_end = position + record_bytes;
+        if record_end > payload_bytes {
             return Err(violation(mode, "record exceeds payload"));
         }
         let key_start = position + 4;
         let value_start = key_start + key_bytes;
-        let key = &bytes[key_start..value_start];
-        let value = &bytes[value_start..record_end];
-        if previous.is_some_and(|last_key| last_key >= key) {
+        let key = &payload[key_start..value_start];
+        let value = &payload[value_start..record_end];
+        if previous.is_some_and(|last_key| key_ge(last_key, key)) {
             return Err(violation(mode, "record keys are not increasing"));
         }
-        if page_kind == 1 {
-            data_blocks = data_blocks
-                .checked_add(validate_leaf_record(
-                    kind,
-                    key,
-                    value,
-                    blocks,
-                    page_generation,
-                    mode,
-                )?)
-                .ok_or_else(|| violation(mode, "leaf data-block total overflow"))?;
-        } else {
-            let reference =
-                validate_internal_record(kind, key, value, blocks, page_generation, mode)?;
-            // A child shares a block only with an earlier one whose block
-            // has the same low bits, so the rescan of the earlier children
-            // runs for those alone. Rescanning for every child took four
-            // fifths of the time to validate an internal page.
-            let bit = (reference.block % CHILD_BLOCK_BITS as u64) as usize;
-            let mask = 1u64 << (bit % 64);
-            if seen[bit / 64] & mask != 0 {
-                let earlier = Records {
-                    payload: &bytes[payload_start..position],
-                    remaining: usize::MAX,
-                };
-                if earlier
-                    .filter_map(|(_, value)| value.get(..8))
-                    .any(|block| *block == reference.block.to_le_bytes())
-                {
-                    return Err(violation(mode, "internal children share a block"));
-                }
-            }
-            seen[bit / 64] |= mask;
-        }
+        data_blocks = data_blocks
+            .checked_add(validate_leaf_record(
+                kind,
+                key,
+                value,
+                blocks,
+                page_generation,
+                mode,
+            )?)
+            .ok_or_else(|| violation(mode, "leaf data-block total overflow"))?;
         previous = Some(key);
         position = record_end;
     }
 
-    if position != payload_end {
+    if position != payload_bytes {
         return Err(violation(mode, "payload has unconsumed bytes"));
     }
     Ok(data_blocks)
+}
+
+fn validate_internal_records(
+    payload: &[u8],
+    count: usize,
+    kind: TreeKind,
+    page_generation: u64,
+    blocks: u64,
+    mode: Validation,
+) -> Result<()> {
+    let payload_bytes = payload.len();
+    let mut position = 0usize;
+    let mut previous: Option<&[u8]> = None;
+    // Which low bits the earlier children's blocks have.
+    let mut seen = [0u64; CHILD_BLOCK_BITS / 64];
+
+    for _ in 0..count {
+        if position + 4 > payload_bytes {
+            return Err(violation(mode, "record exceeds payload"));
+        }
+        let hdr = u32::from_le_bytes([
+            payload[position],
+            payload[position + 1],
+            payload[position + 2],
+            payload[position + 3],
+        ]);
+        let key_bytes = (hdr & 0xFFFF) as usize;
+        let value_bytes = (hdr >> 16) as usize;
+        if !(1..=1024).contains(&key_bytes) {
+            return Err(violation(mode, "invalid record key length"));
+        }
+        let record_bytes = 4 + key_bytes + value_bytes;
+        if record_bytes > MAX_RECORD_BYTES {
+            return Err(violation(mode, "record is too large"));
+        }
+        let record_end = position + record_bytes;
+        if record_end > payload_bytes {
+            return Err(violation(mode, "record exceeds payload"));
+        }
+        let key_start = position + 4;
+        let value_start = key_start + key_bytes;
+        let key = &payload[key_start..value_start];
+        let value = &payload[value_start..record_end];
+        if previous.is_some_and(|last_key| key_ge(last_key, key)) {
+            return Err(violation(mode, "record keys are not increasing"));
+        }
+        let reference = validate_internal_record(kind, key, value, blocks, page_generation, mode)?;
+        // A child shares a block only with an earlier one whose block
+        // has the same low bits, so the rescan of the earlier children
+        // runs for those alone.
+        let bit = (reference.block as usize) & (CHILD_BLOCK_BITS - 1);
+        let mask = 1u64 << (bit & 63);
+        if seen[bit >> 6] & mask != 0 {
+            let earlier = Records {
+                payload: &payload[..position],
+                remaining: usize::MAX,
+            };
+            if earlier
+                .filter_map(|(_, value)| value.get(..8))
+                .any(|block| *block == reference.block.to_le_bytes())
+            {
+                return Err(violation(mode, "internal children share a block"));
+            }
+        }
+        seen[bit >> 6] |= mask;
+        previous = Some(key);
+        position = record_end;
+    }
+
+    if position != payload_bytes {
+        return Err(violation(mode, "payload has unconsumed bytes"));
+    }
+    Ok(())
 }
 
 fn validate_page_header(

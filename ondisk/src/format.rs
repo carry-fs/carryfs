@@ -882,21 +882,6 @@ fn validate_catalog_key(key: &[u8], mode: Validation) -> Result<u8> {
     }
 }
 
-#[inline]
-fn validate_timestamp(bytes: &[u8], offset: usize, mode: Validation) -> Result<()> {
-    let slice = &bytes[offset..offset + 16];
-    let seconds = i64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]);
-    let nanos = u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
-    let reserved = u32::from_le_bytes([slice[12], slice[13], slice[14], slice[15]]);
-    validate_timestamp_range(seconds, nanos, mode)?;
-    if reserved != 0 {
-        return Err(violation(mode, "timestamp reserved bytes"));
-    }
-    Ok(())
-}
-
 /// A symlink target is 1 through `MAX_SYMLINK_TARGET` bytes of UTF-8 without
 /// NUL. It is stored verbatim: the host resolves it, CarryFS never does.
 pub fn validate_symlink_target(target: &[u8], mode: Validation) -> Result<()> {
@@ -917,7 +902,11 @@ pub fn validate_inode(value: &[u8], blocks: u64, mode: Validation) -> Result<()>
     if value.len() < 128 {
         return Err(violation(mode, "invalid inode length"));
     }
-    let object_type = value[0];
+    let fixed: &[u8; 128] = match value[..128].try_into() {
+        Ok(arr) => arr,
+        Err(_) => return Err(violation(mode, "invalid inode length")),
+    };
+    let object_type = fixed[0];
     if !(1..=3).contains(&object_type) {
         return Err(violation(mode, "invalid inode type"));
     }
@@ -925,41 +914,56 @@ pub fn validate_inode(value: &[u8], blocks: u64, mode: Validation) -> Result<()>
     if object_type != 3 && value.len() != 128 {
         return Err(violation(mode, "invalid inode length"));
     }
+    // Check reserved bytes 92..128 directly with 4 u64 loads + 1 u32 load.
+    let res_tail = u64::from_ne_bytes([
+        fixed[92], fixed[93], fixed[94], fixed[95], fixed[96], fixed[97], fixed[98], fixed[99],
+    ]) | u64::from_ne_bytes([
+        fixed[100], fixed[101], fixed[102], fixed[103], fixed[104], fixed[105], fixed[106],
+        fixed[107],
+    ]) | u64::from_ne_bytes([
+        fixed[108], fixed[109], fixed[110], fixed[111], fixed[112], fixed[113], fixed[114],
+        fixed[115],
+    ]) | u64::from_ne_bytes([
+        fixed[116], fixed[117], fixed[118], fixed[119], fixed[120], fixed[121], fixed[122],
+        fixed[123],
+    ]) | u64::from(u32::from_ne_bytes([
+        fixed[124], fixed[125], fixed[126], fixed[127],
+    ]));
     // Flag bit 0 marks an orphan. Only a symlink may set bit 1, its Windows
     // link kind is recorded, and then bit 2, that kind is directory.
-    if value[1] & !7 != 0
-        || (value[1] & 6 != 0 && object_type != 3)
-        || value[1] & 6 == 4
-        || (value[5] | value[6] | value[7]) != 0
-        || !all_zero(&value[INODE_EXTRA_LINKS + 4..128])
+    if fixed[1] & !7 != 0
+        || (fixed[1] & 6 != 0 && object_type != 3)
+        || fixed[1] & 6 == 4
+        || (fixed[5] | fixed[6] | fixed[7]) != 0
+        || res_tail != 0
     {
         return Err(violation(mode, "invalid inode flags or reserved bytes"));
     }
     // Only a linked file or symlink has extra links.
-    let links = extra_links(value);
-    if links > MAX_EXTRA_LINKS || (links != 0 && (object_type == 2 || value[1] & 1 != 0)) {
+    let links = u32::from_le_bytes([fixed[88], fixed[89], fixed[90], fixed[91]]);
+    if links > MAX_EXTRA_LINKS || (links != 0 && (object_type == 2 || fixed[1] & 1 != 0)) {
         return Err(violation(mode, "invalid inode extra links"));
     }
     // A mode is zero (the type's default) or bit 15 and nine permission
     // bits. A symlink has none.
-    let mode_bits = u16::from_le_bytes([value[INODE_MODE], value[INODE_MODE + 1]]);
+    let mode_bits = u16::from_le_bytes([fixed[INODE_MODE], fixed[INODE_MODE + 1]]);
     if (mode_bits != 0 && mode_bits & 0xFE00 != MODE_RECORDED)
         || (object_type == 3 && mode_bits != 0)
-        || value[INODE_ATTRIBUTES] & !ATTRIBUTE_HIDDEN != 0
+        || fixed[INODE_ATTRIBUTES] & !ATTRIBUTE_HIDDEN != 0
     {
         return Err(violation(mode, "invalid inode mode or attributes"));
     }
     let parent = u64::from_le_bytes([
-        value[8], value[9], value[10], value[11], value[12], value[13], value[14], value[15],
+        fixed[8], fixed[9], fixed[10], fixed[11], fixed[12], fixed[13], fixed[14], fixed[15],
     ]);
     let size = u64::from_le_bytes([
-        value[16], value[17], value[18], value[19], value[20], value[21], value[22], value[23],
+        fixed[16], fixed[17], fixed[18], fixed[19], fixed[20], fixed[21], fixed[22], fixed[23],
     ]);
     let allocated = u64::from_le_bytes([
-        value[24], value[25], value[26], value[27], value[28], value[29], value[30], value[31],
+        fixed[24], fixed[25], fixed[26], fixed[27], fixed[28], fixed[29], fixed[30], fixed[31],
     ]);
     let children = u64::from_le_bytes([
-        value[32], value[33], value[34], value[35], value[36], value[37], value[38], value[39],
+        fixed[32], fixed[33], fixed[34], fixed[35], fixed[36], fixed[37], fixed[38], fixed[39],
     ]);
     validate_owner_id(parent, mode)?;
     if size > MAX_FILE_BYTES || allocated > blocks || children > MAX_ID {
@@ -975,9 +979,28 @@ pub fn validate_inode(value: &[u8], blocks: u64, mode: Validation) -> Result<()>
     if object_type == 3 {
         validate_symlink_target(&value[128..], mode)?;
     }
-    validate_timestamp(value, 40, mode)?;
-    validate_timestamp(value, 56, mode)?;
-    validate_timestamp(value, 72, mode)?;
+    // Validate all three 16-byte timestamps (offsets 40, 56, 72) in one pass.
+    let ts_res = u32::from_ne_bytes([fixed[52], fixed[53], fixed[54], fixed[55]])
+        | u32::from_ne_bytes([fixed[68], fixed[69], fixed[70], fixed[71]])
+        | u32::from_ne_bytes([fixed[84], fixed[85], fixed[86], fixed[87]]);
+    if ts_res != 0 {
+        return Err(violation(mode, "timestamp reserved bytes"));
+    }
+    let s0 = i64::from_le_bytes([
+        fixed[40], fixed[41], fixed[42], fixed[43], fixed[44], fixed[45], fixed[46], fixed[47],
+    ]);
+    let n0 = u32::from_le_bytes([fixed[48], fixed[49], fixed[50], fixed[51]]);
+    let s1 = i64::from_le_bytes([
+        fixed[56], fixed[57], fixed[58], fixed[59], fixed[60], fixed[61], fixed[62], fixed[63],
+    ]);
+    let n1 = u32::from_le_bytes([fixed[64], fixed[65], fixed[66], fixed[67]]);
+    let s2 = i64::from_le_bytes([
+        fixed[72], fixed[73], fixed[74], fixed[75], fixed[76], fixed[77], fixed[78], fixed[79],
+    ]);
+    let n2 = u32::from_le_bytes([fixed[80], fixed[81], fixed[82], fixed[83]]);
+    validate_timestamp_range(s0, n0, mode)?;
+    validate_timestamp_range(s1, n1, mode)?;
+    validate_timestamp_range(s2, n2, mode)?;
     Ok(())
 }
 
@@ -1049,9 +1072,30 @@ pub fn validate_checksum_group(key: &[u8], value: &[u8], mode: Validation) -> Re
     let group = u64::from_be_bytes([
         key[9], key[10], key[11], key[12], key[13], key[14], key[15], key[16],
     ]);
-    if group > MAX_CHECKSUM_GROUP
-        || !(36..=CHECKSUM_GROUP_BYTES).contains(&value.len())
-        || !(value.len() - 32).is_multiple_of(4)
+    if group > MAX_CHECKSUM_GROUP {
+        return Err(violation(mode, "invalid checksum group"));
+    }
+    // Fast path for single-unit files (32-byte bitmap + 4-byte CRC):
+    // bit 0 is set and bits 1..255 are all zero, leaving no holes to inspect.
+    if value.len() == 36 {
+        let w0 = u64::from_le_bytes([
+            value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
+        ]);
+        let w1 = u64::from_ne_bytes([
+            value[8], value[9], value[10], value[11], value[12], value[13], value[14], value[15],
+        ]);
+        let w2 = u64::from_ne_bytes([
+            value[16], value[17], value[18], value[19], value[20], value[21], value[22], value[23],
+        ]);
+        let w3 = u64::from_ne_bytes([
+            value[24], value[25], value[26], value[27], value[28], value[29], value[30], value[31],
+        ]);
+        if w0 == 1 && (w1 | w2 | w3) == 0 {
+            return Ok(());
+        }
+        return Err(violation(mode, "checksum group is not compact"));
+    }
+    if !(36..=CHECKSUM_GROUP_BYTES).contains(&value.len()) || !(value.len() - 32).is_multiple_of(4)
     {
         return Err(violation(mode, "invalid checksum group"));
     }
@@ -1558,11 +1602,11 @@ fn validate_page_header(
     expected_level: Option<u8>,
     blocks: u64,
 ) -> Result<(u8, u8, u64, u64, usize, usize)> {
-    if bytes.len() != BLOCK_BYTES {
-        return Err(Error::Corrupt("page length"));
-    }
+    let page: &[u8; BLOCK_BYTES] = bytes
+        .try_into()
+        .map_err(|_| Error::Corrupt("page length"))?;
     validate_blocks(blocks, Validation::Input)?;
-    validate_page_ref(expected, kind, blocks, Validation::Input)?;
+    validate_page_ref_unchecked_blocks(expected, kind, blocks, Validation::Input)?;
     validate_uuid(uuid, Validation::Input)?;
     if parent_generation == 0 || expected.generation > parent_generation {
         return Err(Error::InvalidInput("invalid parent generation"));
@@ -1571,27 +1615,25 @@ fn validate_page_header(
         return Err(Error::InvalidInput("invalid expected page level"));
     }
 
-    let stored_crc = read_u32_le(bytes, 64, "page checksum")?;
-    if crc32c_with_zero(bytes, 64, 68) != stored_crc {
+    let stored_crc = u32::from_le_bytes([page[64], page[65], page[66], page[67]]);
+    if crc32c_with_zero(page, 64, 68) != stored_crc {
         return Err(Error::Corrupt("page checksum"));
     }
-    if bytes[0..8] != *PAGE_MAGIC {
+    if page[0..8] != *PAGE_MAGIC {
         return Err(Error::Corrupt("page magic"));
     }
-    if !matches!(
-        read_u16_le(bytes, 8, "page revision")?,
-        REVISION | LEGACY_REVISION
-    ) {
+    let revision = u16::from_le_bytes([page[8], page[9]]);
+    if !matches!(revision, REVISION | LEGACY_REVISION) {
         return Err(Error::UnsupportedFormat);
     }
-    if read_u16_le(bytes, 10, "page flags")? != 0 {
+    if (page[10] | page[11]) != 0 {
         return Err(Error::UnsupportedFormat);
     }
-    let page_kind = bytes[12];
+    let page_kind = page[12];
     if page_kind != 1 && page_kind != 2 {
         return Err(Error::Corrupt("page kind"));
     }
-    let tree_kind = match bytes[13] {
+    let tree_kind = match page[13] {
         1 => TreeKind::Catalog,
         2 => TreeKind::Allocation,
         3 => TreeKind::Cleanup,
@@ -1601,33 +1643,45 @@ fn validate_page_header(
     if tree_kind != kind {
         return Err(Error::Corrupt("page tree kind mismatch"));
     }
-    let level = bytes[14];
+    let level = page[14];
     if (page_kind == 1 && level != 0) || (page_kind == 2 && !(1..=7).contains(&level)) {
         return Err(Error::Corrupt("page level"));
     }
     if expected_level.is_some_and(|expected_level| expected_level != level) {
         return Err(Error::Corrupt("unexpected page level"));
     }
-    if bytes[15] != 0 || !all_zero(&bytes[36..40]) || !all_zero(&bytes[68..80]) {
+    let header_res = u64::from(page[15])
+        | u64::from(u32::from_ne_bytes([page[36], page[37], page[38], page[39]]))
+        | u64::from(u32::from_ne_bytes([page[68], page[69], page[70], page[71]]))
+        | u64::from_ne_bytes([
+            page[72], page[73], page[74], page[75], page[76], page[77], page[78], page[79],
+        ]);
+    if header_res != 0 {
         return Err(Error::Corrupt("page reserved bytes"));
     }
-    let self_block = read_u64_le(bytes, 16, "page self block")?;
-    let page_generation = read_u64_le(bytes, 24, "page generation")?;
+    let self_block = u64::from_le_bytes([
+        page[16], page[17], page[18], page[19], page[20], page[21], page[22], page[23],
+    ]);
+    let page_generation = u64::from_le_bytes([
+        page[24], page[25], page[26], page[27], page[28], page[29], page[30], page[31],
+    ]);
     if self_block != expected.block
         || page_generation != expected.generation
         || page_generation > parent_generation
     {
         return Err(Error::Corrupt("page identity or generation"));
     }
-    if bytes[40..56] != *uuid {
+    if page[40..56] != *uuid {
         return Err(Error::Corrupt("page UUID"));
     }
-    let count = usize::from(read_u16_le(bytes, 32, "page entry count")?);
-    let payload_bytes = usize::from(read_u16_le(bytes, 34, "page payload bytes")?);
+    let count = usize::from(u16::from_le_bytes([page[32], page[33]]));
+    let payload_bytes = usize::from(u16::from_le_bytes([page[34], page[35]]));
     if payload_bytes > PAGE_PAYLOAD_BYTES {
         return Err(Error::Corrupt("page payload length"));
     }
-    let data_blocks = read_u64_le(bytes, 56, "page data-block total")?;
+    let data_blocks = u64::from_le_bytes([
+        page[56], page[57], page[58], page[59], page[60], page[61], page[62], page[63],
+    ]);
     if data_blocks > blocks {
         return Err(Error::Corrupt("page data-block total"));
     }

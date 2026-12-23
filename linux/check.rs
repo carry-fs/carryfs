@@ -41,15 +41,6 @@ impl Bits {
         let bit = (id - self.start) as usize;
         self.pages[bit / 32768][bit % 32768 / 8] & (1 << (bit % 8)) != 0
     }
-    fn mark(&mut self, id: u64) -> Result {
-        if id < self.start || id >= self.end {
-            return Ok(());
-        }
-        if !self.insert(id) {
-            return Err(bad("duplicate ownership"));
-        }
-        Ok(())
-    }
     /// Set `id`'s bit, which lies in the window; false if it was set.
     fn insert(&mut self, id: u64) -> bool {
         if self.holds(id) {
@@ -67,9 +58,53 @@ impl Bits {
         if first < 512 || end > blocks - 512 || count == 0 {
             return Err(bad("ownership outside allocatable blocks"));
         }
-        for block in first.max(self.start)..end.min(self.end) {
-            self.mark(block)?;
+        let low = first.max(self.start);
+        let high = end.min(self.end);
+        if low >= high {
+            return Ok(());
         }
+        let mut bit = (low - self.start) as usize;
+        let end_bit = (high - self.start) as usize;
+        while bit < end_bit && (bit & 63) != 0 {
+            let page = &mut self.pages[bit / 32768];
+            let off = (bit % 32768) / 8;
+            let mask = 1u8 << (bit & 7);
+            if page[off] & mask != 0 {
+                return Err(bad("duplicate ownership"));
+            }
+            page[off] |= mask;
+            bit += 1;
+        }
+        while bit + 64 <= end_bit {
+            let page = &mut self.pages[bit / 32768];
+            let off = (bit % 32768) / 8;
+            let word = u64::from_le_bytes([
+                page[off],
+                page[off + 1],
+                page[off + 2],
+                page[off + 3],
+                page[off + 4],
+                page[off + 5],
+                page[off + 6],
+                page[off + 7],
+            ]);
+            if word != 0 {
+                return Err(bad("duplicate ownership"));
+            }
+            page[off..off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            bit += 64;
+        }
+        while bit < end_bit {
+            let page = &mut self.pages[bit / 32768];
+            let off = (bit % 32768) / 8;
+            let mask = 1u8 << (bit & 7);
+            if page[off] & mask != 0 {
+                return Err(bad("duplicate ownership"));
+            }
+            page[off] |= mask;
+            bit += 1;
+        }
+        self.count += high - low;
         Ok(())
     }
     fn page(&mut self, block: u64, blocks: u64) -> Result {
@@ -218,27 +253,60 @@ fn ownership(sb: *mut super_block, state: &State) -> Result {
         // contain only reserved blocks, which ownership never marks.
         allocation.scan(&[], &mut |key, value| {
             let first = be_u64(key, 0) * format::ALLOCATION_GROUP_BLOCKS;
-            for block in first.max(start).max(512)
-                ..(first + format::ALLOCATION_GROUP_BLOCKS)
-                    .min(end)
-                    .min(root.blocks - 512)
-            {
-                let set = value[((block - first) / 8) as usize] & (1 << (block % 8)) != 0;
-                if set != bits.holds(block) {
+            let from = first.max(start).max(512);
+            let to = (first + format::ALLOCATION_GROUP_BLOCKS)
+                .min(end)
+                .min(root.blocks - 512);
+            if from >= to {
+                return Ok(true);
+            }
+            let mut block = from;
+            if start % 64 == 0 && from % 64 == 0 {
+                while block + 64 <= to {
+                    let bit = (block - start) as usize;
+                    let page = &mut bits.pages[bit / 32768];
+                    let own_off = (bit % 32768) / 8;
+                    let bmp_off = ((block - first) / 8) as usize;
+                    let own_word = u64::from_le_bytes([
+                        page[own_off],
+                        page[own_off + 1],
+                        page[own_off + 2],
+                        page[own_off + 3],
+                        page[own_off + 4],
+                        page[own_off + 5],
+                        page[own_off + 6],
+                        page[own_off + 7],
+                    ]);
+                    let bmp_word = u64::from_le_bytes([
+                        value[bmp_off],
+                        value[bmp_off + 1],
+                        value[bmp_off + 2],
+                        value[bmp_off + 3],
+                        value[bmp_off + 4],
+                        value[bmp_off + 5],
+                        value[bmp_off + 6],
+                        value[bmp_off + 7],
+                    ]);
+                    if own_word != bmp_word {
+                        return Err(bad("allocation bitmap disagrees with ownership"));
+                    }
+                    page[own_off..own_off + 8].fill(0);
+                    block += 64;
+                }
+            }
+            for b in block..to {
+                let set = value[((b - first) / 8) as usize] & (1 << (b % 8)) != 0;
+                if set != bits.holds(b) {
                     return Err(bad("allocation bitmap disagrees with ownership"));
                 }
                 if set {
-                    let bit = (block - start) as usize;
+                    let bit = (b - start) as usize;
                     bits.pages[bit / 32768][bit % 32768 / 8] &= !(1 << (bit % 8));
                 }
             }
             Ok(true)
         })?;
-        if bits
-            .pages
-            .iter()
-            .any(|page| page.iter().any(|&byte| byte != 0))
-        {
+        if bits.pages.iter().any(|page| !format::all_zero(&page[..])) {
             return Err(bad("owned block is free in an implicit group"));
         }
         start = end;

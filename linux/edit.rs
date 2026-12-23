@@ -88,37 +88,85 @@ fn slot(page: &[u8; BLOCK_BYTES], index: usize) -> Slot {
     }
 }
 
-/// The index of the first record whose key is at least `key`, and whether
-/// it is equal.
-fn search(page: &[u8; BLOCK_BYTES], key: &[u8]) -> (usize, bool) {
-    let mut offset = 0;
-    for index in 0..count(page) {
-        let slot = Slot {
-            offset,
-            key: get_u16(page, PAYLOAD_OFFSET + offset),
-            value: get_u16(page, PAYLOAD_OFFSET + offset + 2),
-        };
-        match compare(slot.key(page), key) {
-            Ordering::Less => offset += slot.len(),
-            order => return (index, order == Ordering::Equal),
-        }
+/// The record starting at payload byte `offset`.
+fn slot_at(page: &[u8; BLOCK_BYTES], offset: usize) -> Slot {
+    Slot {
+        offset,
+        key: get_u16(page, PAYLOAD_OFFSET + offset),
+        value: get_u16(page, PAYLOAD_OFFSET + offset + 2),
     }
-    (count(page), false)
+}
+
+/// The index and payload offset of the first record whose key is at least
+/// `key`, and whether it is equal. Scans forward in stride-8 windows and
+/// bisects only the matching window instead of comparing every key.
+fn search(page: &[u8; BLOCK_BYTES], key: &[u8]) -> (usize, usize, bool) {
+    const STRIDE: usize = 8;
+    let total = count(page);
+    if total == 0 {
+        return (0, 0, false);
+    }
+    let mut offset = 0usize;
+    let mut index = 0usize;
+    let mut window = [0usize; STRIDE];
+    while index < total {
+        let s = slot_at(page, offset);
+        match compare(s.key(page), key) {
+            Ordering::Equal => return (index, offset, true),
+            Ordering::Greater => return (index, offset, false),
+            Ordering::Less => {}
+        }
+        window[0] = offset;
+        let mut wlen = 1usize;
+        let mut cur = offset + s.len();
+        while wlen < STRIDE && index + wlen < total {
+            window[wlen] = cur;
+            cur += 4 + get_u16(page, PAYLOAD_OFFSET + cur) + get_u16(page, PAYLOAD_OFFSET + cur + 2);
+            wlen += 1;
+        }
+        if index + wlen < total {
+            let probe = slot_at(page, cur);
+            match compare(probe.key(page), key) {
+                Ordering::Less => {
+                    offset = cur;
+                    index += wlen;
+                    continue;
+                }
+                Ordering::Equal => return (index + wlen, cur, true),
+                Ordering::Greater => {}
+            }
+        }
+        let mut lo = 1usize;
+        let mut hi = wlen;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let ms = slot_at(page, window[mid]);
+            match compare(ms.key(page), key) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Equal => return (index + mid, window[mid], true),
+                Ordering::Greater => hi = mid,
+            }
+        }
+        let result_off = if lo < wlen { window[lo] } else { cur };
+        return (index + lo, result_off, false);
+    }
+    (total, offset, false)
 }
 
 /// Append a record to a page being built in key order, if it fits.
 pub(crate) fn append(page: &mut [u8; BLOCK_BYTES], key: &[u8], value: &[u8]) -> bool {
-    insert(page, count(page), key, value)
+    let used = payload(page);
+    insert_at(page, used, key, value)
 }
 
-/// Insert a record before `index` if it fits.
-fn insert(page: &mut [u8; BLOCK_BYTES], index: usize, key: &[u8], value: &[u8]) -> bool {
+/// Insert a record at payload byte `offset` if it fits.
+fn insert_at(page: &mut [u8; BLOCK_BYTES], offset: usize, key: &[u8], value: &[u8]) -> bool {
     let used = payload(page);
     let len = 4 + key.len() + value.len();
     if used + len > PAGE_CAPACITY {
         return false;
     }
-    let at = PAYLOAD_OFFSET + slot(page, index).offset;
+    let at = PAYLOAD_OFFSET + offset;
     page.copy_within(at..PAYLOAD_OFFSET + used, at + len);
     set_u16(page, at, key.len());
     set_u16(page, at + 2, value.len());
@@ -130,16 +178,31 @@ fn insert(page: &mut [u8; BLOCK_BYTES], index: usize, key: &[u8], value: &[u8]) 
     true
 }
 
-/// Remove the record at `index`, zeroing the freed tail.
-fn remove(page: &mut [u8; BLOCK_BYTES], index: usize) {
+/// Insert a record before `index` if it fits.
+fn insert(page: &mut [u8; BLOCK_BYTES], index: usize, key: &[u8], value: &[u8]) -> bool {
+    let offset = if index == count(page) {
+        payload(page)
+    } else {
+        slot(page, index).offset
+    };
+    insert_at(page, offset, key, value)
+}
+
+/// Remove the record at `slot`, zeroing the freed tail.
+fn remove_slot(page: &mut [u8; BLOCK_BYTES], slot: Slot) {
     let used = payload(page);
-    let slot = slot(page, index);
     let at = PAYLOAD_OFFSET + slot.offset;
     page.copy_within(at + slot.len()..PAYLOAD_OFFSET + used, at);
     page[PAYLOAD_OFFSET + used - slot.len()..PAYLOAD_OFFSET + used].fill(0);
     let records = count(page);
     set_u16(page, 32, records - 1);
     set_u16(page, 34, used - slot.len());
+}
+
+/// Remove the record at `index`, zeroing the freed tail.
+fn remove(page: &mut [u8; BLOCK_BYTES], index: usize) {
+    let slot = slot(page, index);
+    remove_slot(page, slot);
 }
 
 /// An empty page of `level` with total zero.
@@ -294,17 +357,18 @@ impl Txn {
                 return Ok(path);
             }
             // The last child whose minimum is at most `key`, or the first.
-            let (index, equal) = search(page, key);
-            let index = if equal {
-                index
+            let (index, offset, equal) = search(page, key);
+            let (index, child_slot) = if equal || index == 0 {
+                (index, slot_at(page, offset))
             } else {
-                index.saturating_sub(1)
+                (index - 1, slot(page, index - 1))
             };
             let child_level = level(page) - 1;
-            let link = Link::of(slot(page, index).value(page));
+            let child_offset = child_slot.offset;
+            let link = Link::of(child_slot.value(page));
             let child = self.own(disk, kind, link, Some(child_level))?;
             if link != Link::Draft(child) {
-                let at = PAYLOAD_OFFSET + slot(&self.drafts[id].page, index).offset;
+                let at = PAYLOAD_OFFSET + child_offset;
                 let key_len = get_u16(&self.drafts[id].page, at);
                 let value_at = at + 4 + key_len;
                 self.page(id)[value_at..value_at + 16].copy_from_slice(&Link::Draft(child).value());
@@ -322,13 +386,13 @@ impl Txn {
         self.edits += 1;
         let path = self.path(disk, kind, key)?;
         let leaf = path[path.len() - 1].id;
-        let (index, equal) = search(&self.drafts[leaf].page, key);
+        let (index, offset, equal) = search(&self.drafts[leaf].page, key);
         let mut delta = extent_blocks(kind, key, value) as i64;
         if equal {
             let page = &self.drafts[leaf].page;
-            let old = slot(page, index);
+            let old = slot_at(page, offset);
             delta -= extent_blocks(kind, key, old.value(page)) as i64;
-            remove(self.page(leaf), index);
+            remove_slot(self.page(leaf), old);
         }
         self.adjust_totals(&path, delta);
         self.place(disk, kind, &path, path.len() - 1, index, key, value)?;
@@ -340,14 +404,14 @@ impl Txn {
         self.edits += 1;
         let path = self.path(disk, kind, key)?;
         let leaf = path[path.len() - 1].id;
-        let (index, equal) = search(&self.drafts[leaf].page, key);
+        let (index, offset, equal) = search(&self.drafts[leaf].page, key);
         if !equal {
             return Ok(false);
         }
         let page = &self.drafts[leaf].page;
-        let old = slot(page, index);
+        let old = slot_at(page, offset);
         let delta = -(extent_blocks(kind, key, old.value(page)) as i64);
-        remove(self.page(leaf), index);
+        remove_slot(self.page(leaf), old);
         self.adjust_totals(&path, delta);
         self.after_removal(disk, kind, &path, path.len() - 1, index)?;
         Ok(true)

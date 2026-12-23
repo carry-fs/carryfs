@@ -78,9 +78,18 @@ pub(crate) fn append(vec: &mut KVec<u8>, bytes: &[u8]) -> Result {
 /// comparisons a `memcmp` call.
 pub(crate) fn compare(a: &[u8], b: &[u8]) -> Ordering {
     match (a.split_first_chunk::<8>(), b.split_first_chunk::<8>()) {
-        (Some((x, a)), Some((y, b))) => u64::from_be_bytes(*x)
-            .cmp(&u64::from_be_bytes(*y))
-            .then_with(|| a.cmp(b)),
+        (Some((x, a)), Some((y, b))) => {
+            let first = u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y));
+            if first != Ordering::Equal {
+                return first;
+            }
+            match (a.split_first_chunk::<8>(), b.split_first_chunk::<8>()) {
+                (Some((x2, a)), Some((y2, b))) => u64::from_be_bytes(*x2)
+                    .cmp(&u64::from_be_bytes(*y2))
+                    .then_with(|| a.cmp(b)),
+                _ => a.cmp(b),
+            }
+        }
         _ => a.cmp(b),
     }
 }

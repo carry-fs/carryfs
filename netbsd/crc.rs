@@ -17,6 +17,8 @@ const POLY: u32 = 0x82F6_3B78;
 
 /// Bytes in each of the three blocks a round checksums at once.
 const BLOCK: usize = 4096;
+/// Smaller 3-way stride so 4 KiB metadata pages also run 3-way parallel.
+const SMALL: usize = 1024;
 
 /// `a * b` modulo the polynomial, in the reflected representation, where
 /// `1 << 31` is 1 (zlib's `multmodp`).
@@ -48,7 +50,9 @@ const fn zeros(bytes: usize) -> u32 {
 }
 
 const ONE_BLOCK: u32 = zeros(BLOCK);
-const TWO_BLOCKS: u32 = zeros(2 * BLOCK);
+const TWO_BLOCK: u32 = zeros(2 * BLOCK);
+const ONE_SMALL: u32 = zeros(SMALL);
+const TWO_SMALL: u32 = zeros(2 * SMALL);
 
 fn word(crc: u64, bytes: &[u8; 8]) -> u64 {
     let mut crc = crc;
@@ -102,7 +106,27 @@ extern "C" fn carryfs_crc32c(crc: u32, data: *const u8, len: usize) -> u32 {
             y = word(y, &b[i]);
             z = word(z, &c[i]);
         }
-        crc = multiply(x as u32, TWO_BLOCKS) ^ multiply(y as u32, ONE_BLOCK) ^ z as u32;
+        crc = multiply(x as u32, TWO_BLOCK) ^ multiply(y as u32, ONE_BLOCK) ^ z as u32;
     }
-    serial(crc, rest)
+    let (small_rounds, tail) = rest.as_chunks::<{ 3 * SMALL }>();
+    for round in small_rounds {
+        let (a, b, c) = (
+            &round[..SMALL],
+            &round[SMALL..2 * SMALL],
+            &round[2 * SMALL..],
+        );
+        let (mut x, mut y, mut z) = (u64::from(crc), 0, 0);
+        let (a, b, c) = (
+            a.as_chunks::<8>().0,
+            b.as_chunks::<8>().0,
+            c.as_chunks::<8>().0,
+        );
+        for i in 0..SMALL / 8 {
+            x = word(x, &a[i]);
+            y = word(y, &b[i]);
+            z = word(z, &c[i]);
+        }
+        crc = multiply(x as u32, TWO_SMALL) ^ multiply(y as u32, ONE_SMALL) ^ z as u32;
+    }
+    serial(crc, tail)
 }

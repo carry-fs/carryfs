@@ -5600,6 +5600,144 @@ mod tests {
         }
     }
 
+    /// Random edits in marked operations, about half of them rewound, against
+    /// an ordered map. A rewind must restore every record and block total, and
+    /// the drafts it leaves must still take edits and encode.
+    #[test]
+    fn random_operations_and_rewinds_match_a_model() {
+        fn catalog_key(object: u64, record: u8, rest: &[u8]) -> Vec<u8> {
+            [&object.to_be_bytes()[..], &[record], rest].concat()
+        }
+        fn records(forest: &mut Forest<'_, FaultDevice>, root: &Edge) -> Vec<Record> {
+            let mut found = Vec::new();
+            let mut start = Vec::new();
+            loop {
+                let page = forest.scan(root, TreeKind::Catalog, &start, 64).unwrap();
+                let Some((last, _)) = page.last() else {
+                    return found;
+                };
+                start = [last, &[0][..]].concat();
+                found.extend(page);
+            }
+        }
+        for seed in 1..=60u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = move |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) % bound
+            };
+            let (mut device, mut base) = initial();
+            let empty = encode_leaf(
+                base.catalog,
+                &base.uuid,
+                TreeKind::Catalog,
+                &[],
+                base.blocks,
+            )
+            .unwrap();
+            let block = base.catalog.block;
+            device.media.borrow_mut().durable.insert(block, empty);
+            let mut forest = Forest::new(&mut device, &base).unwrap();
+            forest.enable_in_place_undo();
+            let mut root = forest.root(base.catalog, TreeKind::Catalog).unwrap();
+            let mut model = BTreeMap::new();
+            // Trees of two levels, and of three for a branch below the root.
+            let objects = [40, 300, 1500][seed as usize % 3];
+            for step in 0..20 {
+                let context = format!("seed {seed}, step {step}");
+                let mark = forest.mark();
+                let before = (root.clone(), model.clone());
+                // The first operation fills the tree. Later ones favor its start,
+                // where an edit can change a minimum on every level.
+                let filling = step == 0;
+                let edits = if filling { 4 * objects } else { 1 + random(40) };
+                for _ in 0..edits {
+                    let near = [objects, 8][random(2) as usize];
+                    let object = 10 + random(if filling { objects } else { near });
+                    if !filling && random(10) == 0 {
+                        // Every record of one object, as an unlink removes them.
+                        let low = catalog_key(object, 1, &[]);
+                        let high = catalog_key(object, 5, &[]);
+                        if let RunOutcome::Removed(next) = forest
+                            .remove_run_if(&root, TreeKind::Catalog, &low, &high, |_, _| Ok(true))
+                            .unwrap()
+                        {
+                            root = next;
+                            model.retain(|key, _| *key < low || *key >= high);
+                        }
+                        continue;
+                    }
+                    // Every object has all record kinds, so any leaf, the first
+                    // included, can change both its minimum and its block total.
+                    let (key, value) = match random(3) {
+                        0 => {
+                            let mut inode = vec![0; 128];
+                            inode[0] = 1;
+                            inode[8] = 1;
+                            inode[16..24].copy_from_slice(&random(1 << 30).to_le_bytes());
+                            (catalog_key(object, 1, &[]), inode)
+                        }
+                        1 => {
+                            let mut extent = vec![0; 16];
+                            extent[..8].copy_from_slice(&(1000 + object * 4).to_le_bytes());
+                            extent[8] = 1 + random(4) as u8;
+                            (catalog_key(object, 3, &[0; 8]), extent)
+                        }
+                        _ => {
+                            let width = 5 + object as usize % 90;
+                            let folded = format!("{object:0width$}");
+                            let stored = vec![b'x'; 1 + random(200) as usize];
+                            let mut entry = object.to_le_bytes().to_vec();
+                            entry.extend([1, 0, stored.len() as u8, 0]);
+                            entry.extend(stored);
+                            (catalog_key(object, 2, folded.as_bytes()), entry)
+                        }
+                    };
+                    if filling || random(5) < 3 {
+                        root = forest.put(root, TreeKind::Catalog, &key, &value).unwrap();
+                        model.insert(key, value);
+                    } else if model.remove(&key).is_some() {
+                        root = forest.remove(root, TreeKind::Catalog, &key).unwrap();
+                    }
+                }
+                if !filling && random(2) == 0 {
+                    forest.rewind(mark);
+                    (root, model) = before;
+                }
+
+                assert_eq!(root.level >= 2, objects == 1500, "{context}");
+                let found = records(&mut forest, &root);
+                let expected: Vec<_> = model.clone().into_iter().collect();
+                assert!(found == expected, "scan differs from the model: {context}");
+                let blocks: u64 = model
+                    .iter()
+                    .filter(|(key, _)| key[8] == 3)
+                    .map(|(_, extent)| u64::from(extent[8]))
+                    .sum();
+                assert_eq!(root.data_blocks, blocks, "{context}");
+                // Encoding checks each draft's minimum and total against its records.
+                materialize(&forest, &root, 600);
+                // Lookups go through the draft fingers, which scans do not.
+                for (key, value) in model.iter().step_by(7) {
+                    let found = forest.lookup(&root, TreeKind::Catalog, key).unwrap();
+                    assert_eq!(found.as_ref(), Some(value), "{context}");
+                }
+            }
+            // Written pages must agree with the edges that name them.
+            let (reference, writes) = materialize(&forest, &root, 600);
+            drop(forest);
+            device.media.borrow_mut().durable.extend(writes);
+            base.catalog = reference;
+            base.generation += 1;
+            let mut forest = Forest::new(&mut device, &base).unwrap();
+            let root = forest.root(base.catalog, TreeKind::Catalog).unwrap();
+            let expected: Vec<_> = model.into_iter().collect();
+            assert!(records(&mut forest, &root) == expected, "seed {seed}");
+        }
+    }
+
     /// In-place undo logging and draft fingers must preserve exact tree
     /// contents and `data_blocks` across inserts, same-length and variable-length
     /// overwrites, dead-byte compaction, removes, `remove_run_if`, splits,

@@ -520,6 +520,12 @@ impl BlockDevice for Disk {
             }
             self.stream_end = end;
         }
+        if self.mode == MountMode::ReadOnly {
+            return read_device(&self.file, offset, out).map_err(|source| Error::Io {
+                operation: "read_exact_at",
+                source,
+            });
+        }
         fetch(&self.file, &self.queue, &self.pending, offset, out)
     }
 
@@ -559,6 +565,12 @@ impl BlockDevice for Disk {
     #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
     fn read_exact_at(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
         self.check_range(offset, out.len())?;
+        if self.mode == MountMode::ReadOnly {
+            return read_device(&self.file, offset, out).map_err(|source| Error::Io {
+                operation: "read_exact_at",
+                source,
+            });
+        }
         fetch(&self.file, &self.queue, &self.pending, offset, out)
     }
 
@@ -983,7 +995,7 @@ fn fetch(
     // between is overlaid with the same bytes rather than missed.
     let queued = queue.overlapping(offset, out.len())?;
     // Held bytes are newer than every queued run; the failure check still applies.
-    if held_without_gap(pending, offset, out.len()) {
+    if !pending.is_empty() && held_without_gap(pending, offset, out.len()) {
         overlay(pending, offset, out);
         return Ok(());
     }
@@ -994,7 +1006,9 @@ fn fetch(
     for run in &queued {
         overlay_run(run, offset, out);
     }
-    overlay(pending, offset, out);
+    if !pending.is_empty() {
+        overlay(pending, offset, out);
+    }
     Ok(())
 }
 

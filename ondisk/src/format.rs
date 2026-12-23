@@ -1878,7 +1878,7 @@ fn encode_records(
         if !(1..=1024).contains(&key.len()) {
             return Err(Error::InvalidInput("invalid record key length"));
         }
-        if previous_key.is_some_and(|previous| previous >= *key) {
+        if previous_key.is_some_and(|previous| key_ge(previous, key)) {
             return Err(Error::InvalidInput("record keys are not increasing"));
         }
         let record_bytes = 4usize
@@ -2011,7 +2011,6 @@ pub fn encode_node(
         level,
         child_data_blocks,
     )?;
-    page.fill(0);
     page[0..8].copy_from_slice(PAGE_MAGIC);
     put_u16_le(page, 8, REVISION);
     put_u16_le(page, 10, 0);
@@ -2021,8 +2020,11 @@ pub fn encode_node(
     page[15] = 0;
     put_u64_le(page, 16, reference.block);
     put_u64_le(page, 24, reference.generation);
+    page[36..40].fill(0);
+    page[64..80].fill(0);
     let (payload_bytes, leaf_data_blocks) =
         encode_records(Some(&mut *page), records, kind, reference, blocks, level)?;
+    page[PAGE_PAYLOAD_OFFSET + payload_bytes..].fill(0);
     let data_blocks = if level == 0 {
         leaf_data_blocks
     } else {

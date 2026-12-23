@@ -298,6 +298,7 @@ pub(crate) struct Transaction<'a, D> {
     jobs: Vec<Job>,
     freed: Vec<Range>,
     retired_data: Vec<Range>,
+    retired_data_blocks: u64,
     retired_compacted: usize,
     next_job: u64,
     next_object: u64,
@@ -336,6 +337,7 @@ pub(crate) struct Pending {
     jobs: Vec<Job>,
     freed: Vec<Range>,
     retired_data: Vec<Range>,
+    retired_data_blocks: u64,
     retired_compacted: usize,
     next_job: u64,
     next_object: u64,
@@ -393,8 +395,35 @@ pub(crate) struct Undo {
     next_object: u64,
     jobs: usize,
     retired_data: usize,
+    retired_data_blocks: u64,
     retired_last_count: Option<u64>,
     allocations: usize,
+}
+
+/// Allocated contiguous runs without heap allocation for the common 0/1-run case.
+pub(crate) enum AllocatedRuns {
+    Empty,
+    One((u64, u64)),
+    Many(Vec<(u64, u64)>),
+}
+
+impl AllocatedRuns {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[(u64, u64)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(run) => std::slice::from_ref(run),
+            Self::Many(runs) => runs,
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<(u64, u64)> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(run) => vec![run],
+            Self::Many(runs) => runs,
+        }
+    }
 }
 
 fn implicit_bitmap(group: u64, blocks: u64) -> Vec<u8> {
@@ -470,6 +499,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             jobs: Vec::new(),
             freed: Vec::new(),
             retired_data: Vec::new(),
+            retired_data_blocks: 0,
             retired_compacted: 0,
             next_job: base.next_job,
             next_object: base.next_object,
@@ -505,6 +535,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             jobs: pending.jobs,
             freed: pending.freed,
             retired_data: pending.retired_data,
+            retired_data_blocks: pending.retired_data_blocks,
             retired_compacted: pending.retired_compacted,
             next_job: pending.next_job,
             next_object: pending.next_object,
@@ -542,6 +573,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             jobs: self.jobs,
             freed: self.freed,
             retired_data: self.retired_data,
+            retired_data_blocks: self.retired_data_blocks,
             retired_compacted: self.retired_compacted,
             next_job: self.next_job,
             next_object: self.next_object,
@@ -569,6 +601,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             next_object: self.next_object,
             jobs: self.jobs.len(),
             retired_data: self.retired_data.len(),
+            retired_data_blocks: self.retired_data_blocks,
             retired_last_count: self.retired_data.last().map(|r| r.count),
             allocations: self.allocation_log.len(),
         }
@@ -584,6 +617,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         self.next_object = undo.next_object;
         self.jobs.truncate(undo.jobs);
         self.retired_data.truncate(undo.retired_data);
+        self.retired_data_blocks = undo.retired_data_blocks;
         if let (Some(last), Some(count)) = (self.retired_data.last_mut(), undo.retired_last_count) {
             last.count = count;
         }
@@ -651,10 +685,11 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
 
     // A replacing write may borrow up to one maximum data batch from the
     // reserve: its retired blocks repay it after both roots are mirrored.
+    #[inline]
     fn data_floor(&self) -> u64 {
-        let retired: u64 = self.retired_data.iter().map(|range| range.count).sum();
         RESERVE
-            - retired
+            - self
+                .retired_data_blocks
                 .min(self.allocated.blocks)
                 .min(MAX_BATCH_DATA as u64)
     }
@@ -663,8 +698,13 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
     /// near the last allocation in group `hint`, and return ascending runs. `seal`
     /// sets their bitmap bits and charges them against the foreground reserve.
     pub(crate) fn allocate_data(&mut self, count: u64, hint: u64) -> Result<Vec<(u64, u64)>> {
+        Ok(self.allocate_data_runs(count, hint)?.into_vec())
+    }
+
+    /// Zero-allocation variant of `allocate_data` for the common 1-run case.
+    pub(crate) fn allocate_data_runs(&mut self, count: u64, hint: u64) -> Result<AllocatedRuns> {
         if count == 0 {
-            return Ok(Vec::new());
+            return Ok(AllocatedRuns::Empty);
         }
         let raw = self
             .forest
@@ -774,19 +814,24 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         if needed != 0 {
             return Err(Error::NoSpace);
         }
-        let mut runs = self.allocation_log[first_new_run..].to_vec();
-        if runs.len() > 1 {
-            runs.sort_unstable_by_key(|(start, _)| *start);
-            runs.dedup_by(|(start, count), (previous, length)| {
-                if *previous + *length == *start {
-                    *length += *count;
-                    true
-                } else {
-                    false
-                }
-            });
+        let slice = &self.allocation_log[first_new_run..];
+        match slice {
+            [] => Ok(AllocatedRuns::Empty),
+            &[run] => Ok(AllocatedRuns::One(run)),
+            _ => {
+                let mut runs = slice.to_vec();
+                runs.sort_unstable_by_key(|(start, _)| *start);
+                runs.dedup_by(|(start, count), (previous, length)| {
+                    if *previous + *length == *start {
+                        *length += *count;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                Ok(AllocatedRuns::Many(runs))
+            }
         }
-        Ok(runs)
     }
 
     /// Queue the contents of a block allocated by this transaction. Data pages
@@ -832,6 +877,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
     /// Retire superseded file data. Maintenance frees it once both roots
     /// durably reference this transaction's generation.
     pub(crate) fn retire_data(&mut self, start: u64, count: u64) {
+        self.retired_data_blocks = self.retired_data_blocks.saturating_add(count);
         if let Some(last) = self.retired_data.last_mut()
             && last.start.checked_add(last.count) == Some(start)
             && last.count.saturating_add(count) <= u64::from(u32::MAX)
@@ -980,6 +1026,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
                         .map_err(|_| Error::Corrupt("extent count length"))?,
                 ));
                 let take = count.min(remaining);
+                self.retired_data_blocks = self.retired_data_blocks.saturating_add(take);
                 self.retired_data.push(Range {
                     start: physical,
                     count: take,
@@ -1122,6 +1169,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         )? {
             crate::tree::RunOutcome::Removed(catalog) => {
                 self.catalog = catalog;
+                self.retired_data_blocks = self.retired_data_blocks.saturating_add(blocks);
                 self.retired_data.extend(extents);
                 return Ok(true);
             }
@@ -1186,6 +1234,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
                 .forest
                 .remove(self.catalog.clone(), TreeKind::Catalog, key)?;
         }
+        self.retired_data_blocks = self.retired_data_blocks.saturating_add(blocks);
         self.retired_data.extend(extents);
         Ok(true)
     }
@@ -1436,7 +1485,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         root.next_job = self.next_job;
         root.next_object = self.next_object;
         root.workspace_cursor = self.cursor;
-        let (mut writes, built) = self.forest.encode(&assignments)?;
+        let (mut writes, built) = self.forest.encode_mut(&assignments)?;
         writes.extend(self.forest.take_data());
         let mut published = None;
         if slots != self.workspace {

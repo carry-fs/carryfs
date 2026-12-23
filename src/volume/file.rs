@@ -207,6 +207,23 @@ struct Change<'a> {
     new_size: u64,
 }
 
+/// Stack-backed list of checksum units touched by one bounded write (<= 1 MiB
+/// = at most 17 units plus 1 old partial tail = 18 units), avoiding heap
+/// allocation on every write call.
+struct UnitList {
+    items: [u64; 18],
+    len: usize,
+}
+
+impl std::ops::Deref for UnitList {
+    type Target = [u64];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u64] {
+        &self.items[..self.len]
+    }
+}
+
 impl Change<'_> {
     fn end(&self) -> u64 {
         self.offset + self.bytes.len() as u64
@@ -214,18 +231,26 @@ impl Change<'_> {
 
     /// Units this write must rewrite: those it touches, plus the old partial
     /// tail when EOF grows past it (its valid length and checksum change).
-    fn units(&self) -> Vec<u64> {
+    fn units(&self) -> UnitList {
         let unit = UNIT_BYTES as u64;
-        let mut units: Vec<u64> = (self.offset / unit..=(self.end() - 1) / unit).collect();
+        let first = self.offset / unit;
+        let last = (self.end() - 1) / unit;
+        let mut items = [0u64; 18];
+        let mut len = 0usize;
+        for u in first..=last {
+            items[len] = u;
+            len += 1;
+        }
         let tail = self.old_size / unit;
         if self.new_size > self.old_size
             && !self.old_size.is_multiple_of(unit)
-            && !units.contains(&tail)
+            && !items[..len].contains(&tail)
         {
-            units.push(tail);
-            units.sort_unstable();
+            items[len] = tail;
+            len += 1;
+            items[..len].sort_unstable();
         }
-        units
+        UnitList { items, len }
     }
 }
 
@@ -505,11 +530,16 @@ fn rewrite_units_fresh_append<'a, D: BlockDevice>(
 ) -> Result<()> {
     let first_logical = units[0] * BLOCKS_PER_UNIT;
     let total_blocks = change.bytes.len().div_ceil(BLOCK_BYTES) as u64;
-    let runs = transaction.allocate_data(total_blocks, *hint)?;
-    let mut mapped = Vec::with_capacity(runs.len());
+    let runs = transaction.allocate_data_runs(total_blocks, *hint)?;
+    let run_slice = runs.as_slice();
+    let mut mapped = if empty_file {
+        Vec::new()
+    } else {
+        Vec::with_capacity(run_slice.len())
+    };
     let mut logical = first_logical;
     let mut byte_pos = 0usize;
-    for (physical, count) in runs {
+    for &(physical, count) in run_slice {
         let run_bytes_len = count as usize * BLOCK_BYTES;
         let take = (change.bytes.len() - byte_pos).min(run_bytes_len);
         let full_bytes = take & !(BLOCK_BYTES - 1);
@@ -525,12 +555,14 @@ fn rewrite_units_fresh_append<'a, D: BlockDevice>(
             )?;
         }
         *hint = (physical + count - 1) / GROUP;
-        mapped.push(Extent {
-            logical,
-            physical,
-            count,
-            unwritten: false,
-        });
+        if !empty_file {
+            mapped.push(Extent {
+                logical,
+                physical,
+                count,
+                unwritten: false,
+            });
+        }
         logical += count;
         byte_pos += take;
     }
@@ -543,39 +575,52 @@ fn rewrite_units_fresh_append<'a, D: BlockDevice>(
             ))?;
 
     let uuid = transaction.forest.base.uuid;
-    for group_units in units.chunk_by(|a, b| a / UNITS_PER_GROUP == b / UNITS_PER_GROUP) {
-        let key = group_key(change.object, group_units[0] / UNITS_PER_GROUP);
-        let mut group = [0; CHECKSUM_GROUP_BYTES];
-        if !empty_file
-            && let Some(existing) =
-                transaction
-                    .forest
-                    .lookup(&transaction.catalog, TreeKind::Catalog, &key)?
-        {
-            group = crate::format::expand_group(&existing);
+    if empty_file && units == [0] {
+        // Fast path for single-unit new files (<= 64 KiB): build the 36-byte
+        // compact checksum group directly without zeroing 1,056 bytes.
+        let valid = change.new_size.min(UNIT_BYTES as u64) as usize;
+        let crc = data_unit_crc(&uuid, change.object, 0, &change.bytes[..valid])?;
+        let mut packed = [0u8; 36];
+        packed[0] = 1;
+        packed[32..36].copy_from_slice(&crc.to_le_bytes());
+        put(transaction, &group_key(change.object, 0), &packed)?;
+    } else {
+        for group_units in units.chunk_by(|a, b| a / UNITS_PER_GROUP == b / UNITS_PER_GROUP) {
+            let key = group_key(change.object, group_units[0] / UNITS_PER_GROUP);
+            let mut group = [0; CHECKSUM_GROUP_BYTES];
+            if !empty_file
+                && let Some(existing) =
+                    transaction
+                        .forest
+                        .lookup(&transaction.catalog, TreeKind::Catalog, &key)?
+            {
+                group = crate::format::expand_group(&existing);
+            }
+            for &unit in group_units {
+                let start = unit * UNIT_BYTES as u64;
+                let from = (start - change.offset) as usize;
+                let valid = (change.new_size - start).min(UNIT_BYTES as u64) as usize;
+                let crc = data_unit_crc(
+                    &uuid,
+                    change.object,
+                    unit,
+                    &change.bytes[from..from + valid],
+                )?;
+                set_checksum_slot(&mut group, (unit % UNITS_PER_GROUP) as usize, Some(crc));
+            }
+            put(transaction, &key, crate::format::compact_group(&group))?;
         }
-        for &unit in group_units {
-            let start = unit * UNIT_BYTES as u64;
-            let from = (start - change.offset) as usize;
-            let valid = (change.new_size - start).min(UNIT_BYTES as u64) as usize;
-            let crc = data_unit_crc(
-                &uuid,
-                change.object,
-                unit,
-                &change.bytes[from..from + valid],
-            )?;
-            set_checksum_slot(&mut group, (unit % UNITS_PER_GROUP) as usize, Some(crc));
-        }
-        put(transaction, &key, crate::format::compact_group(&group))?;
     }
 
     if empty_file {
-        for run in mapped {
+        let mut logical = first_logical;
+        for &(physical, count) in run_slice {
             put(
                 transaction,
-                &extent_key(change.object, run.logical),
-                &encode_extent(run.physical, run.count, run.unwritten)?,
+                &extent_key(change.object, logical),
+                &encode_extent(physical, count, false)?,
             )?;
+            logical += count;
         }
         Ok(())
     } else {

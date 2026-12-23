@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasherDefault;
+use std::sync::Arc;
 
 use crate::format::{
     BLOCK_BYTES, EXTENT_UNWRITTEN, Page, Root, TreeKind, TreeRef, all_zero, checksum_slot,
@@ -143,6 +144,7 @@ fn fast_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 /// a small offset table instead of allocating two `Vec<u8>`s per record.
 struct LookupPage {
     level: u8,
+    data_blocks: u64,
     bytes: Box<[u8; BLOCK_BYTES]>,
     /// `(key_offset, key_len, value_len)` inside `bytes`.
     spans: Vec<(u16, u16, u16)>,
@@ -167,8 +169,10 @@ impl LookupPage {
             spans.push((key_off, key.len() as u16, value.len() as u16));
         }
         let level = view.level;
+        let data_blocks = view.data_blocks;
         Ok(Self {
             level,
+            data_blocks,
             bytes: page.0,
             spans,
         })
@@ -185,6 +189,13 @@ impl LookupPage {
         )
     }
 
+    #[inline(always)]
+    fn key(&self, index: usize) -> &[u8] {
+        let (off, klen, _) = self.spans[index];
+        let start = usize::from(off);
+        &self.bytes[start..start + usize::from(klen)]
+    }
+
     #[inline]
     fn partition_point_le(&self, key: &[u8]) -> usize {
         self.spans.partition_point(|&(off, klen, _)| {
@@ -199,12 +210,18 @@ struct Reader<'a, D> {
     root: &'a Root,
     // Pages this check's point lookups already decoded, keyed by everything
     // the decode validated. The check holds the device, so bytes cannot change.
-    lookups: HashMap<LookupKey, LookupPage, BuildHasherDefault<PageHasher>>,
+    lookups: HashMap<LookupKey, Arc<LookupPage>, BuildHasherDefault<PageHasher>>,
+    // Last catalog leaf hit by a point lookup: sequential dirent -> inode
+    // checks usually land in the same leaf without touching branches or `lookups`.
+    catalog_finger: Option<Arc<LookupPage>>,
+    // Memoized check of whether the cleanup tree contains any kind-3 orphan
+    // marker at all, skipping per-inode cleanup tree lookups on clean volumes.
+    cleanup_has_orphans: Option<bool>,
     // Pages point lookups read that the walk has not reached yet: a directory
-    // entry looks up its child's inode, which sits in a later leaf. The walk
-    // takes the page from here instead of reading it again. Each visit still
-    // decodes and verifies the bytes; only the device read is saved.
-    ahead: HashMap<u64, Page>,
+    // entry looks up its child's inode, which sits in a later leaf. Storing
+    // the validated `LookupPage` alongside its `LookupKey` avoids both a 4 KiB
+    // page clone and a second decode when the walk reaches the same position.
+    ahead: HashMap<u64, (LookupKey, Arc<LookupPage>)>,
     ahead_order: VecDeque<u64>,
     // Directories whose parent chain this check has followed to the root
     // without a cycle, so later walks stop at them.
@@ -232,6 +249,8 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
             device,
             root,
             lookups: HashMap::default(),
+            catalog_finger: None,
+            cleanup_has_orphans: None,
             ahead: HashMap::new(),
             ahead_order: VecDeque::new(),
             rooted: HashSet::new(),
@@ -248,6 +267,16 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         }
     }
 
+    fn lookup_key(position: Position) -> LookupKey {
+        (
+            position.reference.block,
+            position.reference.generation,
+            position.kind,
+            position.parent_generation,
+            position.level,
+        )
+    }
+
     fn read_into(&mut self, position: Position, buf: &mut [u8; BLOCK_BYTES]) -> Result<()> {
         let reference = position.reference;
         if reference.block < 512 || reference.block >= self.root.blocks - 512 {
@@ -257,8 +286,8 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
             .block
             .checked_mul(BLOCK_BYTES as u64)
             .ok_or(Error::Corrupt("tree offset overflow"))?;
-        if let Some(page) = self.ahead.remove(&reference.block) {
-            buf.copy_from_slice(&page.0[..]);
+        if let Some((_, page)) = self.ahead.remove(&reference.block) {
+            buf.copy_from_slice(&page.bytes[..]);
             return Ok(());
         }
         self.device.read_exact_at(offset, &mut buf[..])
@@ -275,14 +304,6 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
             .ok_or(Error::Corrupt("tree offset overflow"))?;
         let mut page = Page(Box::new([0; BLOCK_BYTES]));
         self.device.read_exact_at(offset, &mut page.0[..])?;
-        if self.ahead_order.len() == AHEAD_PAGES
-            && let Some(oldest) = self.ahead_order.pop_front()
-        {
-            self.ahead.remove(&oldest);
-        }
-        if self.ahead.insert(reference.block, page.clone()).is_none() {
-            self.ahead_order.push_back(reference.block);
-        }
         Ok(page)
     }
 
@@ -330,6 +351,36 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
             return Err(Error::Corrupt("tree visits exceed volume"));
         }
         let block = position.reference.block;
+        let lookup_key = Self::lookup_key(position);
+        // Reuse a page already read and validated by a prior point lookup at
+        // the exact same `(block, generation, kind, parent_generation, level)`.
+        let cached =
+            self.lookups
+                .get(&lookup_key)
+                .cloned()
+                .or_else(|| match self.ahead.get(&block) {
+                    Some((key, page)) if *key == lookup_key => {
+                        let page = Arc::clone(page);
+                        self.ahead.remove(&block);
+                        Some(page)
+                    }
+                    _ => None,
+                });
+        if let Some(parsed) = cached {
+            self.ahead.remove(&block);
+            let mut records = Vec::with_capacity(parsed.spans.len());
+            for index in 0..parsed.spans.len() {
+                records.push(parsed.record(index));
+            }
+            return self.visit_walk_page(
+                position,
+                parsed.level,
+                parsed.data_blocks,
+                records,
+                visits,
+                visitor,
+            );
+        }
         let mut buf = [0u8; BLOCK_BYTES];
         self.read_into(position, &mut buf)?;
         let decoded = decode_page_view(
@@ -344,14 +395,34 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         .map_err(|error| Error::from(error).at_block(block))?;
         let mut records = Vec::with_capacity(decoded.len());
         records.extend(decoded.records());
+        self.visit_walk_page(
+            position,
+            decoded.level,
+            decoded.data_blocks,
+            records,
+            visits,
+            visitor,
+        )
+    }
+
+    fn visit_walk_page(
+        &mut self,
+        position: Position,
+        level: u8,
+        data_blocks: u64,
+        records: Vec<(&[u8], &[u8])>,
+        visits: &mut u64,
+        visitor: &mut Visitor<'_, D>,
+    ) -> Result<Summary> {
+        let block = position.reference.block;
         let first = records
             .first()
             .map_or_else(Vec::new, |(key, _)| key.to_vec());
         let last = records
             .last()
             .map_or_else(Vec::new, |(key, _)| key.to_vec());
-        visitor(self, block, decoded.level, &records).map_err(|error| error.at_block(block))?;
-        if decoded.level == 0 {
+        visitor(self, block, level, &records).map_err(|error| error.at_block(block))?;
+        if level == 0 {
             if records.is_empty() && position.level.is_some() {
                 return Err(Error::Corrupt("empty non-root leaf").at_block(block));
             }
@@ -360,13 +431,13 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                     position.reference,
                     position.kind,
                     &records,
-                    decoded.data_blocks,
+                    data_blocks,
                 )?;
             }
             return Ok(Summary {
                 first,
                 last,
-                data: decoded.data_blocks,
+                data: data_blocks,
             });
         }
         self.prefetch_children(&records)?;
@@ -378,7 +449,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                     reference: tree_ref(value)?,
                     kind: position.kind,
                     parent_generation: position.reference.generation,
-                    level: Some(decoded.level - 1),
+                    level: Some(level - 1),
                 },
                 visits,
                 visitor,
@@ -391,7 +462,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                 .ok_or(Error::Corrupt("subtree total overflow"))?;
             previous = child.last;
         }
-        if total != decoded.data_blocks {
+        if total != data_blocks {
             return Err(Error::Corrupt("subtree total mismatch").at_block(block));
         }
         Ok(Summary {
@@ -408,6 +479,22 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         floor: bool,
         read: impl FnOnce(&[u8], &[u8]) -> Result<T>,
     ) -> Result<Option<T>> {
+        if kind == TreeKind::Catalog
+            && !floor
+            && let Some(page) = &self.catalog_finger
+            && let Some(last) = page.spans.len().checked_sub(1)
+            && fast_cmp(page.key(0), key).is_le()
+            && fast_cmp(key, page.key(last)).is_le()
+        {
+            let at = page.partition_point_le(key);
+            if let Some(index) = at.checked_sub(1) {
+                let (candidate, value) = page.record(index);
+                if candidate == key {
+                    return Ok(Some(read(candidate, value)?));
+                }
+            }
+            return Ok(None);
+        }
         let reference = match kind {
             TreeKind::Catalog => self.root.catalog,
             TreeKind::Allocation => self.root.allocation,
@@ -421,6 +508,9 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
             let page = self.lookup_page(position)?;
             let at = page.partition_point_le(key);
             if page.level == 0 {
+                if kind == TreeKind::Catalog {
+                    self.catalog_finger = Some(Arc::clone(&page));
+                }
                 let Some(index) = at.checked_sub(1) else {
                     return Ok(None);
                 };
@@ -444,26 +534,60 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         Err(Error::Corrupt("lookup exceeds maximum tree depth"))
     }
 
-    fn lookup_page(&mut self, position: Position) -> Result<&LookupPage> {
-        let key = (
-            position.reference.block,
-            position.reference.generation,
-            position.kind,
-            position.parent_generation,
-            position.level,
-        );
-        if !self.lookups.contains_key(&key) {
-            let page = self.read_lookup_page(position)?;
-            let parsed = LookupPage::from_page(page, position, self.root)?;
-            // Drop the memo at the page limit to bound memory without tracking recency.
-            if self.lookups.len() >= LOOKUP_PAGES {
-                self.lookups.clear();
-            }
-            self.lookups.insert(key, parsed);
+    fn lookup_page(&mut self, position: Position) -> Result<Arc<LookupPage>> {
+        let key = Self::lookup_key(position);
+        if let Some(parsed) = self.lookups.get(&key) {
+            return Ok(Arc::clone(parsed));
         }
-        self.lookups
-            .get(&key)
-            .ok_or(Error::InvalidInput("lookup page memo"))
+        let page = self.read_lookup_page(position)?;
+        let parsed = Arc::new(LookupPage::from_page(page, position, self.root)?);
+        if self.ahead_order.len() == AHEAD_PAGES
+            && let Some(oldest) = self.ahead_order.pop_front()
+        {
+            self.ahead.remove(&oldest);
+        }
+        if self
+            .ahead
+            .insert(position.reference.block, (key, Arc::clone(&parsed)))
+            .is_none()
+        {
+            self.ahead_order.push_back(position.reference.block);
+        }
+        // Drop the memo at the page limit to bound memory without tracking recency.
+        if self.lookups.len() >= LOOKUP_PAGES {
+            self.lookups.clear();
+        }
+        self.lookups.insert(key, Arc::clone(&parsed));
+        Ok(parsed)
+    }
+
+    /// Whether the cleanup tree contains any kind-3 orphan marker. Checked once
+    /// by descending to the rightmost cleanup leaf (kinds are sorted 1 < 2 < 3).
+    fn cleanup_has_orphans(&mut self) -> Result<bool> {
+        if let Some(has) = self.cleanup_has_orphans {
+            return Ok(has);
+        }
+        let mut position = self.position(self.root.cleanup, TreeKind::Cleanup);
+        for _ in 0..8 {
+            let page = self.lookup_page(position)?;
+            let Some(last) = page.spans.len().checked_sub(1) else {
+                self.cleanup_has_orphans = Some(false);
+                return Ok(false);
+            };
+            if page.level == 0 {
+                let has = page.key(last).first().copied() == Some(3);
+                self.cleanup_has_orphans = Some(has);
+                return Ok(has);
+            }
+            let (_, value) = page.record(last);
+            position = Position {
+                reference: tree_ref(value)?,
+                kind: TreeKind::Cleanup,
+                parent_generation: position.reference.generation,
+                level: Some(page.level - 1),
+            };
+        }
+        Err(Error::Corrupt("cleanup lookup exceeds maximum tree depth"))
     }
 
     fn inode_with<T>(&mut self, owner: u64, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
@@ -506,11 +630,14 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
 
     fn inode_link(&mut self, owner: u64, inode: &[u8]) -> Result<()> {
         let orphan = inode[1] & 1 != 0;
-        let marker = self
-            .lookup_with(TreeKind::Cleanup, &cleanup_key(3, owner), false, |_, _| {
+        let marker = if self.cleanup_has_orphans()? {
+            self.lookup_with(TreeKind::Cleanup, &cleanup_key(3, owner), false, |_, _| {
                 Ok(())
             })?
-            .is_some();
+            .is_some()
+        } else {
+            false
+        };
         if owner == 1 {
             if inode[0] != 2 || orphan || u64_le(&inode[8..16])? != 1 || marker {
                 return Err(Error::Corrupt("invalid root directory"));
@@ -651,7 +778,29 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         leaf: &[(&'r [u8], &'r [u8])],
         key: &[u8],
         floor: bool,
+        hint_idx: usize,
     ) -> Result<Option<Nearby<'r>>> {
+        // Fast neighbor check: a file's extent and checksum group are usually
+        // immediately adjacent records (`hint_idx`, `hint_idx + 1`, `hint_idx - 1`).
+        if !floor {
+            if let Some(&(k, v)) = leaf.get(hint_idx + 1)
+                && k == key
+            {
+                return Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))));
+            }
+        } else {
+            if let Some(&(k, v)) = leaf.get(hint_idx)
+                && k == key
+            {
+                return Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))));
+            }
+            if hint_idx > 0 {
+                let (pk, pv) = leaf[hint_idx - 1];
+                if fast_cmp(pk, key).is_le() && fast_cmp(leaf[hint_idx].0, key).is_gt() {
+                    return Ok(Some((Cow::Borrowed(pk), Cow::Borrowed(pv))));
+                }
+            }
+        }
         if let (Some(first), Some(last)) = (leaf.first(), leaf.last())
             && fast_cmp(first.0, key).is_le()
             && fast_cmp(key, last.0).is_le()
@@ -674,12 +823,13 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         owner: u64,
         logical: u64,
         count: u64,
+        hint_idx: usize,
     ) -> Result<()> {
         let first = logical / 16;
         let last = (logical + count - 1) / 16;
         for group in first / 256..=last / 256 {
             let (_, value) = self
-                .nearby(leaf, &catalog_key17(owner, 4, group), false)?
+                .nearby(leaf, &catalog_key17(owner, 4, group), false, hint_idx)?
                 .ok_or(Error::Corrupt("backed range has no checksum group"))?;
             for unit in first.max(group * 256)..=last.min(group * 256 + 255) {
                 if checksum_slot(&value, (unit % 256) as usize)?.is_none() {
@@ -700,6 +850,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         unit: u64,
         size: u64,
         held: &mut Option<(u64, u64)>,
+        hint_idx: usize,
     ) -> Result<()> {
         let mut block = unit
             .checked_mul(16)
@@ -713,7 +864,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                 continue;
             }
             let (key, value) = self
-                .nearby(leaf, &catalog_key17(owner, 3, block), true)?
+                .nearby(leaf, &catalog_key17(owner, 3, block), true, hint_idx)?
                 .ok_or(Error::Corrupt("checksum refers to a hole"))?;
             if key.len() != 17 || key[8] != 3 || u64_be(&key[..8])? != owner {
                 return Err(Error::Corrupt("checksum refers to a hole"));
@@ -761,7 +912,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                 if level != 0 {
                     return Ok(());
                 }
-                for (key, value) in records {
+                for (rec_idx, (key, value)) in records.iter().enumerate() {
                     let owner = u64_be(&key[..8])?;
                     if owner >= reader.root.next_object {
                         return Err(
@@ -876,10 +1027,13 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                                     owner,
                                     logical,
                                     extent_count,
+                                    rec_idx,
                                 )?;
                                 let mut held = None;
                                 for unit in logical / 16..(logical + extent_count).div_ceil(16) {
-                                    reader.backed_unit(records, owner, unit, size, &mut held)?;
+                                    reader.backed_unit(
+                                        records, owner, unit, size, &mut held, rec_idx,
+                                    )?;
                                 }
                             }
                         }
@@ -908,7 +1062,9 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                                             Error::Corrupt("checksum past EOF").at_block(page)
                                         );
                                     }
-                                    reader.backed_unit(records, owner, unit, size, &mut held)?;
+                                    reader.backed_unit(
+                                        records, owner, unit, size, &mut held, rec_idx,
+                                    )?;
                                 }
                             }
                         }

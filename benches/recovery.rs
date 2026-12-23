@@ -120,6 +120,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--bench" => {}
             "--case" => case = args.next().ok_or("missing case")?,
             "--files" => files = args.next().ok_or("missing files")?.parse()?,
             "--mib" => mib = args.next().ok_or("missing mib")?.parse()?,

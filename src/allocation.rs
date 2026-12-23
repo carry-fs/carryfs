@@ -172,6 +172,8 @@ struct Range {
 #[derive(Default)]
 struct AllocatedBitmaps {
     groups: BTreeMap<u64, Vec<u8>>,
+    /// Highest allocated block in each group, or `None` after a rewind.
+    highest: BTreeMap<u64, Option<u64>>,
     blocks: u64,
 }
 
@@ -182,14 +184,45 @@ impl AllocatedBitmaps {
             .is_some_and(|bitmap| bit(bitmap, block))
     }
 
+    fn contains_range(&self, start: u64, count: u64) -> bool {
+        let Some(end) = start.checked_add(count) else {
+            return false;
+        };
+        for group in start / GROUP..end.div_ceil(GROUP) {
+            let Some(bitmap) = self.groups.get(&group) else {
+                return false;
+            };
+            let first = group * GROUP;
+            let from = start.max(first);
+            let to = end.min(first + GROUP);
+            for word in (from - first) / 64..(to - first).div_ceil(64) {
+                let base = first + word * 64;
+                let off = word as usize * 8;
+                let bits = u64::from_le_bytes(bitmap[off..off + 8].try_into().unwrap());
+                let mut mask = u64::MAX;
+                if from > base {
+                    mask &= u64::MAX << (from - base);
+                }
+                if to < base + 64 {
+                    mask &= (1u64 << (to - base)) - 1;
+                }
+                if bits & mask != mask {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
     fn insert(&mut self, block: u64) -> bool {
-        let bitmap = self
-            .groups
-            .entry(block / GROUP)
-            .or_insert_with(|| vec![0; BITMAP]);
+        let group = block / GROUP;
+        let bitmap = self.groups.entry(group).or_insert_with(|| vec![0; BITMAP]);
         let new = !bit(bitmap, block);
         set(bitmap, block, true);
         self.blocks += u64::from(new);
+        let entry = self.highest.entry(group).or_insert(None);
+        *entry = Some(entry.map_or(block, |old| old.max(block)));
         new
     }
 
@@ -205,15 +238,47 @@ impl AllocatedBitmaps {
             }
             if bitmap.iter().all(|byte| *byte == 0) {
                 self.groups.remove(&group);
+                self.highest.remove(&group);
+            } else {
+                self.highest.insert(group, None);
             }
         }
     }
 
-    fn highest_in(&self, group: u64) -> Option<u64> {
+    fn highest_in(&mut self, group: u64) -> Option<u64> {
+        if let Some(&Some(high)) = self.highest.get(&group) {
+            return Some(high);
+        }
         let bitmap = self.groups.get(&group)?;
         let index = bitmap.iter().rposition(|byte| *byte != 0)?;
-        Some(group * GROUP + index as u64 * 8 + u64::from(bitmap[index].ilog2()))
+        let high = group * GROUP + index as u64 * 8 + u64::from(bitmap[index].ilog2());
+        self.highest.insert(group, Some(high));
+        Some(high)
     }
+}
+
+/// Coalesce adjacent retired ranges in place (same generation).
+fn coalesce_retired(ranges: &mut Vec<Range>) {
+    if ranges.len() < 2 {
+        return;
+    }
+    if ranges.windows(2).any(|w| w[0].start > w[1].start) {
+        ranges.sort_unstable_by_key(|r| r.start);
+    }
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let next = ranges[read];
+        let curr = &mut ranges[write];
+        if curr.start.checked_add(curr.count) == Some(next.start)
+            && curr.count.saturating_add(next.count) <= u64::from(u32::MAX)
+        {
+            curr.count += next.count;
+        } else {
+            write += 1;
+            ranges[write] = next;
+        }
+    }
+    ranges.truncate(write + 1);
 }
 
 struct Job {
@@ -233,9 +298,12 @@ pub(crate) struct Transaction<'a, D> {
     jobs: Vec<Job>,
     freed: Vec<Range>,
     retired_data: Vec<Range>,
+    retired_compacted: usize,
     next_job: u64,
     next_object: u64,
     allocated: AllocatedBitmaps,
+    /// Immutable base allocation bitmaps cached for the life of this batch.
+    base_bitmaps: BTreeMap<u64, Vec<u8>>,
     // Runs `allocate_data` handed out, in order, so undoing one operation
     // releases exactly the blocks it took.
     allocation_log: Vec<(u64, u64)>,
@@ -268,9 +336,11 @@ pub(crate) struct Pending {
     jobs: Vec<Job>,
     freed: Vec<Range>,
     retired_data: Vec<Range>,
+    retired_compacted: usize,
     next_job: u64,
     next_object: u64,
     allocated: AllocatedBitmaps,
+    base_bitmaps: BTreeMap<u64, Vec<u8>>,
     allocation_log: Vec<(u64, u64)>,
     workspace: Vec<u64>,
     refill: BTreeSet<u64>,
@@ -323,6 +393,7 @@ pub(crate) struct Undo {
     next_object: u64,
     jobs: usize,
     retired_data: usize,
+    retired_last_count: Option<u64>,
     allocations: usize,
 }
 
@@ -399,9 +470,11 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             jobs: Vec::new(),
             freed: Vec::new(),
             retired_data: Vec::new(),
+            retired_compacted: 0,
             next_job: base.next_job,
             next_object: base.next_object,
             allocated: AllocatedBitmaps::default(),
+            base_bitmaps: BTreeMap::new(),
             allocation_log: Vec::new(),
             workspace,
             refill: BTreeSet::new(),
@@ -432,9 +505,11 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             jobs: pending.jobs,
             freed: pending.freed,
             retired_data: pending.retired_data,
+            retired_compacted: pending.retired_compacted,
             next_job: pending.next_job,
             next_object: pending.next_object,
             allocated: pending.allocated,
+            base_bitmaps: pending.base_bitmaps,
             allocation_log: pending.allocation_log,
             workspace: pending.workspace,
             refill: pending.refill,
@@ -449,9 +524,15 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
     }
 
     pub(crate) fn suspend(mut self) -> Pending {
-        let mut roots = vec![&mut self.catalog, &mut self.allocation, &mut self.cleanup];
-        roots.extend(self.jobs.iter_mut().map(|job| &mut job.tree));
-        self.forest.compact(&mut roots, MAX_DRAFTS_IN_BATCH / 2);
+        if self.forest.needs_compact(MAX_DRAFTS_IN_BATCH / 2) {
+            let mut roots = vec![&mut self.catalog, &mut self.allocation, &mut self.cleanup];
+            roots.extend(self.jobs.iter_mut().map(|job| &mut job.tree));
+            self.forest.compact(&mut roots, MAX_DRAFTS_IN_BATCH / 2);
+        }
+        if self.retired_data.len() >= 32 && self.retired_data.len() >= 2 * self.retired_compacted {
+            coalesce_retired(&mut self.retired_data);
+            self.retired_compacted = self.retired_data.len();
+        }
         Pending {
             forest: self.forest.suspend(),
             catalog: self.catalog,
@@ -461,9 +542,11 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             jobs: self.jobs,
             freed: self.freed,
             retired_data: self.retired_data,
+            retired_compacted: self.retired_compacted,
             next_job: self.next_job,
             next_object: self.next_object,
             allocated: self.allocated,
+            base_bitmaps: self.base_bitmaps,
             allocation_log: self.allocation_log,
             workspace: self.workspace,
             refill: self.refill,
@@ -485,6 +568,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
             next_object: self.next_object,
             jobs: self.jobs.len(),
             retired_data: self.retired_data.len(),
+            retired_last_count: self.retired_data.last().map(|r| r.count),
             allocations: self.allocation_log.len(),
         }
     }
@@ -499,6 +583,9 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         self.next_object = undo.next_object;
         self.jobs.truncate(undo.jobs);
         self.retired_data.truncate(undo.retired_data);
+        if let (Some(last), Some(count)) = (self.retired_data.last_mut(), undo.retired_last_count) {
+            last.count = count;
+        }
         for (start, count) in self.allocation_log.drain(undo.allocations..) {
             self.allocated.remove(start, count);
         }
@@ -575,6 +662,9 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
     /// near the last allocation in group `hint`, and return ascending runs. `seal`
     /// sets their bitmap bits and charges them against the foreground reserve.
     pub(crate) fn allocate_data(&mut self, count: u64, hint: u64) -> Result<Vec<(u64, u64)>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         let raw = self
             .forest
             .base
@@ -593,60 +683,108 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
                 break;
             }
             let group = (hint % groups + offset) % groups;
-            let bitmap = self.bitmap(group)?;
+            self.ensure_base_bitmap(group)?;
+            let base_bitmap = &self.base_bitmaps[&group];
+            if base_bitmap.len() != BITMAP {
+                return Err(Error::Corrupt("allocation bitmap word length"));
+            }
             let first = group * GROUP;
             let end = (first + GROUP).min(self.forest.base.blocks);
             let next = self.allocated.highest_in(group).map_or(first, |b| b + 1);
             let next = if next == end { first } else { next };
+            let mut highest_added: Option<u64> = None;
+            let mut alloc_created = self.allocated.groups.contains_key(&group);
             for (from, to) in [(next, end), (first, next)] {
+                if from >= to {
+                    continue;
+                }
                 for word in (from - first) / 64..(to - first).div_ceil(64) {
                     let base = first + word * 64;
-                    let bytes = bitmap
-                        .get(word as usize * 8..word as usize * 8 + 8)
-                        .ok_or(Error::Corrupt("allocation bitmap word length"))?;
-                    let mut free = !u64::from_le_bytes(
-                        bytes
+                    let byte_off = word as usize * 8;
+                    let base_word = u64::from_le_bytes(
+                        base_bitmap[byte_off..byte_off + 8]
                             .try_into()
                             .map_err(|_| Error::Corrupt("allocation bitmap word length"))?,
                     );
+                    let alloc_word = if alloc_created {
+                        let ab = &self.allocated.groups[&group];
+                        u64::from_le_bytes(
+                            ab[byte_off..byte_off + 8]
+                                .try_into()
+                                .map_err(|_| Error::Corrupt("allocation bitmap word length"))?,
+                        )
+                    } else {
+                        0u64
+                    };
+                    let mut free = !(base_word | alloc_word);
                     if from > base {
                         free &= u64::MAX << (from - base);
                     }
                     if to < base + 64 {
-                        free &= (1 << (to - base)) - 1;
+                        free &= (1u64 << (to - base)) - 1;
                     }
+                    if free == 0 {
+                        continue;
+                    }
+                    let ab = self
+                        .allocated
+                        .groups
+                        .entry(group)
+                        .or_insert_with(|| vec![0; BITMAP]);
+                    alloc_created = true;
+                    let mut updated = alloc_word;
                     while free != 0 && needed != 0 {
-                        let bit = free.trailing_zeros() as u64;
-                        free &= free - 1;
-                        let block = base + bit;
-                        if !self.allocated.insert(block) {
-                            continue;
-                        }
-                        needed -= 1;
+                        let bit_pos = free.trailing_zeros() as u64;
+                        let shifted = free >> bit_pos;
+                        let run = u64::from((!shifted).trailing_zeros()).min(needed);
+                        let run_mask = if run == 64 {
+                            u64::MAX
+                        } else {
+                            ((1u64 << run) - 1) << bit_pos
+                        };
+                        free &= !run_mask;
+                        updated |= run_mask;
+                        let start_block = base + bit_pos;
+                        highest_added = Some(
+                            highest_added
+                                .map_or(start_block + run - 1, |h| h.max(start_block + run - 1)),
+                        );
+                        self.allocated.blocks += run;
+                        needed -= run;
                         match self.allocation_log[first_new_run..].last_mut() {
-                            Some((start, run)) if *start + *run == block => *run += 1,
-                            _ => self.allocation_log.push((block, 1)),
+                            Some((start, len)) if *start + *len == start_block => *len += run,
+                            _ => self.allocation_log.push((start_block, run)),
                         }
                     }
+                    ab[byte_off..byte_off + 8].copy_from_slice(&updated.to_le_bytes());
                     if needed == 0 {
                         break;
                     }
                 }
+                if needed == 0 {
+                    break;
+                }
+            }
+            if let Some(added_high) = highest_added {
+                let entry = self.allocated.highest.entry(group).or_insert(None);
+                *entry = Some(entry.map_or(added_high, |old| old.max(added_high)));
             }
         }
         if needed != 0 {
             return Err(Error::NoSpace);
         }
         let mut runs = self.allocation_log[first_new_run..].to_vec();
-        runs.sort_unstable_by_key(|(start, _)| *start);
-        runs.dedup_by(|(start, count), (previous, length)| {
-            if *previous + *length == *start {
-                *length += *count;
-                true
-            } else {
-                false
-            }
-        });
+        if runs.len() > 1 {
+            runs.sort_unstable_by_key(|(start, _)| *start);
+            runs.dedup_by(|(start, count), (previous, length)| {
+                if *previous + *length == *start {
+                    *length += *count;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         Ok(runs)
     }
 
@@ -659,6 +797,31 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         self.forest.write_data(block, page)
     }
 
+    /// Queue a contiguous run of whole 4 KiB pages allocated by this transaction.
+    #[allow(dead_code)]
+    pub(crate) fn write_data_run(&mut self, start_block: u64, bytes: Vec<u8>) -> Result<()> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(crate::format::BLOCK_BYTES) {
+            return Err(Error::InvalidInput("data run is not whole pages"));
+        }
+        let count = (bytes.len() / crate::format::BLOCK_BYTES) as u64;
+        if !self.allocated.contains_range(start_block, count) {
+            return Err(Error::InvalidInput("data write outside this allocation"));
+        }
+        self.forest.write_data_run(start_block, bytes)
+    }
+
+    /// Queue a borrowed contiguous run of whole 4 KiB pages allocated by this transaction.
+    pub(crate) fn write_data_slice(&mut self, start_block: u64, bytes: &'a [u8]) -> Result<()> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(crate::format::BLOCK_BYTES) {
+            return Err(Error::InvalidInput("data run is not whole pages"));
+        }
+        let count = (bytes.len() / crate::format::BLOCK_BYTES) as u64;
+        if !self.allocated.contains_range(start_block, count) {
+            return Err(Error::InvalidInput("data write outside this allocation"));
+        }
+        self.forest.write_data_slice(start_block, bytes)
+    }
+
     /// Initialize blocks an unwritten extent already owns. A crash still reads
     /// the old extent as zeros until the initialized mapping is published.
     pub(crate) fn write_unwritten(&mut self, block: u64, page: Page) -> Result<()> {
@@ -668,6 +831,13 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
     /// Retire superseded file data. Maintenance frees it once both roots
     /// durably reference this transaction's generation.
     pub(crate) fn retire_data(&mut self, start: u64, count: u64) {
+        if let Some(last) = self.retired_data.last_mut()
+            && last.start.checked_add(last.count) == Some(start)
+            && last.count.saturating_add(count) <= u64::from(u32::MAX)
+        {
+            last.count += count;
+            return;
+        }
         self.retired_data.push(Range { start, count });
     }
 
@@ -725,7 +895,21 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         Ok(())
     }
 
+    fn ensure_base_bitmap(&mut self, group: u64) -> Result<()> {
+        if !self.base_bitmaps.contains_key(&group) {
+            let bitmap = self
+                .forest
+                .lookup(&self.allocation, TreeKind::Allocation, &group.to_be_bytes())?
+                .unwrap_or_else(|| implicit_bitmap(group, self.forest.base.blocks));
+            self.base_bitmaps.insert(group, bitmap);
+        }
+        Ok(())
+    }
+
     fn bitmap(&mut self, group: u64) -> Result<Vec<u8>> {
+        if let Some(cached) = self.base_bitmaps.get(&group) {
+            return Ok(cached.clone());
+        }
         Ok(self
             .forest
             .lookup(&self.allocation, TreeKind::Allocation, &group.to_be_bytes())?
@@ -892,40 +1076,49 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         low[8] = 1;
         let mut high = low;
         high[8] = 5;
-        let records = self.forest.scan_before(
+        let mut count = 0usize;
+        let mut extents = Vec::new();
+        let mut blocks = 0u64;
+        self.forest.scan_before_with(
             &self.catalog,
             TreeKind::Catalog,
             &low,
             Some(&high),
             DIRECT_RECORDS,
+            |key, value| {
+                count += 1;
+                if count == DIRECT_RECORDS {
+                    return Ok(false);
+                }
+                if key.len() < 9 || u64_be(&key[..8])? != owner || !(1..=4).contains(&key[8]) {
+                    return Err(Error::Corrupt("orphan record owner or kind mismatch"));
+                }
+                if key[8] == 3 {
+                    let start = value
+                        .get(..8)
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .map(u64::from_le_bytes)
+                        .ok_or(Error::Corrupt("extent physical length"))?;
+                    let extent_count = value
+                        .get(8..12)
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .map(|bytes| u64::from(u32::from_le_bytes(bytes)))
+                        .ok_or(Error::Corrupt("extent count length"))?;
+                    blocks = blocks
+                        .checked_add(extent_count)
+                        .ok_or(Error::Corrupt("orphan extent total overflow"))?;
+                    if blocks > DIRECT_BLOCKS {
+                        return Ok(false);
+                    }
+                    extents.push(Range {
+                        start,
+                        count: extent_count,
+                    });
+                }
+                Ok(true)
+            },
         )?;
-        if records.len() == DIRECT_RECORDS {
-            return Ok(false);
-        }
-        let mut extents = Vec::new();
-        let mut blocks = 0u64;
-        for (key, value) in &records {
-            if key.len() < 9 || u64_be(&key[..8])? != owner || !(1..=4).contains(&key[8]) {
-                return Err(Error::Corrupt("orphan record owner or kind mismatch"));
-            }
-            if key[8] == 3 {
-                let start = value
-                    .get(..8)
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .map(u64::from_le_bytes)
-                    .ok_or(Error::Corrupt("extent physical length"))?;
-                let count = value
-                    .get(8..12)
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .map(|bytes| u64::from(u32::from_le_bytes(bytes)))
-                    .ok_or(Error::Corrupt("extent count length"))?;
-                blocks = blocks
-                    .checked_add(count)
-                    .ok_or(Error::Corrupt("orphan extent total overflow"))?;
-                extents.push(Range { start, count });
-            }
-        }
-        if blocks > DIRECT_BLOCKS {
+        if count == DIRECT_RECORDS || blocks > DIRECT_BLOCKS {
             return Ok(false);
         }
         match self
@@ -934,6 +1127,13 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         {
             Some(catalog) => self.catalog = catalog,
             None => {
+                let records = self.forest.scan_before(
+                    &self.catalog,
+                    TreeKind::Catalog,
+                    &low,
+                    Some(&high),
+                    DIRECT_RECORDS,
+                )?;
                 for (key, _) in &records {
                     self.catalog =
                         self.forest
@@ -1042,6 +1242,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
                 .forest
                 .put(cleanup, TreeKind::Cleanup, &job.key, &value)?;
         }
+        coalesce_retired(&mut self.retired_data);
         for range in &self.retired_data {
             let mut key = [0; 17];
             key[0] = 1;

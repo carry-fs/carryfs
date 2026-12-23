@@ -27,12 +27,71 @@ pub(super) fn inode_key(object: u64) -> [u8; 9] {
     key
 }
 
-pub(super) fn dirent_key(parent: u64, folded: &[u8]) -> Vec<u8> {
-    let mut key = Vec::with_capacity(9 + folded.len());
+/// Small stack-backed byte buffer for catalog keys and dirent values, avoiding
+/// heap allocations for all normal filenames (up to 118 bytes).
+const SMALL_BUF: usize = 128;
+
+pub(super) enum SmallBytes {
+    Inline { len: u8, bytes: [u8; SMALL_BUF] },
+    Heap(Vec<u8>),
+}
+
+impl std::ops::Deref for SmallBytes {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(vec) => vec,
+        }
+    }
+}
+
+impl PartialEq for SmallBytes {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+pub(super) fn dirent_key(parent: u64, folded: &[u8]) -> SmallBytes {
+    let total = 9 + folded.len();
+    if total <= SMALL_BUF {
+        let mut bytes = [0u8; SMALL_BUF];
+        bytes[..8].copy_from_slice(&parent.to_be_bytes());
+        bytes[8] = 2;
+        bytes[9..total].copy_from_slice(folded);
+        return SmallBytes::Inline {
+            len: total as u8,
+            bytes,
+        };
+    }
+    let mut key = Vec::with_capacity(total);
     key.extend_from_slice(&parent.to_be_bytes());
     key.push(2);
     key.extend_from_slice(folded);
-    key
+    SmallBytes::Heap(key)
+}
+
+fn dirent_key_after(parent: u64, folded: &[u8]) -> SmallBytes {
+    let total = 10 + folded.len();
+    if total <= SMALL_BUF {
+        let mut bytes = [0u8; SMALL_BUF];
+        bytes[..8].copy_from_slice(&parent.to_be_bytes());
+        bytes[8] = 2;
+        bytes[9..9 + folded.len()].copy_from_slice(folded);
+        bytes[9 + folded.len()] = 0;
+        return SmallBytes::Inline {
+            len: total as u8,
+            bytes,
+        };
+    }
+    let mut key = Vec::with_capacity(total);
+    key.extend_from_slice(&parent.to_be_bytes());
+    key.push(2);
+    key.extend_from_slice(folded);
+    key.push(0);
+    SmallBytes::Heap(key)
 }
 
 fn decode_timestamp(bytes: &[u8]) -> Result<Timestamp> {
@@ -126,8 +185,22 @@ impl Inode {
         self.attributes & ATTRIBUTE_HIDDEN != 0
     }
 
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub(super) fn encode(&self) -> SmallBytes {
+        if self.target.is_empty() {
+            let mut value = [0u8; SMALL_BUF];
+            self.encode_fixed(&mut value);
+            return SmallBytes::Inline {
+                len: INODE_BYTES as u8,
+                bytes: value,
+            };
+        }
         let mut value = vec![0; INODE_BYTES + self.target.len()];
+        self.encode_fixed(&mut value[..INODE_BYTES]);
+        value[INODE_BYTES..].copy_from_slice(&self.target);
+        SmallBytes::Heap(value)
+    }
+
+    fn encode_fixed(&self, value: &mut [u8]) {
         value[0] = kind_code(self.kind);
         value[1] = u8::from(self.orphan)
             | match self.directory_link {
@@ -146,8 +219,6 @@ impl Inode {
         encode_timestamp(&mut value[40..56], self.creation);
         encode_timestamp(&mut value[56..72], self.modification);
         encode_timestamp(&mut value[72..88], self.metadata_change);
-        value[INODE_BYTES..].copy_from_slice(&self.target);
-        value
     }
 }
 
@@ -180,15 +251,27 @@ impl<'a> DirentValue<'a> {
         })
     }
 
-    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+    pub(super) fn encode(&self) -> Result<SmallBytes> {
         let name_len = u16::try_from(self.stored_name.len())
             .map_err(|_| Error::InvalidInput("name is too long"))?;
-        let mut value = vec![0; 12 + self.stored_name.len()];
+        let total = 12 + self.stored_name.len();
+        if total <= SMALL_BUF {
+            let mut value = [0u8; SMALL_BUF];
+            value[0..8].copy_from_slice(&self.target.to_le_bytes());
+            value[8] = kind_code(self.kind);
+            value[10..12].copy_from_slice(&name_len.to_le_bytes());
+            value[12..total].copy_from_slice(self.stored_name);
+            return Ok(SmallBytes::Inline {
+                len: total as u8,
+                bytes: value,
+            });
+        }
+        let mut value = vec![0; total];
         value[0..8].copy_from_slice(&self.target.to_le_bytes());
         value[8] = kind_code(self.kind);
         value[10..12].copy_from_slice(&name_len.to_le_bytes());
         value[12..].copy_from_slice(self.stored_name);
-        Ok(value)
+        Ok(SmallBytes::Heap(value))
     }
 }
 
@@ -239,9 +322,19 @@ impl<D: BlockDevice> Volume<D> {
         &mut self,
         mut edit: impl FnMut(&mut Transaction<'_, D>) -> Result<T>,
     ) -> Result<T> {
+        self.edit_with_data(&[], |transaction, _| edit(transaction))
+    }
+
+    /// Run one edit that may borrow `data` directly into `transaction` for the
+    /// duration of the transaction (zero-copy writes).
+    pub(super) fn edit_with_data<T>(
+        &mut self,
+        data: &[u8],
+        mut edit: impl for<'t> FnMut(&mut Transaction<'t, D>, &'t [u8]) -> Result<T>,
+    ) -> Result<T> {
         self.writable()?;
         if self.chain.is_some() {
-            if let Some(result) = self.edit_batched(&mut edit)? {
+            if let Some(result) = self.edit_batched(data, &mut edit)? {
                 return Ok(result);
             }
             self.seal_batch()?;
@@ -250,14 +343,14 @@ impl<D: BlockDevice> Volume<D> {
             // an unbatched `rm -rf`, can overflow its 12,500 slots. A
             // failed plan writes nothing: `sync` trims and checkpoints, then
             // the edit runs once more.
-            match self.edit_alone(&mut edit) {
+            match self.edit_alone(data, &mut edit) {
                 Err(Error::LimitExceeded | Error::NoSpace) if self.has_unsynced_changes() => {
                     self.sync()?;
                 }
                 result => return result,
             }
         }
-        self.edit_alone(&mut edit)
+        self.edit_alone(data, &mut edit)
     }
 
     /// Apply `edit` to the open batch. `Ok(None)` means the batch refused it:
@@ -265,7 +358,8 @@ impl<D: BlockDevice> Volume<D> {
     /// has been undone.
     fn edit_batched<T>(
         &mut self,
-        edit: &mut impl FnMut(&mut Transaction<'_, D>) -> Result<T>,
+        data: &[u8],
+        edit: &mut impl for<'t> FnMut(&mut Transaction<'t, D>, &'t [u8]) -> Result<T>,
     ) -> Result<Option<T>> {
         let pending = self.batch.take();
         let fresh = pending.is_none();
@@ -288,7 +382,7 @@ impl<D: BlockDevice> Volume<D> {
                 None => Transaction::cached(device, root, Some(context))?,
             };
             let undo = transaction.mark();
-            let kept = match edit(&mut transaction) {
+            let kept = match edit(&mut transaction, data) {
                 Ok(value) if transaction.fits_batch() => Some(Ok(value)),
                 Ok(_) | Err(Error::LimitExceeded | Error::NoSpace) => None,
                 Err(error) => Some(Err(error)),
@@ -330,7 +424,8 @@ impl<D: BlockDevice> Volume<D> {
     /// Run one edit as its own mirrored transaction.
     fn edit_alone<T>(
         &mut self,
-        edit: &mut impl FnMut(&mut Transaction<'_, D>) -> Result<T>,
+        data: &[u8],
+        edit: &mut impl for<'t> FnMut(&mut Transaction<'t, D>, &'t [u8]) -> Result<T>,
     ) -> Result<T> {
         let prepared = (|| {
             let device = self.device.as_mut().ok_or(Error::Ejected)?;
@@ -346,7 +441,7 @@ impl<D: BlockDevice> Volume<D> {
                     .map(|chain| (&chain.durable, &chain.excluded)),
             };
             let mut transaction = Transaction::cached(device, root, Some(context))?;
-            let result = edit(&mut transaction)?;
+            let result = edit(&mut transaction, data)?;
             let plan = transaction.seal(false)?;
             Ok((result, plan.into_parts(root)?))
         })();
@@ -461,16 +556,47 @@ impl<D: BlockDevice> Volume<D> {
         self.record_corruption(result)
     }
 
+    fn lookup_catalog_with<T>(
+        &mut self,
+        reuse_readonly_cache: bool,
+        key: &[u8],
+        read: impl FnMut(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.readable()?;
+        let result = (|| {
+            let device = self.device.as_mut().ok_or(Error::Ejected)?;
+            let root = self
+                .root
+                .as_ref()
+                .ok_or(Error::InvalidInput("volume is not published"))?;
+            if let Some(batch) = self.batch.as_mut() {
+                return batch.read(device, root, &mut self.cache, |forest, catalog| {
+                    forest.lookup_with(&catalog, TreeKind::Catalog, key, read)
+                });
+            }
+            let mut local;
+            let cache = if device.mode() == MountMode::ReadWrite
+                || self.inspection_metadata_cache
+                || (reuse_readonly_cache && self.readonly_metadata_cache)
+            {
+                &mut self.cache
+            } else {
+                local = crate::tree::Cache::default();
+                &mut local
+            };
+            let mut forest = Forest::cached(device, root, Some(cache))?;
+            forest.lookup_root_with(root.catalog, TreeKind::Catalog, key, read)
+        })();
+        self.record_corruption(result)
+    }
+
     /// Resolve a child's object ID by parent and name.
     pub fn lookup(&mut self, parent: ObjectId, name: &Name) -> Result<ObjectId> {
         let key = dirent_key(parent.0, &name.folded);
-        self.read_catalog(|forest, catalog| {
-            forest
-                .lookup_with(&catalog, TreeKind::Catalog, &key, |value| {
-                    DirentValue::decode(value).map(|dirent| ObjectId(dirent.target))
-                })?
-                .ok_or(Error::NotFound)
-        })
+        self.lookup_catalog_with(true, &key, |value| {
+            DirentValue::decode(value).map(|dirent| ObjectId(dirent.target))
+        })?
+        .ok_or(Error::NotFound)
     }
 
     /// Resolve a child and return its stored spelling and type with its ID.
@@ -480,22 +606,19 @@ impl<D: BlockDevice> Volume<D> {
     /// `FileNameInformation`, return the stored spelling.
     pub fn lookup_entry(&mut self, parent: ObjectId, name: &Name) -> Result<DirectoryEntry> {
         let key = dirent_key(parent.0, &name.folded);
-        self.read_catalog(|forest, catalog| {
-            forest
-                .lookup_with(&catalog, TreeKind::Catalog, &key, |value| -> Result<_> {
-                    let dirent = DirentValue::decode(value)?;
-                    validate_disk_name(dirent.stored_name, &key[9..])?;
-                    Ok(DirectoryEntry {
-                        name: Name {
-                            stored: dirent.stored_name.to_vec(),
-                            folded: name.folded.clone(),
-                        },
-                        object: ObjectId(dirent.target),
-                        kind: dirent.kind,
-                    })
-                })?
-                .ok_or(Error::NotFound)
-        })
+        self.lookup_catalog_with(true, &key, |value| -> Result<_> {
+            let dirent = DirentValue::decode(value)?;
+            validate_disk_name(dirent.stored_name, &key[9..])?;
+            Ok(DirectoryEntry {
+                name: Name {
+                    stored: dirent.stored_name.to_vec(),
+                    folded: name.folded.clone(),
+                },
+                object: ObjectId(dirent.target),
+                kind: dirent.kind,
+            })
+        })?
+        .ok_or(Error::NotFound)
     }
 
     /// Read an object's type, size, and stored timestamps.
@@ -509,45 +632,42 @@ impl<D: BlockDevice> Volume<D> {
 
     fn attributes_with_cache(&mut self, object: ObjectId, reuse: bool) -> Result<Attributes> {
         let key = inode_key(object.0);
-        let read = |forest: &mut Forest<'_, D>, catalog| {
-            forest
-                .lookup_with(&catalog, TreeKind::Catalog, &key, |value| -> Result<_> {
-                    let inode = Inode::decode(value)?;
-                    Ok(Attributes {
-                        kind: inode.kind,
-                        size: inode.size,
-                        allocated_bytes: inode
-                            .allocated_blocks
-                            .checked_mul(4096)
-                            .ok_or(Error::Corrupt("allocated bytes overflow"))?,
-                        parent: ObjectId(inode.parent),
-                        links: if inode.orphan {
-                            0
-                        } else {
-                            inode.extra_links + 1
-                        },
-                        creation: inode.creation,
-                        modification: inode.modification,
-                        metadata_change: inode.metadata_change,
-                        orphan: inode.orphan,
-                        directory_link: inode.directory_link,
-                        mode: Mode::decode(inode.kind, inode.mode),
-                        hidden: inode.hidden(),
-                    })
-                })?
-                .ok_or(Error::NotFound)
-        };
-        if reuse {
-            self.read_catalog(read)
-        } else {
-            self.read_catalog_fresh(read)
-        }
+        self.lookup_catalog_with(reuse, &key, |value| -> Result<_> {
+            let inode = Inode::decode(value)?;
+            Ok(Attributes {
+                kind: inode.kind,
+                size: inode.size,
+                allocated_bytes: inode
+                    .allocated_blocks
+                    .checked_mul(4096)
+                    .ok_or(Error::Corrupt("allocated bytes overflow"))?,
+                parent: ObjectId(inode.parent),
+                links: if inode.orphan {
+                    0
+                } else {
+                    inode.extra_links + 1
+                },
+                creation: inode.creation,
+                modification: inode.modification,
+                metadata_change: inode.metadata_change,
+                orphan: inode.orphan,
+                directory_link: inode.directory_link,
+                mode: Mode::decode(inode.kind, inode.mode),
+                hidden: inode.hidden(),
+            })
+        })?
+        .ok_or(Error::NotFound)
     }
 
     /// Read attributes for a handle's object.
     pub fn handle_attributes(&mut self, handle: &Handle) -> Result<Attributes> {
         let object = self.handles.validate(handle)?;
         self.attributes(object)
+    }
+
+    /// Return the object ID a live handle refers to.
+    pub fn handle_object(&self, handle: &Handle) -> Result<ObjectId> {
+        self.handles.validate(handle)
     }
 
     /// Create a new empty directory under `parent` with default attributes.
@@ -813,10 +933,15 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::DirectoryChanged);
         }
         let start = match cursor {
-            Some(cursor) => [cursor.key.as_slice(), &[0]].concat(),
+            Some(cursor) => {
+                let mut key = Vec::with_capacity(cursor.key.len() + 1);
+                key.extend_from_slice(&cursor.key);
+                key.push(0);
+                SmallBytes::Heap(key)
+            }
             None => dirent_key(object.0, &[]),
         };
-        self.directory_page(object, start, true)
+        self.directory_page(object, &start, true)
     }
 
     pub(super) fn read_directory_fresh(
@@ -833,10 +958,15 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::DirectoryChanged);
         }
         let start = match cursor {
-            Some(cursor) => [cursor.key.as_slice(), &[0]].concat(),
+            Some(cursor) => {
+                let mut key = Vec::with_capacity(cursor.key.len() + 1);
+                key.extend_from_slice(&cursor.key);
+                key.push(0);
+                SmallBytes::Heap(key)
+            }
             None => dirent_key(object.0, &[]),
         };
-        self.directory_page(object, start, false)
+        self.directory_page(object, &start, false)
     }
 
     /// Read one bounded page of entries whose comparison keys follow `after`.
@@ -851,16 +981,15 @@ impl<D: BlockDevice> Volume<D> {
         after: &Name,
     ) -> Result<DirectoryPage> {
         let object = self.handles.validate(directory)?;
-        let mut start = dirent_key(object.0, &after.folded);
-        start.push(0);
-        self.directory_page(object, start, true)
+        let start = dirent_key_after(object.0, &after.folded);
+        self.directory_page(object, &start, true)
     }
 
     /// Scan dirents of `object` from the inclusive catalog key `start`.
     fn directory_page(
         &mut self,
         object: ObjectId,
-        start: Vec<u8>,
+        start: &[u8],
         reuse: bool,
     ) -> Result<DirectoryPage> {
         let mount = self.mount;
@@ -875,48 +1004,50 @@ impl<D: BlockDevice> Volume<D> {
                 return Err(Error::WrongType);
             }
             // Entries end where the directory's next record kind begins.
-            let mut end = object.0.to_be_bytes().to_vec();
-            end.push(3);
-            let mut matched =
-                forest.scan_before(&catalog, TreeKind::Catalog, &start, Some(&end), 64)?;
-            if let Some(end) = matched
-                .iter()
-                .position(|(key, _)| !dirent_prefix_match(object.0, key))
-            {
-                matched.truncate(end);
-            }
-            // Keep one lookahead record so a full page needs no second tree walk.
-            let needs_cursor = matched.len() == 64;
-            if needs_cursor {
-                matched.pop();
-            }
-            let cursor = match matched.last() {
-                Some((key, _)) if needs_cursor => Some(DirectoryCursor {
-                    mount,
-                    directory: object,
-                    epoch,
-                    key: key.clone(),
-                }),
-                _ => None,
-            };
-            let mut entries = Vec::with_capacity(matched.len());
-            for (mut key, mut value) in matched {
-                let dirent = DirentValue::decode(&value)?;
-                validate_disk_name(dirent.stored_name, &key[9..])?;
-                let (target, kind) = (dirent.target, dirent.kind);
-                // The scan's copies become the entry's name: drop the record
-                // headers in place instead of copying both tails again.
-                value.drain(..12);
-                key.drain(..9);
-                entries.push(DirectoryEntry {
-                    name: Name {
-                        stored: value,
-                        folded: key,
-                    },
-                    object: ObjectId(target),
-                    kind,
-                });
-            }
+            let mut end = [0u8; 9];
+            end[..8].copy_from_slice(&object.0.to_be_bytes());
+            end[8] = 3;
+            let mut entries = Vec::with_capacity(63);
+            let mut needs_cursor = false;
+            let mut last_key = Vec::new();
+            forest.scan_before_with(
+                &catalog,
+                TreeKind::Catalog,
+                start,
+                Some(&end),
+                64,
+                |key, value| {
+                    if !dirent_prefix_match(object.0, key) {
+                        return Ok(false);
+                    }
+                    // The 64th record is only lookahead so a full page needs no second walk.
+                    if entries.len() == 63 {
+                        needs_cursor = true;
+                        return Ok(false);
+                    }
+                    let dirent = DirentValue::decode(value)?;
+                    validate_disk_name(dirent.stored_name, &key[9..])?;
+                    if entries.len() == 62 {
+                        last_key.clear();
+                        last_key.extend_from_slice(key);
+                    }
+                    entries.push(DirectoryEntry {
+                        name: Name {
+                            stored: dirent.stored_name.to_vec(),
+                            folded: key[9..].to_vec(),
+                        },
+                        object: ObjectId(dirent.target),
+                        kind: dirent.kind,
+                    });
+                    Ok(true)
+                },
+            )?;
+            let cursor = needs_cursor.then_some(DirectoryCursor {
+                mount,
+                directory: object,
+                epoch,
+                key: last_key,
+            });
             Ok(DirectoryPage { entries, cursor })
         };
         if reuse {

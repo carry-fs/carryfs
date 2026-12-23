@@ -195,7 +195,7 @@ fn orphan_names_skip_retained_collisions_and_reuse_discarded_entries() {
     edit_catalog(&mut image, |records| {
         records.retain(|(key, value)| !(key[8] == 2 && u64_le(&value[..8]).unwrap() == id));
         for (key, value) in records {
-            if key == &discarded {
+            if key.as_slice() == &*discarded {
                 value[..8].copy_from_slice(&999_999u64.to_le_bytes());
             }
         }
@@ -536,19 +536,20 @@ fn recovery_overlay_can_exceed_the_physical_metadata_workspace() {
     file.size = 5000 * UNIT_BYTES as u64;
     file.allocated_blocks = 5000 * 16;
     let mut records = BTreeMap::from([
-        (inode_key(1).to_vec(), directory.encode()),
-        (inode_key(2).to_vec(), file.encode()),
+        (inode_key(1).to_vec(), directory.encode().to_vec()),
+        (inode_key(2).to_vec(), file.encode().to_vec()),
     ]);
     let name = Name::parse("scattered").unwrap();
     records.insert(
-        dirent_key(1, &name.folded),
+        dirent_key(1, &name.folded).to_vec(),
         DirentValue {
             target: 2,
             kind: ObjectKind::File,
             stored_name: name.stored(),
         }
         .encode()
-        .unwrap(),
+        .unwrap()
+        .to_vec(),
     );
     let mut groups = BTreeMap::<u64, [u8; CHECKSUM_GROUP_BYTES]>::new();
     let zeros = vec![0; UNIT_BYTES];

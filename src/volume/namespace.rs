@@ -539,17 +539,18 @@ impl<D: BlockDevice> Volume<D> {
             }
             // Inspection opts into fresh reads; mounted read-only calls may
             // retain the same bounded, checksummed nodes as writable calls.
-            let mut local;
+            // Passing `None` on fresh reads lets `Forest` descend only the
+            // target child instead of loading every sibling summary into a
+            // short-lived local cache.
             let cache = if device.mode() == MountMode::ReadWrite
                 || self.inspection_metadata_cache
                 || (reuse_readonly_cache && self.readonly_metadata_cache)
             {
-                &mut self.cache
+                Some(&mut self.cache)
             } else {
-                local = crate::tree::Cache::default();
-                &mut local
+                None
             };
-            let mut forest = Forest::cached(device, root, Some(cache))?;
+            let mut forest = Forest::cached(device, root, cache)?;
             let catalog = forest.root(root.catalog, TreeKind::Catalog)?;
             read(&mut forest, catalog)
         })();
@@ -574,17 +575,15 @@ impl<D: BlockDevice> Volume<D> {
                     forest.lookup_with(&catalog, TreeKind::Catalog, key, read)
                 });
             }
-            let mut local;
             let cache = if device.mode() == MountMode::ReadWrite
                 || self.inspection_metadata_cache
                 || (reuse_readonly_cache && self.readonly_metadata_cache)
             {
-                &mut self.cache
+                Some(&mut self.cache)
             } else {
-                local = crate::tree::Cache::default();
-                &mut local
+                None
             };
-            let mut forest = Forest::cached(device, root, Some(cache))?;
+            let mut forest = Forest::cached(device, root, cache)?;
             forest.lookup_root_with(root.catalog, TreeKind::Catalog, key, read)
         })();
         self.record_corruption(result)
@@ -630,33 +629,98 @@ impl<D: BlockDevice> Volume<D> {
         self.attributes_with_cache(object, false)
     }
 
+    fn decode_attributes(value: &[u8]) -> Result<Attributes> {
+        let inode = Inode::decode(value)?;
+        Ok(Attributes {
+            kind: inode.kind,
+            size: inode.size,
+            allocated_bytes: inode
+                .allocated_blocks
+                .checked_mul(4096)
+                .ok_or(Error::Corrupt("allocated bytes overflow"))?,
+            parent: ObjectId(inode.parent),
+            links: if inode.orphan {
+                0
+            } else {
+                inode.extra_links + 1
+            },
+            creation: inode.creation,
+            modification: inode.modification,
+            metadata_change: inode.metadata_change,
+            orphan: inode.orphan,
+            directory_link: inode.directory_link,
+            mode: Mode::decode(inode.kind, inode.mode),
+            hidden: inode.hidden(),
+        })
+    }
+
     fn attributes_with_cache(&mut self, object: ObjectId, reuse: bool) -> Result<Attributes> {
         let key = inode_key(object.0);
-        self.lookup_catalog_with(reuse, &key, |value| -> Result<_> {
-            let inode = Inode::decode(value)?;
-            Ok(Attributes {
-                kind: inode.kind,
-                size: inode.size,
-                allocated_bytes: inode
-                    .allocated_blocks
-                    .checked_mul(4096)
-                    .ok_or(Error::Corrupt("allocated bytes overflow"))?,
-                parent: ObjectId(inode.parent),
-                links: if inode.orphan {
-                    0
-                } else {
-                    inode.extra_links + 1
-                },
-                creation: inode.creation,
-                modification: inode.modification,
-                metadata_change: inode.metadata_change,
-                orphan: inode.orphan,
-                directory_link: inode.directory_link,
-                mode: Mode::decode(inode.kind, inode.mode),
-                hidden: inode.hidden(),
-            })
-        })?
-        .ok_or(Error::NotFound)
+        self.lookup_catalog_with(reuse, &key, Self::decode_attributes)?
+            .ok_or(Error::NotFound)
+    }
+
+    /// Read attributes for a batch of objects in a single catalog session.
+    ///
+    /// Lookups are ordered by `ObjectId` so neighboring inodes reuse the
+    /// B+tree finger cache on the same leaf page, and results are returned in
+    /// the caller's original order (`None` for any missing object).
+    pub fn attributes_batch(&mut self, objects: &[ObjectId]) -> Result<Vec<Option<Attributes>>> {
+        self.readable()?;
+        if objects.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut order: Vec<(u64, usize)> = objects
+            .iter()
+            .enumerate()
+            .map(|(index, object)| (object.0, index))
+            .collect();
+        if order.len() > 4 {
+            order.sort_unstable_by_key(|&(id, _)| id);
+        }
+        let result = (|| {
+            let device = self.device.as_mut().ok_or(Error::Ejected)?;
+            let root = self
+                .root
+                .as_ref()
+                .ok_or(Error::InvalidInput("volume is not published"))?;
+            let mut out = vec![None; objects.len()];
+            if let Some(batch) = self.batch.as_mut() {
+                batch.read(device, root, &mut self.cache, |forest, catalog| {
+                    for &(id, slot) in &order {
+                        let key = inode_key(id);
+                        out[slot] = forest.lookup_with(
+                            &catalog,
+                            TreeKind::Catalog,
+                            &key,
+                            Self::decode_attributes,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                return Ok(out);
+            }
+            let cache = if device.mode() == MountMode::ReadWrite
+                || self.inspection_metadata_cache
+                || self.readonly_metadata_cache
+            {
+                Some(&mut self.cache)
+            } else {
+                None
+            };
+            let mut forest = Forest::cached(device, root, cache)?;
+            for &(id, slot) in &order {
+                let key = inode_key(id);
+                out[slot] = forest.lookup_root_with(
+                    root.catalog,
+                    TreeKind::Catalog,
+                    &key,
+                    Self::decode_attributes,
+                )?;
+            }
+            Ok(out)
+        })();
+        self.record_corruption(result)
     }
 
     /// Read attributes for a handle's object.
@@ -714,20 +778,13 @@ impl<D: BlockDevice> Volume<D> {
 
     fn read_symlink_with_cache(&mut self, object: ObjectId, reuse: bool) -> Result<Vec<u8>> {
         let key = inode_key(object.0);
-        let read = |forest: &mut Forest<'_, D>, catalog| {
-            let inode = forest
-                .lookup_with(&catalog, TreeKind::Catalog, &key, Inode::decode)?
-                .ok_or(Error::NotFound)?;
-            if inode.kind != ObjectKind::Symlink {
-                return Err(Error::WrongType);
-            }
-            Ok(inode.target)
-        };
-        if reuse {
-            self.read_catalog(read)
-        } else {
-            self.read_catalog_fresh(read)
+        let inode = self
+            .lookup_catalog_with(reuse, &key, Inode::decode)?
+            .ok_or(Error::NotFound)?;
+        if inode.kind != ObjectKind::Symlink {
+            return Err(Error::WrongType);
         }
+        Ok(inode.target)
     }
 
     /// Turn the empty regular file or empty directory `name` under `parent`

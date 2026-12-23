@@ -146,3 +146,43 @@ fn mode_zero_is_stored_and_distinct_from_the_default() {
     let object = volume.lookup(ROOT, &name("locked")).unwrap();
     assert_eq!(volume.attributes(object).unwrap().mode.bits(), 0);
 }
+
+#[test]
+fn attributes_batch_matches_single_lookups_in_caller_order() {
+    let mut volume = opened();
+    volume.set_deferred_checkpoints(true).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        let handle = volume
+            .create_file_with(ROOT, name(&format!("f{i}")), new(0o600 + i, i % 2 == 1))
+            .unwrap();
+        let object = volume.handle_object(&handle).unwrap();
+        volume
+            .write(&handle, 0, &vec![b'a'; (i as usize + 1) * 10])
+            .unwrap();
+        volume.close_handle(handle).unwrap();
+        ids.push(object);
+    }
+    let missing = ObjectId::new(99_999).unwrap();
+    let query = vec![
+        ids[7], missing, ids[0], ids[4], ids[2], ids[7], ROOT, ids[5], ids[1], ids[3], ids[6],
+    ];
+    assert!(volume.attributes_batch(&[]).unwrap().is_empty());
+
+    // Inside an open deferred-checkpoint batch.
+    let batched = volume.attributes_batch(&query).unwrap();
+    for (&id, got) in query.iter().zip(batched) {
+        let expected = volume.attributes(id).ok();
+        assert_eq!(got, expected);
+    }
+
+    // After sync, on a fresh reopened volume (uncached and cached paths).
+    volume.sync().unwrap();
+    let mut volume = reopened(&volume);
+    let batched = volume.attributes_batch(&query).unwrap();
+    for (&id, got) in query.iter().zip(batched) {
+        let expected = volume.attributes(id).ok();
+        assert_eq!(got, expected);
+    }
+    checked(&volume);
+}

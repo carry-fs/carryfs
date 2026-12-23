@@ -9,7 +9,7 @@ use crate::format::{
     BLOCK_BYTES, EXTENT_UNWRITTEN, Page, Root, TreeKind, TreeRef, all_zero, checksum_slot,
     extra_links, link_hash,
 };
-use crate::tree::{PageHasher, tree_ref, u64_be, u64_le};
+use crate::tree::{PageHasher, fast_cmp, tree_ref, u64_be, u64_le};
 use crate::{BlockDevice, Error, Result};
 use carryfs_ondisk::format::decode_page as decode_page_view;
 
@@ -115,29 +115,6 @@ struct Position {
     kind: TreeKind,
     parent_generation: u64,
     level: Option<u8>,
-}
-
-#[inline(always)]
-fn fast_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    if a.len() >= 8 && b.len() >= 8 {
-        let aw = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
-        let bw = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        if aw != bw {
-            return aw.cmp(&bw);
-        }
-        let a = &a[8..];
-        let b = &b[8..];
-        if a.len() >= 8 && b.len() >= 8 {
-            let aw2 = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
-            let bw2 = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            if aw2 != bw2 {
-                return aw2.cmp(&bw2);
-            }
-            return a[8..].cmp(&b[8..]);
-        }
-        return a.cmp(b);
-    }
-    a.cmp(b)
 }
 
 /// Compact decoded page cached for point lookups: holds the raw 4 KiB page and

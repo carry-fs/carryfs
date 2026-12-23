@@ -843,19 +843,6 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         self.forest.write_data(block, page)
     }
 
-    /// Queue a contiguous run of whole 4 KiB pages allocated by this transaction.
-    #[allow(dead_code)]
-    pub(crate) fn write_data_run(&mut self, start_block: u64, bytes: Vec<u8>) -> Result<()> {
-        if bytes.is_empty() || !bytes.len().is_multiple_of(crate::format::BLOCK_BYTES) {
-            return Err(Error::InvalidInput("data run is not whole pages"));
-        }
-        let count = (bytes.len() / crate::format::BLOCK_BYTES) as u64;
-        if !self.allocated.contains_range(start_block, count) {
-            return Err(Error::InvalidInput("data write outside this allocation"));
-        }
-        self.forest.write_data_run(start_block, bytes)
-    }
-
     /// Queue a borrowed contiguous run of whole 4 KiB pages allocated by this transaction.
     pub(crate) fn write_data_slice(&mut self, start_block: u64, bytes: &'a [u8]) -> Result<()> {
         if bytes.is_empty() || !bytes.len().is_multiple_of(crate::format::BLOCK_BYTES) {

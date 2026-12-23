@@ -253,6 +253,43 @@ impl Leaf {
         Ok(())
     }
 
+    /// Replace record `index`'s value, optionally saving the previous value
+    /// when overwritten in place so `Forest::rewind` can restore it.
+    fn replace_value_undoable(
+        &mut self,
+        index: usize,
+        value: &[u8],
+        save: bool,
+    ) -> Result<(Span, SavedValue, usize, usize)> {
+        let old = self.spans[index];
+        let old_bytes_len = self.bytes.len();
+        let old_dead = self.dead;
+        let start = old.start as usize;
+        if value.len() == usize::from(old.value) {
+            let at = start + usize::from(old.key);
+            let saved = if save {
+                SavedValue::from_slice(&self.bytes[at..at + value.len()])
+            } else {
+                SavedValue::Appended
+            };
+            self.bytes[at..at + value.len()].copy_from_slice(value);
+            return Ok((old, saved, old_bytes_len, old_dead));
+        }
+        let new_start = u32::try_from(self.bytes.len()).map_err(|_| Error::LimitExceeded)?;
+        let new_value =
+            u16::try_from(value.len()).map_err(|_| Error::InvalidInput("oversized record"))?;
+        self.bytes
+            .extend_from_within(start..start + usize::from(old.key));
+        self.bytes.extend_from_slice(value);
+        self.spans[index] = Span {
+            start: new_start,
+            key: old.key,
+            value: new_value,
+        };
+        self.dead += usize::from(old.key) + usize::from(old.value);
+        Ok((old, SavedValue::Appended, old_bytes_len, old_dead))
+    }
+
     fn remove(&mut self, index: usize) {
         self.remove_range(index..index + 1);
     }
@@ -755,6 +792,12 @@ impl Branch {
         }
     }
 
+    /// Restore a child replaced in-place by `BranchSet` undo.
+    fn undo_set(&mut self, index: usize, old_child: Edge, old_minimums_clean: bool) {
+        self.set(index, old_child, false);
+        self.minimums_clean = old_minimums_clean;
+    }
+
     /// Renumber the children's links. Only a draft's own children link to
     /// drafts, so a base shared with a published node stays as it is.
     fn relink(&mut self, relink: impl Fn(&mut Link)) {
@@ -833,6 +876,74 @@ impl DataBytes<'_> {
     }
 }
 
+/// Saved value bytes for undoing an in-place same-length overwrite in a leaf.
+/// Inline up to 128 bytes so regular/directory inode updates never heap-allocate.
+enum SavedValue {
+    /// Replacement appended new bytes; old bytes remain intact at `old_span`.
+    Appended,
+    Inline {
+        len: u8,
+        bytes: [u8; 128],
+    },
+    Heap(Vec<u8>),
+}
+
+impl SavedValue {
+    fn from_slice(slice: &[u8]) -> Self {
+        if slice.len() <= 128 {
+            let mut bytes = [0u8; 128];
+            bytes[..slice.len()].copy_from_slice(slice);
+            Self::Inline {
+                len: slice.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(slice.to_vec())
+        }
+    }
+}
+
+/// One reversible mutation to a pre-mark draft node (`id < owned`), replayed
+/// in reverse order by `Forest::rewind`.
+enum NodeUndo {
+    LeafInsert {
+        id: usize,
+        index: usize,
+        old_bytes_len: usize,
+        old_minimum: Option<Key>,
+        old_data_blocks: u64,
+    },
+    LeafReplace {
+        id: usize,
+        index: usize,
+        old_span: Span,
+        old_value: SavedValue,
+        old_bytes_len: usize,
+        old_dead: usize,
+        old_data_blocks: u64,
+    },
+    LeafRemove {
+        id: usize,
+        index: usize,
+        removed: Vec<Span>,
+        old_dead: usize,
+        old_minimum: Option<Key>,
+        old_data_blocks: u64,
+    },
+    BranchSet {
+        id: usize,
+        child_index: usize,
+        old_child: Edge,
+        old_minimums_clean: bool,
+        old_edge_minimum: Option<Key>,
+        old_edge_data_blocks: u64,
+    },
+    RestoreNode {
+        id: usize,
+        node: Node,
+    },
+}
+
 pub(crate) struct Forest<'a, D> {
     pub device: &'a mut D,
     pub base: &'a Root,
@@ -860,6 +971,27 @@ pub(crate) struct Forest<'a, D> {
     /// Drafts from this index on were made since the last mark, so no rewind
     /// restores them and an edit may move them out instead of copying them.
     owned: usize,
+    /// When enabled (for transactional batches with single live roots), edits
+    /// mutate existing draft nodes in place and record reversible undo entries
+    /// for `id < owned` instead of cloning whole leaves and branches on every op.
+    in_place: bool,
+    undo_log: Vec<NodeUndo>,
+    /// Incremented whenever any structural change occurs (new draft allocated,
+    /// compact, rewind, take) so `draft_fingers` stay valid only while tree
+    /// topology is unchanged.
+    structure_epoch: u64,
+    /// 4-slot leaf finger cache for draft trees (e.g. parent inode leaf,
+    /// dirent leaf, newest child/extent leaf).
+    draft_fingers: [Option<DraftFinger>; 4],
+}
+
+#[derive(Clone, Copy)]
+struct DraftFinger {
+    root_id: usize,
+    kind: TreeKind,
+    leaf_id: usize,
+    epoch: u64,
+    rightmost: bool,
 }
 
 /// A forest's own state between the operations of a batch: everything except
@@ -874,6 +1006,10 @@ pub(crate) struct Drafts {
     drafts: usize,
     sent: usize,
     compacted: usize,
+    in_place: bool,
+    undo_log: Vec<NodeUndo>,
+    structure_epoch: u64,
+    draft_fingers: [Option<DraftFinger>; 4],
 }
 
 impl Drafts {
@@ -894,6 +1030,19 @@ pub(crate) struct Mark {
     drafts: usize,
     data_runs: usize,
     held_data_pages: usize,
+    undo_log: usize,
+}
+
+/// Result of mutating one subtree node without heap-allocating for the
+/// overwhelming unchanged or single-edge case.
+enum Edges {
+    /// Draft node was mutated in place and its `(link, minimum, level, data_blocks)`
+    /// edge did not change, so ancestor branches need no update.
+    Unchanged,
+    /// Node was replaced (or mutated in place with updated edge) by one edge.
+    One(Edge),
+    /// Node split into multiple edges (or emptied).
+    Many(Vec<Edge>),
 }
 
 /// What a removal descent did to the node it visited.
@@ -902,8 +1051,26 @@ enum Removal {
     Absent,
     /// The key is the leaf's only record; removing it would drop nodes.
     EmptiesLeaf,
-    /// Copies that take the node's place in its parent.
-    Replaced(Vec<Edge>),
+    /// Replacement edges that take the node's place in its parent.
+    Replaced(Edges),
+}
+
+/// Internal result of a single-leaf conditional range removal descent.
+enum RunStep {
+    Fallback,
+    Rejected,
+    EmptiesLeaf,
+    Replaced(Edges),
+}
+
+/// Public result of `Forest::remove_run_if`.
+pub(crate) enum RunOutcome {
+    /// Every record in `[low, high)` sat in one leaf, was accepted, and was removed.
+    Removed(Edge),
+    /// Every record in `[low, high)` sat in one leaf and `accept` rejected it; nothing changed.
+    Rejected,
+    /// Range was empty, spanned leaves, or could not drop its leaf in place; nothing changed.
+    Fallback,
 }
 
 impl<'a, D: BlockDevice> Forest<'a, D> {
@@ -928,7 +1095,54 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             sent: 0,
             compacted: 0,
             owned: 0,
+            in_place: false,
+            undo_log: Vec::new(),
+            structure_epoch: 0,
+            draft_fingers: [None; 4],
         })
+    }
+
+    #[inline]
+    fn invalidate_draft_fingers(&mut self) {
+        self.structure_epoch = self.structure_epoch.wrapping_add(1);
+        self.draft_fingers = [None; 4];
+    }
+
+    #[inline]
+    fn remember_draft_finger(
+        &mut self,
+        root_id: usize,
+        kind: TreeKind,
+        leaf_id: usize,
+        rightmost: bool,
+    ) {
+        let entry = DraftFinger {
+            root_id,
+            kind,
+            leaf_id,
+            epoch: self.structure_epoch,
+            rightmost,
+        };
+        // Update in place if this leaf is already tracked, else shift into slot 0.
+        for slot in &mut self.draft_fingers {
+            if let Some(existing) = slot
+                && existing.root_id == root_id
+                && existing.kind == kind
+                && existing.leaf_id == leaf_id
+                && existing.epoch == entry.epoch
+            {
+                existing.rightmost = rightmost;
+                return;
+            }
+        }
+        self.draft_fingers.rotate_right(1);
+        self.draft_fingers[0] = Some(entry);
+    }
+
+    /// Enable undo-logged in-place mutation of existing draft nodes for
+    /// single-owner transactional batches.
+    pub fn enable_in_place_undo(&mut self) {
+        self.in_place = true;
     }
 
     /// Continue a suspended forest against the same base root.
@@ -958,11 +1172,16 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             held_data_pages: 0,
             sent: drafts.sent,
             compacted: drafts.compacted,
+            in_place: drafts.in_place,
+            undo_log: drafts.undo_log,
+            structure_epoch: drafts.structure_epoch,
+            draft_fingers: drafts.draft_fingers,
         })
     }
 
     /// Release the borrows and keep the rest for the next operation.
-    pub fn suspend(self) -> Drafts {
+    pub fn suspend(mut self) -> Drafts {
+        self.undo_log.clear();
         Drafts {
             generation: self.generation,
             nodes: self.nodes,
@@ -971,6 +1190,10 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             drafts: self.drafts,
             sent: self.sent,
             compacted: self.compacted,
+            in_place: self.in_place,
+            undo_log: self.undo_log,
+            structure_epoch: self.structure_epoch,
+            draft_fingers: self.draft_fingers,
         }
     }
 
@@ -1044,6 +1267,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         self.drafts = self.nodes.len();
         self.compacted = self.nodes.len();
         self.owned = self.nodes.len();
+        self.invalidate_draft_fingers();
     }
 
     pub fn mark(&mut self) -> Mark {
@@ -1055,12 +1279,102 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             drafts: self.drafts,
             data_runs: self.data_runs.len(),
             held_data_pages: self.held_data_pages,
+            undo_log: self.undo_log.len(),
         }
     }
 
-    /// Undo everything since `mark`. Nothing reachable from the transaction's
-    /// roots at `mark` is touched, because edits only ever append drafts.
+    /// Undo everything since `mark`. Replays reversible in-place edits on
+    /// pre-mark drafts in reverse order, then truncates newly appended drafts.
     pub fn rewind(&mut self, mark: Mark) {
+        for entry in self.undo_log.drain(mark.undo_log..).rev() {
+            match entry {
+                NodeUndo::LeafInsert {
+                    id,
+                    index,
+                    old_bytes_len,
+                    old_minimum,
+                    old_data_blocks,
+                } => {
+                    let node = &mut self.nodes[id];
+                    if let Entries::Leaf(records) = &mut node.entries {
+                        records.spans.remove(index);
+                        records.bytes.truncate(old_bytes_len);
+                    }
+                    if let Some(min) = old_minimum {
+                        node.edge.minimum = min;
+                    }
+                    node.edge.data_blocks = old_data_blocks;
+                }
+                NodeUndo::LeafReplace {
+                    id,
+                    index,
+                    old_span,
+                    old_value,
+                    old_bytes_len,
+                    old_dead,
+                    old_data_blocks,
+                } => {
+                    let node = &mut self.nodes[id];
+                    if let Entries::Leaf(records) = &mut node.entries {
+                        match old_value {
+                            SavedValue::Appended => {
+                                records.bytes.truncate(old_bytes_len);
+                            }
+                            SavedValue::Inline { len, bytes } => {
+                                let at = old_span.start as usize + usize::from(old_span.key);
+                                records.bytes[at..at + usize::from(len)]
+                                    .copy_from_slice(&bytes[..usize::from(len)]);
+                            }
+                            SavedValue::Heap(bytes) => {
+                                let at = old_span.start as usize + usize::from(old_span.key);
+                                records.bytes[at..at + bytes.len()].copy_from_slice(&bytes);
+                            }
+                        }
+                        records.spans[index] = old_span;
+                        records.dead = old_dead;
+                    }
+                    node.edge.data_blocks = old_data_blocks;
+                }
+                NodeUndo::LeafRemove {
+                    id,
+                    index,
+                    removed,
+                    old_dead,
+                    old_minimum,
+                    old_data_blocks,
+                } => {
+                    let node = &mut self.nodes[id];
+                    if let Entries::Leaf(records) = &mut node.entries {
+                        records.spans.splice(index..index, removed);
+                        records.dead = old_dead;
+                    }
+                    if let Some(min) = old_minimum {
+                        node.edge.minimum = min;
+                    }
+                    node.edge.data_blocks = old_data_blocks;
+                }
+                NodeUndo::BranchSet {
+                    id,
+                    child_index,
+                    old_child,
+                    old_minimums_clean,
+                    old_edge_minimum,
+                    old_edge_data_blocks,
+                } => {
+                    let node = &mut self.nodes[id];
+                    if let Entries::Branch(children) = &mut node.entries {
+                        children.undo_set(child_index, old_child, old_minimums_clean);
+                    }
+                    if let Some(min) = old_edge_minimum {
+                        node.edge.minimum = min;
+                    }
+                    node.edge.data_blocks = old_edge_data_blocks;
+                }
+                NodeUndo::RestoreNode { id, node } => {
+                    self.nodes[id] = node;
+                }
+            }
+        }
         self.nodes.truncate(mark.nodes);
         for block in self.retired_log.drain(mark.retired..) {
             self.retired.remove(&block);
@@ -1069,6 +1383,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         self.drafts = mark.drafts;
         self.data_runs.truncate(mark.data_runs);
         self.held_data_pages = mark.held_data_pages;
+        self.invalidate_draft_fingers();
     }
 
     /// Page loads counted against this transaction. A read-only operation on
@@ -1409,7 +1724,9 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             entries: Entries::Branch(Branch::default()),
             edge: node.edge.clone(),
         };
-        Ok(std::mem::replace(node, taken))
+        let moved = std::mem::replace(node, taken);
+        self.invalidate_draft_fingers();
+        Ok(moved)
     }
 
     /// Put an unmodified node back into its owned draft slot after `take`,
@@ -1586,6 +1903,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             entries,
             edge: edge.clone(),
         });
+        self.invalidate_draft_fingers();
         Ok(edge)
     }
 
@@ -1660,12 +1978,82 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         key: &[u8],
         mut read: impl FnMut(&[u8]) -> Result<T>,
     ) -> Result<Option<T>> {
-        if let Link::Disk(root_ref) = root.link
-            && let Some(found) = self.lookup_at_finger_ref(root_ref, kind, key, &mut read)?
-        {
-            return found.transpose();
+        match root.link {
+            Link::Disk(root_ref) => {
+                if let Some(found) = self.lookup_at_finger_ref(root_ref, kind, key, &mut read)? {
+                    return found.transpose();
+                }
+            }
+            Link::Draft(root_id) => {
+                let epoch = self.structure_epoch;
+                for finger in self.draft_fingers.into_iter().flatten() {
+                    if finger.root_id != root_id || finger.kind != kind || finger.epoch != epoch {
+                        continue;
+                    }
+                    let Some(node) = self.nodes.get(finger.leaf_id) else {
+                        continue;
+                    };
+                    if node.kind != kind || node.taken() {
+                        continue;
+                    }
+                    if let Entries::Leaf(records) = &node.entries
+                        && let Some(last) = records.len().checked_sub(1)
+                        && fast_cmp(key, records.key(0)).is_ge()
+                        && (finger.rightmost || fast_cmp(key, records.key(last)).is_le())
+                    {
+                        let found = records
+                            .search(key)
+                            .ok()
+                            .map(|index| read(records.record(index).1));
+                        return found.transpose();
+                    }
+                }
+                // Zero-clone draft descent until we reach a draft leaf or a disk link.
+                let mut id = root_id;
+                let mut rightmost = true;
+                let disk_edge = loop {
+                    let node = self
+                        .nodes
+                        .get(id)
+                        .filter(|node| node.kind == kind && !node.taken())
+                        .ok_or(Error::InvalidInput("unknown draft tree node"))?;
+                    match &node.entries {
+                        Entries::Leaf(records) => {
+                            let found = records
+                                .search(key)
+                                .ok()
+                                .map(|index| read(records.record(index).1));
+                            self.remember_draft_finger(root_id, kind, id, rightmost);
+                            return found.transpose();
+                        }
+                        Entries::Branch(children) => {
+                            let index = children
+                                .partition_point_minimum(|minimum| fast_cmp(minimum, key).is_le());
+                            let Some(index) = index.checked_sub(1) else {
+                                return Ok(None);
+                            };
+                            rightmost &= index + 1 == children.len();
+                            match children[index].link {
+                                Link::Draft(next_id) => id = next_id,
+                                Link::Disk(_) => break children[index].clone(),
+                            }
+                        }
+                    }
+                };
+                return self.lookup_disk_loop(root.link, disk_edge, kind, key, read);
+            }
         }
-        let mut edge = root.clone();
+        self.lookup_disk_loop(root.link, root.clone(), kind, key, read)
+    }
+
+    fn lookup_disk_loop<T>(
+        &mut self,
+        root_link: Link,
+        mut edge: Edge,
+        kind: TreeKind,
+        key: &[u8],
+        mut read: impl FnMut(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
         loop {
             // A leaf answers with what it holds; a branch names the child to
             // read next, or has no child that could hold the key.
@@ -1690,7 +2078,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                 Err(None) => return Ok(None),
                 Err(Some(found)) => {
                     if let (Link::Disk(root), Link::Disk(leaf), Some(cache)) =
-                        (root.link, edge.link, self.cache.as_deref_mut())
+                        (root_link, edge.link, self.cache.as_deref_mut())
                     {
                         cache.finger = Some(Finger { root, kind, leaf });
                     }
@@ -2007,14 +2395,288 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         }
     }
 
-    // Copy the affected path. Fixed-width replacement preserves its topology.
+    /// Update draft branch `id` in place after replacing `children[index]` with
+    /// `replacements`, avoiding branch/root cloning and heap allocations when
+    /// the topology stays fixed.
+    fn replace_child_in_place(
+        &mut self,
+        id: usize,
+        kind: TreeKind,
+        index: usize,
+        replacements: Edges,
+    ) -> Result<Edges> {
+        let mut replacements = match replacements {
+            Edges::Unchanged => return Ok(Edges::Unchanged),
+            Edges::One(child) => {
+                let node = &mut self.nodes[id];
+                if let Entries::Branch(children) = &mut node.entries
+                    && children.len() >= 2
+                    && child.level + 1 == node.edge.level
+                    && !child.minimum.is_empty()
+                {
+                    let old = &children[index];
+                    let same_minimum = old.minimum.as_ref() == child.minimum.as_ref();
+                    if same_minimum
+                        && old.link == child.link
+                        && old.data_blocks == child.data_blocks
+                        && old.level == child.level
+                    {
+                        return Ok(Edges::Unchanged);
+                    }
+                    let old_data_blocks = old.data_blocks;
+                    let fits_and_ordered = if same_minimum {
+                        true
+                    } else {
+                        let grown = child.minimum.len().saturating_sub(old.minimum.len());
+                        let fits = grown == 0
+                            || children.iter().map(|c| 20 + c.minimum.len()).sum::<usize>() + grown
+                                <= PAYLOAD;
+                        fits && index.checked_sub(1).is_none_or(|previous| {
+                            fast_cmp(&children[previous].minimum, &child.minimum).is_lt()
+                        }) && children
+                            .get(index + 1)
+                            .is_none_or(|next| fast_cmp(&child.minimum, &next.minimum).is_lt())
+                    };
+                    if fits_and_ordered {
+                        let total = node
+                            .edge
+                            .data_blocks
+                            .checked_sub(old_data_blocks)
+                            .and_then(|total| total.checked_add(child.data_blocks))
+                            .filter(|total| *total <= self.base.blocks)
+                            .ok_or(Error::Corrupt("subtree total exceeds volume"))?;
+                        let min_changed = index == 0 && !same_minimum;
+                        let blocks_changed = total != node.edge.data_blocks;
+                        if id < self.owned {
+                            self.undo_log.push(NodeUndo::BranchSet {
+                                id,
+                                child_index: index,
+                                old_child: children[index].clone(),
+                                old_minimums_clean: children.minimums_clean,
+                                old_edge_minimum: min_changed.then(|| node.edge.minimum.clone()),
+                                old_edge_data_blocks: node.edge.data_blocks,
+                            });
+                        }
+                        if min_changed {
+                            node.edge.minimum = child.minimum.clone();
+                        }
+                        node.edge.data_blocks = total;
+                        children.set(index, child, same_minimum);
+                        return Ok(if min_changed || blocks_changed {
+                            Edges::One(node.edge.clone())
+                        } else {
+                            Edges::Unchanged
+                        });
+                    }
+                }
+                vec![child]
+            }
+            Edges::Many(vec) => vec,
+        };
+        // Slow path (child split or key grew past page capacity): leave pre-mark
+        // draft `id` untouched so `rewind` stays exact, and pack fresh branches.
+        let root_edge = self.nodes[id].edge.clone();
+        let node = self.take(&root_edge, kind)?;
+        let Entries::Branch(children) = node.entries else {
+            return Err(Error::Corrupt("nonzero level is a leaf"));
+        };
+        let append = index + 1 == children.len();
+        let mut children = children.into_vec();
+        children.splice(index..index + 1, replacements.drain(..));
+        Ok(Edges::Many(self.pack_branches(kind, children, append)?))
+    }
+
+    /// Direct O(1) in-place leaf put via `draft_fingers` when the key belongs
+    /// to a cached draft leaf, won't change its minimum or data_blocks total,
+    /// and fits without splitting.
+    fn try_put_at_draft_finger(
+        &mut self,
+        root_id: usize,
+        kind: TreeKind,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<bool> {
+        let epoch = self.structure_epoch;
+        let mut target = None;
+        for finger in self.draft_fingers.into_iter().flatten() {
+            if finger.root_id != root_id || finger.kind != kind || finger.epoch != epoch {
+                continue;
+            }
+            let Some(node) = self.nodes.get(finger.leaf_id) else {
+                continue;
+            };
+            if node.kind != kind || node.taken() {
+                continue;
+            }
+            if let Entries::Leaf(records) = &node.entries
+                && records.dead <= BLOCK_BYTES
+                && let Some(last) = records.len().checked_sub(1)
+                && fast_cmp(key, records.key(0)).is_ge()
+                && (finger.rightmost || fast_cmp(key, records.key(last)).is_le())
+            {
+                target = Some(finger.leaf_id);
+                break;
+            }
+        }
+        let Some(id) = target else {
+            return Ok(false);
+        };
+        let new = leaf_record_blocks(kind, key, value, self.base.blocks, self.generation)?;
+        let base_blocks = self.base.blocks;
+        let generation = self.generation;
+        let save = id < self.owned;
+        let node = &mut self.nodes[id];
+        let Entries::Leaf(records) = &mut node.entries else {
+            return Ok(false);
+        };
+        let last = records.len() - 1;
+        let found = match fast_cmp(records.key(last), key) {
+            std::cmp::Ordering::Less => Err(last + 1),
+            std::cmp::Ordering::Equal => Ok(last),
+            std::cmp::Ordering::Greater => records.search(key),
+        };
+        let predicted_payload = match found {
+            Ok(index) => records.payload() - usize::from(records.spans[index].value) + value.len(),
+            Err(_) => records.payload() + 4 + key.len() + value.len(),
+        };
+        if predicted_payload > PAYLOAD {
+            return Ok(false);
+        }
+        match found {
+            Ok(index) => {
+                let (old_key, old_value) = records.record(index);
+                let old = if kind == TreeKind::Catalog && old_key.get(8) == Some(&3) {
+                    leaf_record_blocks(kind, old_key, old_value, base_blocks, generation)?
+                } else {
+                    0
+                };
+                if old != new {
+                    return Ok(false);
+                }
+                let (old_span, old_val, old_bytes_len, old_dead) =
+                    records.replace_value_undoable(index, value, save)?;
+                if save {
+                    self.undo_log.push(NodeUndo::LeafReplace {
+                        id,
+                        index,
+                        old_span,
+                        old_value: old_val,
+                        old_bytes_len,
+                        old_dead,
+                        old_data_blocks: node.edge.data_blocks,
+                    });
+                }
+                Ok(true)
+            }
+            Err(index) => {
+                if index == 0 || new != 0 {
+                    return Ok(false);
+                }
+                let old_bytes_len = records.bytes.len();
+                if index == records.len() {
+                    records.push(key, value)?;
+                } else {
+                    records.insert(index, key, value)?;
+                }
+                if save {
+                    self.undo_log.push(NodeUndo::LeafInsert {
+                        id,
+                        index,
+                        old_bytes_len,
+                        old_minimum: None,
+                        old_data_blocks: node.edge.data_blocks,
+                    });
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Direct O(1) in-place leaf remove via `draft_fingers` when the key lies
+    /// strictly inside a cached draft leaf (keeping index 0 and >1 records)
+    /// and carries zero data blocks.
+    fn try_remove_at_draft_finger(
+        &mut self,
+        root_id: usize,
+        kind: TreeKind,
+        key: &[u8],
+    ) -> Result<bool> {
+        let epoch = self.structure_epoch;
+        let mut target = None;
+        for finger in self.draft_fingers.into_iter().flatten() {
+            if finger.root_id != root_id || finger.kind != kind || finger.epoch != epoch {
+                continue;
+            }
+            let Some(node) = self.nodes.get(finger.leaf_id) else {
+                continue;
+            };
+            if node.kind != kind || node.taken() {
+                continue;
+            }
+            if let Entries::Leaf(records) = &node.entries
+                && records.len() > 1
+                && fast_cmp(key, records.key(0)).is_gt()
+                && (finger.rightmost || fast_cmp(key, records.key(records.len() - 1)).is_le())
+            {
+                target = Some(finger.leaf_id);
+                break;
+            }
+        }
+        let Some(id) = target else {
+            return Ok(false);
+        };
+        let base_blocks = self.base.blocks;
+        let generation = self.generation;
+        let save = id < self.owned;
+        let node = &mut self.nodes[id];
+        let Entries::Leaf(records) = &mut node.entries else {
+            return Ok(false);
+        };
+        let Ok(index) = records.search(key) else {
+            // Key is guaranteed absent from the whole tree.
+            return Ok(true);
+        };
+        let (old_key, old_value) = records.record(index);
+        let old_blocks = if kind == TreeKind::Catalog && old_key.get(8) == Some(&3) {
+            leaf_record_blocks(kind, old_key, old_value, base_blocks, generation)?
+        } else {
+            0
+        };
+        if old_blocks != 0 {
+            return Ok(false);
+        }
+        let removed_span = records.spans[index];
+        let old_dead = records.dead;
+        records.remove(index);
+        if save {
+            self.undo_log.push(NodeUndo::LeafRemove {
+                id,
+                index,
+                removed: vec![removed_span],
+                old_dead,
+                old_minimum: None,
+                old_data_blocks: node.edge.data_blocks,
+            });
+        }
+        Ok(true)
+    }
+
+    // Copy the affected path, or mutate existing drafts in place when `in_place`
+    // undo logging is active. Fixed-width replacement preserves topology.
     fn put_nodes(
         &mut self,
         root: &Edge,
         kind: TreeKind,
         key: &[u8],
         value: &[u8],
-    ) -> Result<Vec<Edge>> {
+        root_draft: Option<usize>,
+        rightmost: bool,
+    ) -> Result<Edges> {
+        if self.in_place
+            && let Link::Draft(id) = root.link
+        {
+            return self.put_draft(id, kind, key, value, root_draft, rightmost);
+        }
         let node = self.take(root, kind)?;
         let replacements = match node.entries {
             Entries::Leaf(mut records) => {
@@ -2067,21 +2729,255 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                     ))?;
                 if records.payload() <= PAYLOAD {
                     let minimum = records.minimum(Some(&node.edge.minimum));
-                    vec![self.draft(kind, Entries::Leaf(records), minimum, 0, total)?]
+                    Edges::One(self.draft(kind, Entries::Leaf(records), minimum, 0, total)?)
                 } else {
-                    self.pack_leaves(kind, records, appended)?
+                    Edges::Many(self.pack_leaves(kind, records, appended)?)
                 }
             }
             Entries::Branch(children) => {
                 let index = children
                     .partition_point_minimum(|minimum| fast_cmp(minimum, key).is_le())
                     .saturating_sub(1);
-                let replacements = self.put_nodes(&children[index], kind, key, value)?;
+                let child_rightmost = rightmost && index + 1 == children.len();
+                let replacements = self.put_nodes(
+                    &children[index],
+                    kind,
+                    key,
+                    value,
+                    root_draft,
+                    child_rightmost,
+                )?;
                 self.replace_child(kind, &node.edge, children, index, replacements)?
             }
         };
         self.retire_root(root);
         Ok(replacements)
+    }
+
+    /// In-place draft descent for `put_nodes` without cloning branch edges.
+    fn put_draft(
+        &mut self,
+        id: usize,
+        kind: TreeKind,
+        key: &[u8],
+        value: &[u8],
+        root_draft: Option<usize>,
+        rightmost: bool,
+    ) -> Result<Edges> {
+        let valid = self
+            .nodes
+            .get(id)
+            .is_some_and(|node| node.kind == kind && !node.taken());
+        if !valid {
+            return Err(Error::InvalidInput("unknown draft tree node"));
+        }
+        let is_leaf = matches!(self.nodes[id].entries, Entries::Leaf(_));
+        if is_leaf {
+            let new = leaf_record_blocks(kind, key, value, self.base.blocks, self.generation)?;
+            let save = id < self.owned;
+            // Bound dead bytes accumulated from variable-length replacements.
+            let needs_compact = matches!(
+                &self.nodes[id].entries,
+                Entries::Leaf(records) if records.dead > BLOCK_BYTES
+            );
+            if needs_compact && let Entries::Leaf(records) = &mut self.nodes[id].entries {
+                let compacted = records.clone();
+                let old_leaf = std::mem::replace(records, compacted);
+                if save {
+                    self.undo_log.push(NodeUndo::RestoreNode {
+                        id,
+                        node: Node {
+                            kind: self.nodes[id].kind,
+                            entries: Entries::Leaf(old_leaf),
+                            edge: self.nodes[id].edge.clone(),
+                        },
+                    });
+                }
+            }
+            let can_in_place = {
+                let node = &self.nodes[id];
+                let Entries::Leaf(records) = &node.entries else {
+                    unreachable!();
+                };
+                let found = match records.len().checked_sub(1) {
+                    None => Err(0),
+                    Some(last) => match fast_cmp(records.key(last), key) {
+                        std::cmp::Ordering::Less => Err(last + 1),
+                        std::cmp::Ordering::Equal => Ok(last),
+                        std::cmp::Ordering::Greater => records.search(key),
+                    },
+                };
+                let predicted_payload = match found {
+                    Ok(index) => {
+                        records.payload() - usize::from(records.spans[index].value) + value.len()
+                    }
+                    Err(_) => records.payload() + 4 + key.len() + value.len(),
+                };
+                (predicted_payload <= PAYLOAD).then_some(found)
+            };
+            if let Some(found) = can_in_place {
+                let base_blocks = self.base.blocks;
+                let generation = self.generation;
+                let node = &mut self.nodes[id];
+                let Entries::Leaf(records) = &mut node.entries else {
+                    unreachable!();
+                };
+                let old_blocks_total = node.edge.data_blocks;
+                let mut total = old_blocks_total;
+                let mut min_changed = false;
+                match found {
+                    Ok(index) => {
+                        let (old_key, old_value) = records.record(index);
+                        let old = if kind == TreeKind::Catalog && old_key.get(8) == Some(&3) {
+                            leaf_record_blocks(kind, old_key, old_value, base_blocks, generation)?
+                        } else {
+                            0
+                        };
+                        total = total
+                            .checked_sub(old)
+                            .and_then(|t| t.checked_add(new))
+                            .filter(|t| *t <= base_blocks)
+                            .ok_or(Error::InvalidInput(
+                                "leaf data-block total exceeds geometry",
+                            ))?;
+                        let (old_span, old_val, old_bytes_len, old_dead) =
+                            records.replace_value_undoable(index, value, save)?;
+                        if save {
+                            self.undo_log.push(NodeUndo::LeafReplace {
+                                id,
+                                index,
+                                old_span,
+                                old_value: old_val,
+                                old_bytes_len,
+                                old_dead,
+                                old_data_blocks: old_blocks_total,
+                            });
+                        }
+                        node.edge.data_blocks = total;
+                    }
+                    Err(index) => {
+                        total = total.checked_add(new).filter(|t| *t <= base_blocks).ok_or(
+                            Error::InvalidInput("leaf data-block total exceeds geometry"),
+                        )?;
+                        let old_bytes_len = records.bytes.len();
+                        if index == records.len() {
+                            records.push(key, value)?;
+                        } else {
+                            records.insert(index, key, value)?;
+                        }
+                        let old_min = if index == 0 {
+                            min_changed = true;
+                            let prev = node.edge.minimum.clone();
+                            node.edge.minimum = Key::from(key);
+                            Some(prev)
+                        } else {
+                            None
+                        };
+                        if save {
+                            self.undo_log.push(NodeUndo::LeafInsert {
+                                id,
+                                index,
+                                old_bytes_len,
+                                old_minimum: old_min,
+                                old_data_blocks: old_blocks_total,
+                            });
+                        }
+                        node.edge.data_blocks = total;
+                    }
+                }
+                let result = if min_changed || total != old_blocks_total {
+                    Edges::One(node.edge.clone())
+                } else {
+                    Edges::Unchanged
+                };
+                if let Some(root_id) = root_draft {
+                    self.remember_draft_finger(root_id, kind, id, rightmost);
+                }
+                return Ok(result);
+            }
+            // Split path: fall back to copy/pack without mutating pre-mark draft `id`.
+            let edge = self.nodes[id].edge.clone();
+            let node = self.take(&edge, kind)?;
+            let Entries::Leaf(mut records) = node.entries else {
+                unreachable!();
+            };
+            let mut total = node.edge.data_blocks;
+            let (appended, found) = match records.len().checked_sub(1) {
+                None => (true, Err(0)),
+                Some(last) => match fast_cmp(records.key(last), key) {
+                    std::cmp::Ordering::Less => (true, Err(last + 1)),
+                    std::cmp::Ordering::Equal => (false, Ok(last)),
+                    std::cmp::Ordering::Greater => (false, records.search(key)),
+                },
+            };
+            match found {
+                Ok(index) => {
+                    let (old_key, old_value) = records.record(index);
+                    let old = if kind == TreeKind::Catalog && old_key.get(8) == Some(&3) {
+                        leaf_record_blocks(
+                            kind,
+                            old_key,
+                            old_value,
+                            self.base.blocks,
+                            self.generation,
+                        )?
+                    } else {
+                        0
+                    };
+                    total = total
+                        .checked_sub(old)
+                        .ok_or(Error::Corrupt("leaf data-block total underflow"))?;
+                    records.replace_value(index, value)?;
+                }
+                Err(index) => {
+                    if index == records.len() {
+                        records.push(key, value)?;
+                    } else {
+                        records.insert(index, key, value)?;
+                    }
+                }
+            }
+            total = total
+                .checked_add(new)
+                .filter(|total| *total <= self.base.blocks)
+                .ok_or(Error::InvalidInput(
+                    "leaf data-block total exceeds geometry",
+                ))?;
+            return Ok(if records.payload() <= PAYLOAD {
+                let minimum = records.minimum(Some(&node.edge.minimum));
+                Edges::One(self.draft(kind, Entries::Leaf(records), minimum, 0, total)?)
+            } else {
+                Edges::Many(self.pack_leaves(kind, records, appended)?)
+            });
+        }
+        let (index, child_rightmost, child_link) = {
+            let Entries::Branch(children) = &self.nodes[id].entries else {
+                unreachable!();
+            };
+            let index = children
+                .partition_point_minimum(|minimum| fast_cmp(minimum, key).is_le())
+                .saturating_sub(1);
+            (
+                index,
+                rightmost && index + 1 == children.len(),
+                children[index].link,
+            )
+        };
+        let replacements = match child_link {
+            Link::Draft(child_id) => {
+                self.put_draft(child_id, kind, key, value, root_draft, child_rightmost)?
+            }
+            Link::Disk(_) => {
+                let child_edge = {
+                    let Entries::Branch(children) = &self.nodes[id].entries else {
+                        unreachable!();
+                    };
+                    children[index].clone()
+                };
+                self.put_nodes(&child_edge, kind, key, value, root_draft, child_rightmost)?
+            }
+        };
+        self.replace_child_in_place(id, kind, index, replacements)
     }
 
     /// A branch with `children[index]` replaced by `replacements`. One child
@@ -2094,57 +2990,68 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         edge: &Edge,
         mut children: Branch,
         index: usize,
-        mut replacements: Vec<Edge>,
-    ) -> Result<Vec<Edge>> {
-        if let [child] = replacements.as_slice()
-            && children.len() >= 2
-            && child.level + 1 == edge.level
-            && !child.minimum.is_empty()
-        {
-            let old = &children[index];
-            let old_data_blocks = old.data_blocks;
-            let same_minimum = old.minimum.as_ref() == child.minimum.as_ref();
-            let fits_and_ordered = if same_minimum {
-                true
-            } else {
-                let grown = child.minimum.len().saturating_sub(old.minimum.len());
-                let fits = grown == 0
-                    || children.iter().map(|c| 20 + c.minimum.len()).sum::<usize>() + grown
-                        <= PAYLOAD;
-                fits && index.checked_sub(1).is_none_or(|previous| {
-                    fast_cmp(&children[previous].minimum, &child.minimum).is_lt()
-                }) && children
-                    .get(index + 1)
-                    .is_none_or(|next| fast_cmp(&child.minimum, &next.minimum).is_lt())
-            };
-            if fits_and_ordered {
-                let total = edge
-                    .data_blocks
-                    .checked_sub(old_data_blocks)
-                    .and_then(|total| total.checked_add(child.data_blocks))
-                    .filter(|total| *total <= self.base.blocks)
-                    .ok_or(Error::Corrupt("subtree total exceeds volume"))?;
-                let new_child = replacements.remove(0);
-                let minimum = if index == 0 && !same_minimum {
-                    new_child.minimum.clone()
-                } else {
-                    edge.minimum.clone()
-                };
-                children.set(index, new_child, same_minimum);
-                return Ok(vec![self.draft(
+        replacements: Edges,
+    ) -> Result<Edges> {
+        let replacements = match replacements {
+            Edges::Unchanged => {
+                return Ok(Edges::One(self.draft(
                     kind,
                     Entries::Branch(children),
-                    minimum,
+                    edge.minimum.clone(),
                     edge.level,
-                    total,
-                )?]);
+                    edge.data_blocks,
+                )?));
             }
-        }
+            Edges::One(child) => {
+                if children.len() >= 2 && child.level + 1 == edge.level && !child.minimum.is_empty()
+                {
+                    let old = &children[index];
+                    let old_data_blocks = old.data_blocks;
+                    let same_minimum = old.minimum.as_ref() == child.minimum.as_ref();
+                    let fits_and_ordered = if same_minimum {
+                        true
+                    } else {
+                        let grown = child.minimum.len().saturating_sub(old.minimum.len());
+                        let fits = grown == 0
+                            || children.iter().map(|c| 20 + c.minimum.len()).sum::<usize>() + grown
+                                <= PAYLOAD;
+                        fits && index.checked_sub(1).is_none_or(|previous| {
+                            fast_cmp(&children[previous].minimum, &child.minimum).is_lt()
+                        }) && children
+                            .get(index + 1)
+                            .is_none_or(|next| fast_cmp(&child.minimum, &next.minimum).is_lt())
+                    };
+                    if fits_and_ordered {
+                        let total = edge
+                            .data_blocks
+                            .checked_sub(old_data_blocks)
+                            .and_then(|total| total.checked_add(child.data_blocks))
+                            .filter(|total| *total <= self.base.blocks)
+                            .ok_or(Error::Corrupt("subtree total exceeds volume"))?;
+                        let minimum = if index == 0 && !same_minimum {
+                            child.minimum.clone()
+                        } else {
+                            edge.minimum.clone()
+                        };
+                        children.set(index, child, same_minimum);
+                        return Ok(Edges::One(self.draft(
+                            kind,
+                            Entries::Branch(children),
+                            minimum,
+                            edge.level,
+                            total,
+                        )?));
+                    }
+                }
+                vec![child]
+            }
+            Edges::Many(vec) => vec,
+        };
         // A split of the last child is an append at this branch's end too.
         let append = index + 1 == children.len();
         let mut children = children.into_vec();
         children.splice(index..index + 1, replacements);
-        self.pack_branches(kind, children, append)
+        Ok(Edges::Many(self.pack_branches(kind, children, append)?))
     }
 
     /// A leaf-parent branch without `children[index]`, a leaf whose last
@@ -2187,13 +3094,23 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         if key.len() > 1024 || value.len() > 3072 {
             return Err(Error::InvalidInput("oversized record"));
         }
-        let mut roots = self.put_nodes(&root, kind, key, value)?;
-        if roots.len() == 1 {
-            return roots
+        let root_draft = match root.link {
+            Link::Draft(id) => {
+                if self.in_place && self.try_put_at_draft_finger(id, kind, key, value)? {
+                    return Ok(root);
+                }
+                Some(id)
+            }
+            Link::Disk(_) => None,
+        };
+        match self.put_nodes(&root, kind, key, value, root_draft, true)? {
+            Edges::Unchanged => Ok(root),
+            Edges::One(edge) => Ok(edge),
+            Edges::Many(mut roots) if roots.len() == 1 => roots
                 .pop()
-                .ok_or(Error::InvalidInput("insert produced empty tree"));
+                .ok_or(Error::InvalidInput("insert produced empty tree")),
+            Edges::Many(roots) => self.branch(kind, roots),
         }
-        self.branch(kind, roots)
     }
 
     // Copy the affected path, as `put_nodes` does. Emptying the leaf would
@@ -2201,7 +3118,19 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
     // `Forest::branch` collapses, making leaf depths uneven. Nothing is
     // retired or drafted before the recursion returns, so those removals
     // report back and the caller rebuilds by interval instead.
-    fn remove_nodes(&mut self, root: &Edge, kind: TreeKind, key: &[u8]) -> Result<Removal> {
+    fn remove_nodes(
+        &mut self,
+        root: &Edge,
+        kind: TreeKind,
+        key: &[u8],
+        root_draft: Option<usize>,
+        rightmost: bool,
+    ) -> Result<Removal> {
+        if self.in_place
+            && let Link::Draft(id) = root.link
+        {
+            return self.remove_draft(id, kind, key, root_draft, rightmost);
+        }
         let node = self.take(root, kind)?;
         let replacements = match node.entries {
             Entries::Leaf(mut records) => {
@@ -2236,18 +3165,19 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                     .ok_or(Error::Corrupt("leaf data-block total underflow"))?;
                 records.remove(index);
                 let minimum = records.minimum(Some(&node.edge.minimum));
-                vec![self.draft(kind, Entries::Leaf(records), minimum, 0, total)?]
+                Edges::One(self.draft(kind, Entries::Leaf(records), minimum, 0, total)?)
             }
             Entries::Branch(children) => {
                 let index = children
                     .partition_point_minimum(|minimum| fast_cmp(minimum, key).is_le())
                     .saturating_sub(1);
-                match self.remove_nodes(&children[index], kind, key)? {
+                let child_rightmost = rightmost && index + 1 == children.len();
+                match self.remove_nodes(&children[index], kind, key, root_draft, child_rightmost)? {
                     Removal::Replaced(replacements) => {
                         self.replace_child(kind, &node.edge, children, index, replacements)?
                     }
                     Removal::EmptiesLeaf if node.edge.level == 1 && children.len() > 2 => {
-                        vec![self.drop_leaf(kind, &node.edge, children, index)?]
+                        Edges::One(self.drop_leaf(kind, &node.edge, children, index)?)
                     }
                     other => {
                         self.restore(
@@ -2267,33 +3197,169 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         Ok(Removal::Replaced(replacements))
     }
 
-    /// Remove every record in `[low, high)` with one path copy, when they sit
-    /// in one leaf that keeps another record. Returns `None`, having changed
-    /// nothing, when the range holds nothing, spans leaves, or would empty
-    /// its leaf; the caller then removes the records one at a time.
-    pub fn remove_run(
+    fn remove_draft(
         &mut self,
-        root: &Edge,
+        id: usize,
         kind: TreeKind,
-        low: &[u8],
-        high: &[u8],
-    ) -> Result<Option<Edge>> {
-        Ok(match self.run_nodes(root, kind, low, high)? {
-            // The whole tree would go; the caller handles that.
-            Some(roots) if roots.is_empty() => None,
-            Some(mut roots) if roots.len() == 1 => roots.pop(),
-            Some(roots) => Some(self.branch(kind, roots)?),
-            None => None,
-        })
+        key: &[u8],
+        root_draft: Option<usize>,
+        rightmost: bool,
+    ) -> Result<Removal> {
+        let valid = self
+            .nodes
+            .get(id)
+            .is_some_and(|node| node.kind == kind && !node.taken());
+        if !valid {
+            return Err(Error::InvalidInput("unknown draft tree node"));
+        }
+        let is_leaf = matches!(self.nodes[id].entries, Entries::Leaf(_));
+        if is_leaf {
+            let save = id < self.owned;
+            let base_blocks = self.base.blocks;
+            let generation = self.generation;
+            let node = &mut self.nodes[id];
+            let Entries::Leaf(records) = &mut node.entries else {
+                unreachable!();
+            };
+            let Ok(index) = records.search(key) else {
+                if let Some(root_id) = root_draft {
+                    self.remember_draft_finger(root_id, kind, id, rightmost);
+                }
+                return Ok(Removal::Absent);
+            };
+            if records.len() == 1 {
+                return Ok(Removal::EmptiesLeaf);
+            }
+            let (old_key, old_value) = records.record(index);
+            let old_blocks = if kind == TreeKind::Catalog && old_key.get(8) == Some(&3) {
+                leaf_record_blocks(kind, old_key, old_value, base_blocks, generation)?
+            } else {
+                0
+            };
+            let old_blocks_total = node.edge.data_blocks;
+            let total = old_blocks_total
+                .checked_sub(old_blocks)
+                .ok_or(Error::Corrupt("leaf data-block total underflow"))?;
+            let removed_span = records.spans[index];
+            let old_dead = records.dead;
+            records.remove(index);
+            let min_changed = index == 0;
+            let old_min = if min_changed {
+                let prev = node.edge.minimum.clone();
+                node.edge.minimum = records.minimum(Some(&prev));
+                Some(prev)
+            } else {
+                None
+            };
+            if save {
+                self.undo_log.push(NodeUndo::LeafRemove {
+                    id,
+                    index,
+                    removed: vec![removed_span],
+                    old_dead,
+                    old_minimum: old_min,
+                    old_data_blocks: old_blocks_total,
+                });
+            }
+            node.edge.data_blocks = total;
+            let result = if min_changed || total != old_blocks_total {
+                Edges::One(node.edge.clone())
+            } else {
+                Edges::Unchanged
+            };
+            if let Some(root_id) = root_draft {
+                self.remember_draft_finger(root_id, kind, id, rightmost);
+            }
+            return Ok(Removal::Replaced(result));
+        }
+        let (index, child_rightmost, child_link, level, len) = {
+            let node = &self.nodes[id];
+            let Entries::Branch(children) = &node.entries else {
+                unreachable!();
+            };
+            let index = children
+                .partition_point_minimum(|minimum| fast_cmp(minimum, key).is_le())
+                .saturating_sub(1);
+            (
+                index,
+                rightmost && index + 1 == children.len(),
+                children[index].link,
+                node.edge.level,
+                children.len(),
+            )
+        };
+        let step = match child_link {
+            Link::Draft(child_id) => {
+                self.remove_draft(child_id, kind, key, root_draft, child_rightmost)?
+            }
+            Link::Disk(_) => {
+                let child_edge = {
+                    let Entries::Branch(children) = &self.nodes[id].entries else {
+                        unreachable!();
+                    };
+                    children[index].clone()
+                };
+                self.remove_nodes(&child_edge, kind, key, root_draft, child_rightmost)?
+            }
+        };
+        match step {
+            Removal::Replaced(replacements) => Ok(Removal::Replaced(self.replace_child_in_place(
+                id,
+                kind,
+                index,
+                replacements,
+            )?)),
+            Removal::EmptiesLeaf if level == 1 && len > 2 => {
+                let root_edge = self.nodes[id].edge.clone();
+                let node = self.take(&root_edge, kind)?;
+                let Entries::Branch(children) = node.entries else {
+                    unreachable!();
+                };
+                Ok(Removal::Replaced(Edges::One(
+                    self.drop_leaf(kind, &node.edge, children, index)?,
+                )))
+            }
+            other => Ok(other),
+        }
     }
 
-    fn run_nodes(
+    /// Inspect and remove every record in `[low, high)` in a single descent
+    /// when all matching records reside in one leaf and `accept` approves them.
+    pub fn remove_run_if(
         &mut self,
         root: &Edge,
         kind: TreeKind,
         low: &[u8],
         high: &[u8],
-    ) -> Result<Option<Vec<Edge>>> {
+        mut accept: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<RunOutcome> {
+        match self.run_nodes_if(root, kind, low, high, &mut accept)? {
+            RunStep::Fallback | RunStep::EmptiesLeaf => Ok(RunOutcome::Fallback),
+            RunStep::Rejected => Ok(RunOutcome::Rejected),
+            RunStep::Replaced(Edges::Unchanged) => Ok(RunOutcome::Removed(root.clone())),
+            RunStep::Replaced(Edges::One(edge)) => Ok(RunOutcome::Removed(edge)),
+            RunStep::Replaced(Edges::Many(mut roots)) if roots.len() == 1 => Ok(
+                RunOutcome::Removed(roots.pop().ok_or(Error::Corrupt("empty run replacement"))?),
+            ),
+            RunStep::Replaced(Edges::Many(roots)) => {
+                Ok(RunOutcome::Removed(self.branch(kind, roots)?))
+            }
+        }
+    }
+
+    fn run_nodes_if(
+        &mut self,
+        root: &Edge,
+        kind: TreeKind,
+        low: &[u8],
+        high: &[u8],
+        accept: &mut impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<RunStep> {
+        if self.in_place
+            && let Link::Draft(id) = root.link
+        {
+            return self.run_draft_if(id, kind, low, high, accept);
+        }
         let node = self.take(root, kind)?;
         let replacements = match node.entries {
             Entries::Leaf(mut records) => {
@@ -2308,10 +3374,23 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                             edge: node.edge,
                         },
                     );
-                    return Ok(None);
+                    return Ok(RunStep::Fallback);
+                }
+                for index in first..last {
+                    let (key, value) = records.record(index);
+                    if !accept(key, value)? {
+                        self.restore(
+                            root,
+                            Node {
+                                kind: node.kind,
+                                entries: Entries::Leaf(records),
+                                edge: node.edge,
+                            },
+                        );
+                        return Ok(RunStep::Rejected);
+                    }
                 }
                 if last - first == records.len() {
-                    // The parent drops this leaf, or the caller falls back.
                     self.restore(
                         root,
                         Node {
@@ -2320,7 +3399,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                             edge: node.edge,
                         },
                     );
-                    return Ok(Some(Vec::new()));
+                    return Ok(RunStep::EmptiesLeaf);
                 }
                 let mut total = node.edge.data_blocks;
                 for index in first..last {
@@ -2331,7 +3410,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                 }
                 records.remove_range(first..last);
                 let minimum = records.minimum(Some(&node.edge.minimum));
-                vec![self.draft(kind, Entries::Leaf(records), minimum, 0, total)?]
+                Edges::One(self.draft(kind, Entries::Leaf(records), minimum, 0, total)?)
             }
             Entries::Branch(children) => {
                 let index = children
@@ -2349,10 +3428,10 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                             edge: node.edge,
                         },
                     );
-                    return Ok(None);
+                    return Ok(RunStep::Fallback);
                 }
-                match self.run_nodes(&children[index], kind, low, high)? {
-                    None => {
+                match self.run_nodes_if(&children[index], kind, low, high, accept)? {
+                    RunStep::Fallback => {
                         self.restore(
                             root,
                             Node {
@@ -2361,9 +3440,20 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                                 edge: node.edge,
                             },
                         );
-                        return Ok(None);
+                        return Ok(RunStep::Fallback);
                     }
-                    Some(emptied) if emptied.is_empty() => {
+                    RunStep::Rejected => {
+                        self.restore(
+                            root,
+                            Node {
+                                kind: node.kind,
+                                entries: Entries::Branch(children),
+                                edge: node.edge,
+                            },
+                        );
+                        return Ok(RunStep::Rejected);
+                    }
+                    RunStep::EmptiesLeaf => {
                         if node.edge.level != 1 || children.len() <= 2 {
                             self.restore(
                                 root,
@@ -2373,28 +3463,201 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                                     edge: node.edge,
                                 },
                             );
-                            return Ok(None);
+                            return Ok(RunStep::Fallback);
                         }
-                        vec![self.drop_leaf(kind, &node.edge, children, index)?]
+                        Edges::One(self.drop_leaf(kind, &node.edge, children, index)?)
                     }
-                    Some(replacements) => {
+                    RunStep::Replaced(replacements) => {
                         self.replace_child(kind, &node.edge, children, index, replacements)?
                     }
                 }
             }
         };
         self.retire_root(root);
-        Ok(Some(replacements))
+        Ok(RunStep::Replaced(replacements))
+    }
+
+    fn run_draft_if(
+        &mut self,
+        id: usize,
+        kind: TreeKind,
+        low: &[u8],
+        high: &[u8],
+        accept: &mut impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<RunStep> {
+        let valid = self
+            .nodes
+            .get(id)
+            .is_some_and(|node| node.kind == kind && !node.taken());
+        if !valid {
+            return Err(Error::InvalidInput("unknown draft tree node"));
+        }
+        let is_leaf = matches!(self.nodes[id].entries, Entries::Leaf(_));
+        if is_leaf {
+            let save = id < self.owned;
+            let base_blocks = self.base.blocks;
+            let generation = self.generation;
+            let node = &mut self.nodes[id];
+            let Entries::Leaf(records) = &mut node.entries else {
+                unreachable!();
+            };
+            let first = records.partition_point(|key| fast_cmp(key, low).is_lt());
+            let last = records.partition_point(|key| fast_cmp(key, high).is_lt());
+            if first == last {
+                return Ok(RunStep::Fallback);
+            }
+            for index in first..last {
+                let (key, value) = records.record(index);
+                if !accept(key, value)? {
+                    return Ok(RunStep::Rejected);
+                }
+            }
+            if last - first == records.len() {
+                return Ok(RunStep::EmptiesLeaf);
+            }
+            let old_blocks_total = node.edge.data_blocks;
+            let mut total = old_blocks_total;
+            for index in first..last {
+                let (key, value) = records.record(index);
+                let blocks = if kind == TreeKind::Catalog && key.get(8) == Some(&3) {
+                    leaf_record_blocks(kind, key, value, base_blocks, generation)?
+                } else {
+                    0
+                };
+                total = total
+                    .checked_sub(blocks)
+                    .ok_or(Error::Corrupt("leaf data-block total underflow"))?;
+            }
+            let removed = if save {
+                records.spans[first..last].to_vec()
+            } else {
+                Vec::new()
+            };
+            let old_dead = records.dead;
+            records.remove_range(first..last);
+            let min_changed = first == 0;
+            let old_min = if min_changed {
+                let prev = node.edge.minimum.clone();
+                node.edge.minimum = records.minimum(Some(&prev));
+                Some(prev)
+            } else {
+                None
+            };
+            if save {
+                self.undo_log.push(NodeUndo::LeafRemove {
+                    id,
+                    index: first,
+                    removed,
+                    old_dead,
+                    old_minimum: old_min,
+                    old_data_blocks: old_blocks_total,
+                });
+            }
+            node.edge.data_blocks = total;
+            return Ok(RunStep::Replaced(
+                if min_changed || total != old_blocks_total {
+                    Edges::One(node.edge.clone())
+                } else {
+                    Edges::Unchanged
+                },
+            ));
+        }
+        let (index, child_link, spans_next, level, len) = {
+            let node = &self.nodes[id];
+            let Entries::Branch(children) = &node.entries else {
+                unreachable!();
+            };
+            let index = children
+                .partition_point_minimum(|minimum| fast_cmp(minimum, low).is_le())
+                .saturating_sub(1);
+            let spans_next = children
+                .get(index + 1)
+                .is_some_and(|next| fast_cmp(next.minimum.as_ref(), high).is_lt());
+            (
+                index,
+                children[index].link,
+                spans_next,
+                node.edge.level,
+                children.len(),
+            )
+        };
+        if spans_next {
+            return Ok(RunStep::Fallback);
+        }
+        let step = match child_link {
+            Link::Draft(child_id) => self.run_draft_if(child_id, kind, low, high, accept)?,
+            Link::Disk(_) => {
+                let child_edge = {
+                    let Entries::Branch(children) = &self.nodes[id].entries else {
+                        unreachable!();
+                    };
+                    children[index].clone()
+                };
+                self.run_nodes_if(&child_edge, kind, low, high, accept)?
+            }
+        };
+        match step {
+            RunStep::Fallback => Ok(RunStep::Fallback),
+            RunStep::Rejected => Ok(RunStep::Rejected),
+            RunStep::EmptiesLeaf => {
+                if level != 1 || len <= 2 {
+                    return Ok(RunStep::Fallback);
+                }
+                let root_edge = self.nodes[id].edge.clone();
+                let node = self.take(&root_edge, kind)?;
+                let Entries::Branch(children) = node.entries else {
+                    unreachable!();
+                };
+                Ok(RunStep::Replaced(Edges::One(
+                    self.drop_leaf(kind, &node.edge, children, index)?,
+                )))
+            }
+            RunStep::Replaced(replacements) => Ok(RunStep::Replaced(self.replace_child_in_place(
+                id,
+                kind,
+                index,
+                replacements,
+            )?)),
+        }
+    }
+
+    /// Remove every record in `[low, high)` with one path copy, when they sit
+    /// in one leaf that keeps another record. Returns `None`, having changed
+    /// nothing, when the range holds nothing, spans leaves, or would empty
+    /// its leaf; the caller then removes the records one at a time.
+    #[cfg(test)]
+    pub fn remove_run(
+        &mut self,
+        root: &Edge,
+        kind: TreeKind,
+        low: &[u8],
+        high: &[u8],
+    ) -> Result<Option<Edge>> {
+        match self.remove_run_if(root, kind, low, high, |_, _| Ok(true))? {
+            RunOutcome::Removed(edge) => Ok(Some(edge)),
+            RunOutcome::Rejected | RunOutcome::Fallback => Ok(None),
+        }
     }
 
     pub fn remove(&mut self, root: Edge, kind: TreeKind, key: &[u8]) -> Result<Edge> {
-        match self.remove_nodes(&root, kind, key)? {
+        let root_draft = match root.link {
+            Link::Draft(id) => {
+                if self.in_place && self.try_remove_at_draft_finger(id, kind, key)? {
+                    return Ok(root);
+                }
+                Some(id)
+            }
+            Link::Disk(_) => None,
+        };
+        match self.remove_nodes(&root, kind, key, root_draft, true)? {
             Removal::Absent => Ok(root),
             Removal::EmptiesLeaf => self.remove_interval(root, kind, key),
-            Removal::Replaced(mut roots) if roots.len() == 1 => roots
+            Removal::Replaced(Edges::Unchanged) => Ok(root),
+            Removal::Replaced(Edges::One(edge)) => Ok(edge),
+            Removal::Replaced(Edges::Many(mut roots)) if roots.len() == 1 => roots
                 .pop()
                 .ok_or(Error::Corrupt("removal produced no replacement")),
-            Removal::Replaced(roots) => self.branch(kind, roots),
+            Removal::Replaced(Edges::Many(roots)) => self.branch(kind, roots),
         }
     }
 
@@ -3887,5 +5150,213 @@ mod tests {
                     .is_some()
             );
         }
+    }
+
+    /// In-place undo logging and draft fingers must preserve exact tree
+    /// contents and `data_blocks` across inserts, same-length and variable-length
+    /// overwrites, dead-byte compaction, removes, `remove_run_if`, splits,
+    /// and `rewind`.
+    #[test]
+    fn in_place_undo_and_draft_fingers_rewind_exactly() {
+        use std::collections::BTreeMap;
+
+        let (mut device, base) = initial();
+        let catalog_leaf = encode_leaf(
+            base.catalog,
+            &base.uuid,
+            TreeKind::Catalog,
+            &[],
+            base.blocks,
+        )
+        .unwrap();
+        device
+            .media
+            .borrow_mut()
+            .durable
+            .insert(base.catalog.block, catalog_leaf);
+        let mut forest = Forest::new(&mut device, &base).unwrap();
+        forest.enable_in_place_undo();
+        let mut root = forest.root(base.catalog, TreeKind::Catalog).unwrap();
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+        let make_inode = |size: u64| {
+            let mut buf = vec![0u8; 128];
+            buf[0] = 1;
+            buf[8..16].copy_from_slice(&1u64.to_le_bytes());
+            buf[16..24].copy_from_slice(&size.to_le_bytes());
+            buf
+        };
+        let make_extent = |phys: u64, count: u32| {
+            let mut buf = [0u8; 16];
+            buf[..8].copy_from_slice(&phys.to_le_bytes());
+            buf[8..12].copy_from_slice(&count.to_le_bytes());
+            buf.to_vec()
+        };
+        let make_dirent = |target: u64, name: &[u8]| {
+            let mut buf = Vec::with_capacity(12 + name.len());
+            buf.extend_from_slice(&target.to_le_bytes());
+            buf.push(1);
+            buf.push(0);
+            buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            buf.extend_from_slice(name);
+            buf
+        };
+        let inode_k = |id: u64| {
+            let mut k = [0u8; 9];
+            k[..8].copy_from_slice(&id.to_be_bytes());
+            k[8] = 1;
+            k.to_vec()
+        };
+        let extent_k = |id: u64, logical: u64| {
+            let mut k = [0u8; 17];
+            k[..8].copy_from_slice(&id.to_be_bytes());
+            k[8] = 3;
+            k[9..].copy_from_slice(&logical.to_be_bytes());
+            k.to_vec()
+        };
+        let dirent_k = |parent: u64, name: &[u8]| {
+            let mut k = Vec::with_capacity(9 + name.len());
+            k.extend_from_slice(&parent.to_be_bytes());
+            k.push(2);
+            k.extend_from_slice(name);
+            k
+        };
+
+        // Seed existing root entry into model.
+        for (k, v) in forest.scan(&root, TreeKind::Catalog, &[], 64).unwrap() {
+            model.insert(k, v);
+        }
+
+        // Build a multi-level draft tree.
+        for id in 10..=260u64 {
+            let name = format!("f{id:04}");
+            let dk = dirent_k(1, name.as_bytes());
+            let dv = make_dirent(id, name.as_bytes());
+            root = forest.put(root, TreeKind::Catalog, &dk, &dv).unwrap();
+            model.insert(dk, dv);
+
+            let ik = inode_k(id);
+            let iv = make_inode(4096);
+            root = forest.put(root, TreeKind::Catalog, &ik, &iv).unwrap();
+            model.insert(ik, iv);
+
+            let ek = extent_k(id, 0);
+            let ev = make_extent(1000 + id * 4, 2);
+            root = forest.put(root, TreeKind::Catalog, &ek, &ev).unwrap();
+            model.insert(ek, ev);
+        }
+
+        let before_root = root.clone();
+        let before_blocks = root.data_blocks;
+        let mark = forest.mark();
+
+        // Warm draft fingers across several leaves.
+        assert!(
+            forest
+                .lookup(&root, TreeKind::Catalog, &inode_k(10))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            forest
+                .lookup(&root, TreeKind::Catalog, &inode_k(260))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            forest
+                .lookup(&root, TreeKind::Catalog, &dirent_k(1, b"f0100"))
+                .unwrap()
+                .is_some()
+        );
+
+        // 1. Same-length in-place overwrite (SavedValue::Inline).
+        root = forest
+            .put(root, TreeKind::Catalog, &inode_k(10), &make_inode(8192))
+            .unwrap();
+        // 2. Repeated variable-length overwrites to force dead > BLOCK_BYTES compaction.
+        let compact_key = dirent_k(1, b"f0100");
+        for round in 0..80usize {
+            let name = format!("f0100_{}", "x".repeat((round % 40) + 20));
+            let val = make_dirent(100, name.as_bytes());
+            root = forest
+                .put(root, TreeKind::Catalog, &compact_key, &val)
+                .unwrap();
+        }
+        // 3. Rightmost append via draft finger + extent update.
+        root = forest
+            .put(root, TreeKind::Catalog, &inode_k(500), &make_inode(4096))
+            .unwrap();
+        root = forest
+            .put(
+                root,
+                TreeKind::Catalog,
+                &extent_k(500, 0),
+                &make_extent(5000, 3),
+            )
+            .unwrap();
+        // 4. Remove single dirent via draft finger.
+        root = forest
+            .remove(root, TreeKind::Catalog, &dirent_k(1, b"f0101"))
+            .unwrap();
+        // 5. remove_run_if Rejected then Removed (with data_blocks change).
+        let mut low = [0u8; 9];
+        low[..8].copy_from_slice(&50u64.to_be_bytes());
+        low[8] = 1;
+        let mut high = low;
+        high[8] = 5;
+        assert!(matches!(
+            forest
+                .remove_run_if(&root, TreeKind::Catalog, &low, &high, |_, _| Ok(false))
+                .unwrap(),
+            RunOutcome::Rejected
+        ));
+        match forest
+            .remove_run_if(&root, TreeKind::Catalog, &low, &high, |_, _| Ok(true))
+            .unwrap()
+        {
+            RunOutcome::Removed(next) => root = next,
+            _ => panic!("expected single-leaf remove_run_if to remove object 50"),
+        }
+        // 6. Trigger leaf splits with many inserts.
+        for id in 600..=750u64 {
+            root = forest
+                .put(root, TreeKind::Catalog, &inode_k(id), &make_inode(id))
+                .unwrap();
+        }
+        assert_ne!(root.data_blocks, before_blocks);
+
+        // Rewind must restore every key, value, and data_blocks exactly.
+        forest.rewind(mark);
+        let restored = before_root;
+        assert_eq!(restored.data_blocks, before_blocks);
+        for (k, expected) in &model {
+            let actual = forest.lookup(&restored, TreeKind::Catalog, k).unwrap();
+            assert_eq!(actual.as_deref(), Some(expected.as_slice()));
+        }
+        assert!(
+            forest
+                .lookup(&restored, TreeKind::Catalog, &inode_k(500))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            forest
+                .lookup(&restored, TreeKind::Catalog, &inode_k(700))
+                .unwrap()
+                .is_none()
+        );
+
+        // Subsequent mutations and encoding must succeed with unique draft owners.
+        let after = forest
+            .put(restored, TreeKind::Catalog, &inode_k(501), &make_inode(123))
+            .unwrap();
+        let ids = forest.draft_ids(std::slice::from_ref(&after)).unwrap();
+        let assignments: BTreeMap<_, _> = ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| (id, 600 + i as u64))
+            .collect();
+        forest.encode(&assignments).unwrap();
     }
 }

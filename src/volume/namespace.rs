@@ -1241,16 +1241,22 @@ fn remove_entry<D: BlockDevice>(
     before: &mut RemovalGuard<'_>,
 ) -> Result<()> {
     let dirent_key_bytes = dirent_key(parent, &name.folded);
-    let dirent_value = transaction
+    let target = transaction
         .forest
-        .lookup(&transaction.catalog, TreeKind::Catalog, &dirent_key_bytes)?
+        .lookup_with(
+            &transaction.catalog,
+            TreeKind::Catalog,
+            &dirent_key_bytes,
+            |dirent_value| {
+                let dirent = DirentValue::decode(dirent_value)?;
+                if let Some(before) = before.as_mut() {
+                    validate_disk_name(dirent.stored_name, &dirent_key_bytes[9..])?;
+                    before(dirent.stored_name)?;
+                }
+                Ok(dirent.target)
+            },
+        )?
         .ok_or(Error::NotFound)?;
-    let dirent = DirentValue::decode(&dirent_value)?;
-    if let Some(before) = before.as_mut() {
-        validate_disk_name(dirent.stored_name, &dirent_key_bytes[9..])?;
-        before(dirent.stored_name)?;
-    }
-    let target = dirent.target;
     if target == ROOT.0 {
         return Err(Error::Corrupt("root cannot be removed"));
     }
@@ -1341,12 +1347,18 @@ fn rename_spelling<D: BlockDevice>(
     now: Timestamp,
 ) -> Result<()> {
     let key = dirent_key(parent, &destination.folded);
-    let value = transaction
+    let (target, kind) = transaction
         .forest
-        .lookup(&transaction.catalog, TreeKind::Catalog, &key)?
+        .lookup_with(&transaction.catalog, TreeKind::Catalog, &key, |value| {
+            let dirent = DirentValue::decode(value)?;
+            Ok((dirent.target, dirent.kind))
+        })?
         .ok_or(Error::NotFound)?;
-    let mut dirent = DirentValue::decode(&value)?;
-    dirent.stored_name = &destination.stored;
+    let dirent = DirentValue {
+        target,
+        kind,
+        stored_name: &destination.stored,
+    };
     let target_key = inode_key(dirent.target);
     let mut target_inode = transaction
         .forest
@@ -1403,13 +1415,18 @@ fn rename_move<D: BlockDevice>(
     now: Timestamp,
 ) -> Result<()> {
     let source_key = dirent_key(source_parent, &source.folded);
-    let source_value = transaction
+    let (moved, moved_kind) = transaction
         .forest
-        .lookup(&transaction.catalog, TreeKind::Catalog, &source_key)?
+        .lookup_with(
+            &transaction.catalog,
+            TreeKind::Catalog,
+            &source_key,
+            |value| {
+                let dirent = DirentValue::decode(value)?;
+                Ok((dirent.target, dirent.kind))
+            },
+        )?
         .ok_or(Error::NotFound)?;
-    let source_dirent = DirentValue::decode(&source_value)?;
-    let moved = source_dirent.target;
-    let moved_kind = source_dirent.kind;
 
     let destination_parent_key = inode_key(destination_parent);
     let mut destination_parent_inode = transaction
@@ -1435,33 +1452,36 @@ fn rename_move<D: BlockDevice>(
     }
 
     let destination_key = dirent_key(destination_parent, &destination.folded);
-    let existing_destination =
-        transaction
-            .forest
-            .lookup(&transaction.catalog, TreeKind::Catalog, &destination_key)?;
+    let existing_destination = transaction.forest.lookup_with(
+        &transaction.catalog,
+        TreeKind::Catalog,
+        &destination_key,
+        |existing| {
+            let dirent = DirentValue::decode(existing)?;
+            Ok((dirent.target, dirent.kind))
+        },
+    )?;
 
     let mut replaced_target = None;
-    if let Some(existing) = &existing_destination {
+    if let Some((existing_target, existing_kind)) = existing_destination {
         if replace == Replace::Forbidden {
             return Err(Error::NameCollision);
         }
-        let existing_dirent = DirentValue::decode(existing)?;
         // Both names are links to one file: POSIX rename changes nothing.
-        if existing_dirent.target == moved {
+        if existing_target == moved {
             return Ok(());
         }
         // Any non-directory replaces any non-directory, as POSIX rename allows.
-        if (existing_dirent.kind == ObjectKind::Directory) != (moved_kind == ObjectKind::Directory)
-        {
+        if (existing_kind == ObjectKind::Directory) != (moved_kind == ObjectKind::Directory) {
             return Err(Error::WrongType);
         }
-        if existing_dirent.kind == ObjectKind::Directory {
+        if existing_kind == ObjectKind::Directory {
             let child_count = transaction
                 .forest
                 .lookup_with(
                     &transaction.catalog,
                     TreeKind::Catalog,
-                    &inode_key(existing_dirent.target),
+                    &inode_key(existing_target),
                     |value| Inode::decode(value).map(|inode| inode.child_count),
                 )?
                 .ok_or(Error::Corrupt("directory entry has no inode"))?;
@@ -1469,7 +1489,7 @@ fn rename_move<D: BlockDevice>(
                 return Err(Error::DirectoryNotEmpty);
             }
         }
-        replaced_target = Some(existing_dirent.target);
+        replaced_target = Some(existing_target);
     }
 
     let source_parent_key = inode_key(source_parent);
@@ -1626,13 +1646,17 @@ fn swap_entries<D: BlockDevice>(
         return Ok(());
     }
     let parents = entries.map(|(parent, _)| parent);
-    let mut catalog = transaction.catalog.clone();
-    for (side, key) in keys.iter().enumerate() {
+    for (side, _) in keys.iter().enumerate() {
         let (target, kind, _) = &found[1 - side];
         let (moved, parent) = (*target, parents[side]);
         if parents[0] != parents[1] && *kind == ObjectKind::Directory {
             refuse_cycle(transaction, moved, parent)?;
         }
+    }
+    let mut catalog = transaction.catalog.clone();
+    for (side, key) in keys.iter().enumerate() {
+        let (target, kind, _) = &found[1 - side];
+        let (moved, parent) = (*target, parents[side]);
         let dirent = DirentValue {
             target: moved,
             kind: *kind,
@@ -1645,7 +1669,7 @@ fn swap_entries<D: BlockDevice>(
         let mut inode = transaction
             .forest
             .lookup_with(
-                &transaction.catalog,
+                &catalog,
                 TreeKind::Catalog,
                 &inode_key(moved),
                 Inode::decode,
@@ -1665,7 +1689,7 @@ fn swap_entries<D: BlockDevice>(
         let mut inode = transaction
             .forest
             .lookup_with(
-                &transaction.catalog,
+                &catalog,
                 TreeKind::Catalog,
                 &inode_key(parent),
                 Inode::decode,
@@ -1731,7 +1755,7 @@ fn create_object_in<D: BlockDevice>(
     if let Some(key) = &dirent_key_bytes
         && transaction
             .forest
-            .lookup(&transaction.catalog, TreeKind::Catalog, key)?
+            .lookup_with(&transaction.catalog, TreeKind::Catalog, key, |_| Ok(()))?
             .is_some()
     {
         return Err(Error::NameCollision);

@@ -75,7 +75,7 @@ impl Clone for Leaf {
 /// so comparing the leading `u64` avoids libc `memcmp` calls on almost every
 /// binary-search step.
 #[inline(always)]
-fn fast_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+pub(crate) fn fast_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     if a.len() >= 8 && b.len() >= 8 {
         let aw = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
         let bw = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
@@ -1406,12 +1406,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
 
     /// Queue a data page for `block`, once.
     pub fn write_data(&mut self, block: u64, page: Page) -> Result<()> {
-        self.write_data_run(block, (page.0 as Box<[u8]>).into_vec())
-    }
-
-    /// Queue a contiguous run of whole 4 KiB data pages starting at `block`.
-    pub fn write_data_run(&mut self, block: u64, bytes: Vec<u8>) -> Result<()> {
-        self.push_data_run(block, DataBytes::Owned(bytes))
+        self.push_data_run(block, DataBytes::Owned((page.0 as Box<[u8]>).into_vec()))
     }
 
     /// Queue a borrowed contiguous run of whole 4 KiB data pages starting at `block`.
@@ -1988,16 +1983,9 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             return found.transpose();
         }
         if self.cache.is_none() {
-            return self.lookup_disk_uncached(
-                root_ref,
-                kind,
-                self.base.generation,
-                None,
-                None,
-                None,
-                key,
-                read,
-            );
+            return self.floor_disk_uncached(root_ref, None, kind, key, |found, value| {
+                (found == key).then(|| read(value)).transpose()
+            });
         }
         let root = self.root(root_ref, kind)?;
         self.lookup_with(&root, kind, key, read)
@@ -2079,25 +2067,26 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         self.lookup_disk_loop(root.link, root.clone(), kind, key, read)
     }
 
-    /// Uncached read-only point lookup: decodes each page on the stack and
-    /// descends directly via `PageView::floor_record` without allocating a
-    /// `Leaf` or loading sibling summaries.
-    #[allow(clippy::too_many_arguments)]
-    fn lookup_disk_uncached<T>(
+    /// Uncached read-only descent from the published root `reference` to the
+    /// record with the greatest key at most `key`. Decodes each page on the
+    /// stack without allocating a `Leaf` or loading sibling summaries. The root
+    /// page must match `root` when the caller has already read its edge.
+    fn floor_disk_uncached<T>(
         &mut self,
         mut reference: TreeRef,
+        root: Option<&Edge>,
         kind: TreeKind,
-        mut parent_generation: u64,
-        mut expected_level: Option<u8>,
-        expected_min: Option<&[u8]>,
-        mut expected_blocks: Option<u64>,
         key: &[u8],
-        mut read: impl FnMut(&[u8]) -> Result<T>,
+        mut read: impl FnMut(&[u8], &[u8]) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        let mut parent_generation = self.base.generation;
+        let mut expected_level = root.map(|edge| edge.level);
+        let mut expected_blocks = root.map(|edge| edge.data_blocks);
         let mut page = [0u8; BLOCK_BYTES];
         let mut min_buf = [0u8; 512];
         let mut min_heap: Option<Key> = None;
-        let mut min_len: Option<usize> = expected_min.map(|min| {
+        let mut min_len: Option<usize> = root.map(|edge| {
+            let min = &edge.minimum[..];
             if min.len() <= min_buf.len() {
                 min_buf[..min.len()].copy_from_slice(min);
                 min.len()
@@ -2144,11 +2133,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             let (found_key, found_val) =
                 records.next().ok_or(Error::Corrupt("tree page record"))?;
             if decoded.level == 0 {
-                return if found_key == key {
-                    Ok(Some(read(found_val)?))
-                } else {
-                    Ok(None)
-                };
+                return read(found_key, found_val);
             }
             if found_key.is_empty() {
                 return Err(Error::Corrupt("child minimum or level mismatch"));
@@ -2185,16 +2170,9 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         if self.cache.is_none()
             && let Link::Disk(reference) = edge.link
         {
-            return self.lookup_disk_uncached(
-                reference,
-                kind,
-                self.base.generation,
-                Some(edge.level),
-                Some(&edge.minimum[..]),
-                Some(edge.data_blocks),
-                key,
-                read,
-            );
+            return self.floor_disk_uncached(reference, Some(&edge), kind, key, |found, value| {
+                (found == key).then(|| read(value)).transpose()
+            });
         }
         loop {
             // A leaf answers with what it holds; a branch names the child to
@@ -2310,79 +2288,11 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             return Ok(Some(value));
         }
         if self.cache.is_none()
-            && let Link::Disk(mut reference) = root.link
+            && let Link::Disk(reference) = root.link
         {
-            let mut page = [0u8; BLOCK_BYTES];
-            let mut parent_generation = self.base.generation;
-            let mut expected_level = Some(root.level);
-            let mut min_buf = [0u8; 512];
-            let mut min_heap: Option<Key> = None;
-            let mut min_len = if root.minimum.len() <= min_buf.len() {
-                min_buf[..root.minimum.len()].copy_from_slice(&root.minimum);
-                root.minimum.len()
-            } else {
-                min_heap = Some(root.minimum.clone());
-                usize::MAX
-            };
-            let mut expected_blocks = Some(root.data_blocks);
-            loop {
-                self.count_read()?;
-                let offset = reference
-                    .block
-                    .checked_mul(BLOCK_BYTES as u64)
-                    .ok_or(Error::Corrupt("tree page offset overflow"))?;
-                self.device.read_metadata_exact_at(offset, &mut page)?;
-                let decoded = carryfs_ondisk::format::decode_page(
-                    &page,
-                    reference,
-                    &self.base.uuid,
-                    kind,
-                    parent_generation,
-                    expected_level,
-                    self.base.blocks,
-                )?;
-                let expected = if min_len == usize::MAX {
-                    min_heap.as_deref().unwrap_or(&[])
-                } else {
-                    &min_buf[..min_len]
-                };
-                let actual_min = decoded.records().next().map_or(&[][..], |(k, _)| k);
-                if actual_min != expected {
-                    return Err(Error::Corrupt("tree edge does not match its page"));
-                }
-                if let Some(blocks) = expected_blocks
-                    && decoded.data_blocks != blocks
-                {
-                    return Err(Error::Corrupt("tree edge does not match its page"));
-                }
-                let Some((_, mut records)) = decoded.floor_record(key, fast_cmp, &mut []) else {
-                    return Ok(None);
-                };
-                let (found_key, found_val) =
-                    records.next().ok_or(Error::Corrupt("tree page record"))?;
-                if decoded.level == 0 {
-                    return Ok(Some(read(found_key, found_val)?));
-                }
-                if found_key.is_empty() {
-                    return Err(Error::Corrupt("child minimum or level mismatch"));
-                }
-                let child_ref = tree_ref(found_val)?;
-                if child_ref.generation > reference.generation {
-                    return Err(Error::Corrupt("child generation exceeds parent"));
-                }
-                parent_generation = reference.generation;
-                reference = child_ref;
-                expected_level = Some(decoded.level - 1);
-                if found_key.len() <= min_buf.len() {
-                    min_buf[..found_key.len()].copy_from_slice(found_key);
-                    min_len = found_key.len();
-                    min_heap = None;
-                } else {
-                    min_heap = Some(Key::from(found_key));
-                    min_len = usize::MAX;
-                }
-                expected_blocks = None;
-            }
+            return self.floor_disk_uncached(reference, Some(root), kind, key, |found, value| {
+                read(found, value).map(Some)
+            });
         }
         let mut edge = root.clone();
         loop {

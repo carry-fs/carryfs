@@ -188,19 +188,20 @@ impl Known {
     }
 
     /// Pre-warm cached attributes for a batch of objects in one catalog pass.
-    fn warm<D: BlockDevice>(&mut self, volume: &mut Volume<D>, objects: &[ObjectId]) -> Reply<()> {
-        if volume.is_faulted() {
-            return Err(status(&Error::Faulted));
-        }
+    /// A failed batch caches nothing: `attributes` then reads each object and
+    /// reports the error at the entry it belongs to.
+    fn warm<D: BlockDevice>(&mut self, volume: &mut Volume<D>, objects: &[ObjectId]) {
         let missing: Vec<ObjectId> = objects
             .iter()
             .copied()
             .filter(|object| !self.attributes.contains_key(&object.get()))
             .collect();
         if missing.is_empty() {
-            return Ok(());
+            return;
         }
-        let batch = volume.attributes_batch(&missing).map_err(|e| status(&e))?;
+        let Ok(batch) = volume.attributes_batch(&missing) else {
+            return;
+        };
         if self.attributes.len() + missing.len() > KNOWN_ATTRIBUTES {
             self.attributes.clear();
         }
@@ -209,7 +210,6 @@ impl Known {
                 self.attributes.insert(object.get(), attributes);
             }
         }
-        Ok(())
     }
 
     /// Before and after a request that changes sizes or times.
@@ -1026,7 +1026,7 @@ impl<D: BlockDevice> CarryFs<D> {
                     }
                     let ids: Vec<ObjectId> =
                         page.entries.iter().map(|entry| entry.object).collect();
-                    s.known.warm(&mut s.volume, &ids)?;
+                    s.known.warm(&mut s.volume, &ids);
                     more = page.cursor.is_some();
                     pending = page.entries.into();
                     continue;
@@ -2499,6 +2499,51 @@ mod tests {
         assert_eq!(list(&fs, "\\d", 100, true), expected);
         assert_eq!(list(&fs, "\\d", 1, false), [".", ".."]);
         assert_eq!(list(&fs, "\\", 5, false), ["d"]);
+    }
+
+    /// Attributes are read for a whole page of names at once. A damaged inode
+    /// must still fail only the call that reaches it, not the ones before.
+    #[test]
+    fn a_damaged_inode_does_not_hide_the_entries_before_it() {
+        let (image, fs) = mount("damaged-inode");
+        let (dir, _, _) = fs.create(&w("\\d"), true, false, 0, 0).unwrap();
+        fs.close(dir);
+        let mut last = 0;
+        for index in 0..60 {
+            let path = w(&format!("\\d\\f{index:02}"));
+            let (file, info, _) = fs.create(&path, false, false, 0, 0).unwrap();
+            fs.close(file);
+            last = info.index_number;
+        }
+        fs.flush(None).unwrap();
+        drop(fs);
+
+        // Damage every copy of the tree page holding the last file's inode.
+        let mut key = last.to_be_bytes().to_vec();
+        key.push(1);
+        let mut bytes = std::fs::read(&image.0).unwrap();
+        for page in bytes.chunks_mut(4096) {
+            if let Some(at) = page.windows(key.len()).position(|found| found == key) {
+                page[at] ^= 0xff;
+            }
+        }
+        std::fs::write(&image.0, bytes).unwrap();
+
+        let device = ImageDevice::open(&image.0, carryfs_core::MountMode::ReadOnly).unwrap();
+        let fs = CarryFs::new(Volume::open(device).unwrap(), true).unwrap();
+        let (dir, _, _) = fs.open(&w("\\d"), false, false).unwrap();
+        let mut names = Vec::new();
+        let ended = fs.read_directory(dir, None, |name, _| {
+            if names.len() == 5 {
+                return false;
+            }
+            names.push(String::from_utf16(name).unwrap());
+            true
+        });
+        assert_eq!(ended, Ok(false));
+        assert_eq!(names, [".", "..", "f00", "f01", "f02"]);
+        assert!(fs.read_directory(dir, None, |_, _| true).is_err());
+        fs.close(dir);
     }
 
     fn make(fs: &CarryFs<ImageDevice>, path: &str, directory: bool) {

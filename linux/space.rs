@@ -94,8 +94,17 @@ impl Txn {
 
     /// Set or clear the current allocation bits of `blocks`.
     pub(crate) fn set_allocation(&mut self, disk: &Disk, blocks: &[u64], value: bool) -> Result {
+        let mut cached: Option<(u64, usize)> = None;
         for &block in blocks {
-            let group = self.group(disk, block / ALLOCATION_GROUP_BLOCKS)?;
+            let group_index = block / ALLOCATION_GROUP_BLOCKS;
+            let group = match cached {
+                Some((idx, pos)) if idx == group_index => pos,
+                _ => {
+                    let pos = self.group(disk, group_index)?;
+                    cached = Some((group_index, pos));
+                    pos
+                }
+            };
             set_bit(&mut self.groups[group].current, block, value);
         }
         Ok(())
@@ -104,28 +113,95 @@ impl Txn {
     /// Allocate up to `count` contiguous data blocks, searching from the
     /// transaction's hint; the first block and how many were found.
     pub(crate) fn allocate_data(&mut self, disk: &Disk, count: u64) -> Result<(u64, u64)> {
+        if count == 0 {
+            return Err(EINVAL);
+        }
         let groups = disk.blocks.div_ceil(ALLOCATION_GROUP_BLOCKS);
         let mut group_index = self.hint / ALLOCATION_GROUP_BLOCKS;
         for _ in 0..=groups {
             let group = self.group(disk, group_index)?;
-            let first = (group_index * ALLOCATION_GROUP_BLOCKS).max(self.hint);
-            let end = ((group_index + 1) * ALLOCATION_GROUP_BLOCKS).min(disk.blocks);
-            let mut block = first;
-            while block < end {
-                if !self.groups[group].free(block) {
-                    block += 1;
-                    continue;
+            let group_base = group_index * ALLOCATION_GROUP_BLOCKS;
+            let first = group_base.max(self.hint);
+            let end = (group_base + ALLOCATION_GROUP_BLOCKS).min(disk.blocks);
+            if first < end {
+                let first_rel = first - group_base;
+                let end_rel = end - group_base;
+                let start_word = (first_rel / 64) as usize;
+                let end_word = end_rel.div_ceil(64) as usize;
+                let g = &mut self.groups[group];
+                let mut found: Option<(u64, u64)> = None;
+                for word_idx in start_word..end_word {
+                    let off = word_idx * 8;
+                    let w_base = (word_idx as u64) * 64;
+                    let c_word = u64::from_le_bytes([
+                        g.committed[off],
+                        g.committed[off + 1],
+                        g.committed[off + 2],
+                        g.committed[off + 3],
+                        g.committed[off + 4],
+                        g.committed[off + 5],
+                        g.committed[off + 6],
+                        g.committed[off + 7],
+                    ]);
+                    let cur_word = u64::from_le_bytes([
+                        g.current[off],
+                        g.current[off + 1],
+                        g.current[off + 2],
+                        g.current[off + 3],
+                        g.current[off + 4],
+                        g.current[off + 5],
+                        g.current[off + 6],
+                        g.current[off + 7],
+                    ]);
+                    let mut free = !(c_word | cur_word);
+                    if first_rel > w_base {
+                        free &= u64::MAX << (first_rel - w_base);
+                    }
+                    if end_rel < w_base + 64 {
+                        free &= (1u64 << (end_rel - w_base)) - 1;
+                    }
+                    if let Some((start_rel, mut run)) = found {
+                        if free == 0 || (free & 1) == 0 {
+                            found = Some((start_rel, run));
+                            break;
+                        }
+                        let more = u64::from((!free).trailing_zeros()).min(count - run);
+                        let mask = if more == 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << more) - 1
+                        };
+                        let updated = cur_word | mask;
+                        g.current[off..off + 8].copy_from_slice(&updated.to_le_bytes());
+                        run += more;
+                        found = Some((start_rel, run));
+                        if run == count || more < 64 {
+                            break;
+                        }
+                    } else if free != 0 {
+                        let bit_pos = u64::from(free.trailing_zeros());
+                        let shifted = free >> bit_pos;
+                        let run = u64::from((!shifted).trailing_zeros()).min(count);
+                        let mask = if run == 64 {
+                            u64::MAX
+                        } else {
+                            ((1u64 << run) - 1) << bit_pos
+                        };
+                        let updated = cur_word | mask;
+                        g.current[off..off + 8].copy_from_slice(&updated.to_le_bytes());
+                        let start_rel = w_base + bit_pos;
+                        found = Some((start_rel, run));
+                        if run == count || bit_pos + run < 64 {
+                            break;
+                        }
+                    }
                 }
-                let mut run = 1;
-                while run < count && block + run < end && self.groups[group].free(block + run) {
-                    run += 1;
+                if let Some((start_rel, run)) = found {
+                    let block = group_base + start_rel;
+                    self.data_allocated += run;
+                    self.hint = block + run;
+                    return Ok((block, run));
                 }
-                for taken in block..block + run {
-                    set_bit(&mut self.groups[group].current, taken, true);
-                }
-                self.data_allocated += run;
-                self.hint = block + run;
-                return Ok((block, run));
             }
             group_index = next_group(group_index, groups);
             self.hint = group_index * ALLOCATION_GROUP_BLOCKS;
@@ -166,8 +242,17 @@ impl Txn {
     /// reclaims them; blocks this transaction allocated, which no committed
     /// root refers to, are free again at once.
     pub(crate) fn retire(&mut self, disk: &Disk, first: u64, count: u64) -> Result {
+        let mut cached: Option<(u64, usize)> = None;
         for block in first..first + count {
-            let group = self.group(disk, block / ALLOCATION_GROUP_BLOCKS)?;
+            let group_index = block / ALLOCATION_GROUP_BLOCKS;
+            let group = match cached {
+                Some((idx, pos)) if idx == group_index => pos,
+                _ => {
+                    let pos = self.group(disk, group_index)?;
+                    cached = Some((group_index, pos));
+                    pos
+                }
+            };
             if !bit(&self.groups[group].committed, block) {
                 set_bit(&mut self.groups[group].current, block, false);
                 self.data_allocated = self.data_allocated.saturating_sub(1);
@@ -264,8 +349,17 @@ impl Txn {
                 value[..4].copy_from_slice(&((count - take) as u32).to_le_bytes());
                 self.put(disk, TreeKind::Cleanup, &rest, &value)?;
             }
+            let mut cached: Option<(u64, usize)> = None;
             for block in *first..*first + *take {
-                let group = self.group(disk, block / ALLOCATION_GROUP_BLOCKS)?;
+                let group_index = block / ALLOCATION_GROUP_BLOCKS;
+                let group = match cached {
+                    Some((idx, pos)) if idx == group_index => pos,
+                    _ => {
+                        let pos = self.group(disk, group_index)?;
+                        cached = Some((group_index, pos));
+                        pos
+                    }
+                };
                 set_bit(&mut self.groups[group].current, block, false);
             }
             self.reclaimed += take;

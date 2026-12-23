@@ -1802,9 +1802,9 @@ fn swap_entries<D: BlockDevice>(
 }
 
 /// Create an empty object of `kind` under `parent` inside `transaction`. The
-/// edit validates everything before it changes the catalog and assigns the
-/// transaction's catalog root last, so a failure leaves the transaction as it
-/// found it apart from unreachable drafts.
+/// edit assigns the transaction's catalog root last, but it may change a
+/// batch's drafts in place before it fails, so the caller must `rewind` or
+/// discard the transaction on failure.
 pub(super) fn create_in<D: BlockDevice>(
     transaction: &mut Transaction<'_, D>,
     parent: ObjectId,

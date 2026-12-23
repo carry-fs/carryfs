@@ -24,8 +24,8 @@ use crate::read_cache::{READAHEAD, ReadCache};
 const MAX_RUN: usize = 1 << 20;
 /// Threads writing queued runs at once. On macOS one synchronous `pwritev`
 /// left a USB SSD idle between runs: a 3 GiB write ran at 216–220 MiB/s
-/// with one writer, 254–255 with two, and 246–259 with three. On Linux one
-/// writer avoids block-device inode lock contention across concurrent runs.
+/// with one writer, 254–255 with two, and 246–259 with three. Linux is
+/// unmeasured with more than one.
 #[cfg(target_os = "macos")]
 const WRITERS: usize = 2;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"))]

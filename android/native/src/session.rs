@@ -341,9 +341,11 @@ impl Session {
             let created = if directory {
                 with_space(volume, |v| v.create_directory(parent, name.clone()))
             } else {
-                with_space(volume, |v| v.create_file(parent, name.clone()))
-                    .and_then(|handle| volume.close_handle(handle))
-                    .and_then(|()| volume.lookup(parent, &name))
+                with_space(volume, |v| v.create_file(parent, name.clone())).and_then(|handle| {
+                    let object = volume.handle_object(&handle)?;
+                    volume.close_handle(handle)?;
+                    Ok(object)
+                })
             };
             match created {
                 Err(Error::NameCollision) => continue,

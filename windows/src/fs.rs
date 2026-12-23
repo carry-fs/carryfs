@@ -499,7 +499,7 @@ impl<D: BlockDevice> CarryFs<D> {
                     v.create_file_with(parent, name.clone(), new)
                 })
                 .map_err(|e| open_status(&e))?;
-                match s.volume.lookup(parent, &name) {
+                match s.volume.handle_object(&handle) {
                     Ok(object) => (object, handle),
                     // The file stays created, as after any failed publication-side step.
                     Err(e) => {

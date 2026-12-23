@@ -274,6 +274,35 @@ fn persistent_bad_sector_survives_crash_and_extraction_reports_only_the_gap() {
     }
 }
 
+/// The first scan of a file reads at most 64 records, extents before checksum
+/// groups. With 63 extents it ends exactly on the first group and must still
+/// go on to the second.
+#[test]
+fn inspection_reaches_every_group_when_the_first_scan_ends_on_one() {
+    for extents in [62, 63, 64] {
+        let mut volume = opened();
+        let handle = volume.create_file(ROOT, name("sparse")).unwrap();
+        // Every other unit, so no two extents join. Group 1 starts at unit 256.
+        for index in 0..extents - 1 {
+            let offset = index * 2 * UNIT_BYTES as u64;
+            volume.write(&handle, offset, &[0x11; 4096]).unwrap();
+        }
+        let tail = 256 * UNIT_BYTES as u64;
+        volume.write(&handle, tail, b"tail").unwrap();
+        volume.close_handle(handle).unwrap();
+        volume.sync().unwrap();
+
+        let device = FaultDevice::new(volume.into_model_image(), MountMode::ReadOnly);
+        let mut reader = Volume::open(device).unwrap();
+        let summary = reader.scrub(&mut |finding| panic!("{finding:?}")).unwrap();
+        assert_eq!(summary.verified_units, extents, "{extents} extents");
+        let mut output = RecoveryOutput::new();
+        reader.extract_to(ROOT, &mut output, &mut |_| {}).unwrap();
+        let recovered = std::fs::read(output.root.join("sparse")).unwrap();
+        assert_eq!(&recovered[tail as usize..], b"tail", "{extents} extents");
+    }
+}
+
 #[test]
 fn wrong_address_reads_and_payload_replay_fail_checksums_without_verified_output() {
     let mut volume = opened();

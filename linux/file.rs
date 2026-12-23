@@ -364,7 +364,11 @@ impl Batch {
         for unit in self.units.iter_mut() {
             unit.ok = status == 0 && unit.check(&self.uuid, self.object).is_ok();
         }
-        let find_unit = |units: &[Located], hint: &mut usize, target: u64| -> Option<&Located> {
+        fn find_unit<'a>(
+            units: &'a [Located],
+            hint: &mut usize,
+            target: u64,
+        ) -> Option<&'a Located> {
             while *hint < units.len() && units[*hint].index < target {
                 *hint += 1;
             }
@@ -374,7 +378,7 @@ impl Batch {
                 }
             }
             units.iter().find(|unit| unit.ok && unit.index == target)
-        };
+        }
         let mut hint = 0usize;
         for folio in self.folios.iter() {
             // SAFETY: The batch holds its folios locked.

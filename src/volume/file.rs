@@ -45,8 +45,8 @@ pub(super) struct Extent {
 }
 
 impl Extent {
-    /// Decode `record` if it is an extent of `object`.
-    fn of(object: u64, (key, value): &(Vec<u8>, Vec<u8>)) -> Result<Option<Self>> {
+    /// Decode a `(key, value)` slice pair if it is an extent of `object`.
+    pub(super) fn of_slices(object: u64, key: &[u8], value: &[u8]) -> Result<Option<Self>> {
         if key.len() != 17 || key[8] != 3 || u64_be(&key[..8])? != object {
             return Ok(None);
         }
@@ -65,9 +65,10 @@ impl Extent {
             )?,
             count,
             unwritten: u32::from_le_bytes(
-                value[12..16]
-                    .try_into()
-                    .map_err(|_| Error::Corrupt("extent flags"))?,
+                value
+                    .get(12..16)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or(Error::Corrupt("extent flags"))?,
             ) & EXTENT_UNWRITTEN
                 != 0,
         }))
@@ -95,14 +96,21 @@ impl Extent {
         object: u64,
         logical: u64,
     ) -> Result<Option<Self>> {
-        let Some(record) =
-            forest.floor(catalog, TreeKind::Catalog, &extent_key(object, logical))?
+        let Some(extent) = forest
+            .floor_with(
+                catalog,
+                TreeKind::Catalog,
+                &extent_key(object, logical),
+                |key, value| Self::of_slices(object, key, value),
+            )?
+            .flatten()
         else {
             return Ok(None);
         };
-        match Self::of(object, &record)? {
-            Some(extent) if extent.end()? > logical => Ok(Some(extent)),
-            _ => Ok(None),
+        if extent.end()? > logical {
+            Ok(Some(extent))
+        } else {
+            Ok(None)
         }
     }
 }
@@ -137,20 +145,25 @@ fn extents_from<D: BlockDevice>(
         Some(extent) => extent.end()?,
         None => logical,
     };
+    if next >= until {
+        return Ok(extents);
+    }
     // Extent keys end below the object's other records, so even an `until` of
     // `u64::MAX` copies no record of the files after a small one.
-    for record in forest.scan_before(
+    forest.scan_before_with(
         catalog,
         TreeKind::Catalog,
         &extent_key(object, next),
         Some(&extent_key(object, until)),
         AHEAD,
-    )? {
-        match Extent::of(object, &record)? {
-            Some(extent) => extents.push(extent),
-            None => break,
-        }
-    }
+        |key, value| match Extent::of_slices(object, key, value)? {
+            Some(extent) => {
+                extents.push(extent);
+                Ok(true)
+            }
+            None => Ok(false),
+        },
+    )?;
     Ok(extents)
 }
 
@@ -165,18 +178,20 @@ fn unit_extents<D: BlockDevice>(
         .into_iter()
         .collect();
     let limit = BLOCKS_PER_UNIT as usize;
-    for record in forest.scan_before(
+    forest.scan_before_with(
         catalog,
         TreeKind::Catalog,
         &extent_key(object, first + 1),
         Some(&extent_key(object, first + BLOCKS_PER_UNIT)),
         limit,
-    )? {
-        match Extent::of(object, &record)? {
-            Some(extent) if extent.logical < first + BLOCKS_PER_UNIT => extents.push(extent),
-            _ => break,
-        }
-    }
+        |key, value| match Extent::of_slices(object, key, value)? {
+            Some(extent) if extent.logical < first + BLOCKS_PER_UNIT => {
+                extents.push(extent);
+                Ok(true)
+            }
+            _ => Ok(false),
+        },
+    )?;
     Ok(extents)
 }
 
@@ -655,15 +670,17 @@ fn rewrite_units<'a, D: BlockDevice>(
             true
         } else {
             let catalog = transaction.catalog.clone();
-            match transaction.forest.floor(
-                &catalog,
-                TreeKind::Catalog,
-                &extent_key(change.object, last_logical),
-            )? {
-                Some(record) => match Extent::of(change.object, &record)? {
-                    Some(extent) => extent.end()? <= first_logical,
-                    None => true,
-                },
+            match transaction
+                .forest
+                .floor_with(
+                    &catalog,
+                    TreeKind::Catalog,
+                    &extent_key(change.object, last_logical),
+                    |key, value| Extent::of_slices(change.object, key, value),
+                )?
+                .flatten()
+            {
+                Some(extent) => extent.end()? <= first_logical,
                 None => true,
             }
         };
@@ -712,25 +729,30 @@ fn map_extents<D: BlockDevice>(
             && left.count + right.count <= u64::from(u32::MAX)
     };
     for mut run in mapped {
-        if let Some(next) = transaction.forest.lookup(
+        let next_key = extent_key(object, run.end()?);
+        if let Some(next) = transaction.forest.lookup_with(
             &transaction.catalog,
             TreeKind::Catalog,
-            &extent_key(object, run.end()?),
-        )? {
-            let next = Extent::of(object, &(extent_key(object, run.end()?).to_vec(), next))?
-                .ok_or(Error::Corrupt("extent record is malformed"))?;
-            if joins(&run, &next) {
-                remove(transaction, &extent_key(object, next.logical))?;
-                run.count += next.count;
-            }
+            &next_key,
+            |value| {
+                Extent::of_slices(object, &next_key, value)?
+                    .ok_or(Error::Corrupt("extent record is malformed"))
+            },
+        )? && joins(&run, &next)
+        {
+            remove(transaction, &extent_key(object, next.logical))?;
+            run.count += next.count;
         }
         if let Some(previous) = run.logical.checked_sub(1)
-            && let Some(record) = transaction.forest.floor(
-                &transaction.catalog,
-                TreeKind::Catalog,
-                &extent_key(object, previous),
-            )?
-            && let Some(previous) = Extent::of(object, &record)?
+            && let Some(previous) = transaction
+                .forest
+                .floor_with(
+                    &transaction.catalog,
+                    TreeKind::Catalog,
+                    &extent_key(object, previous),
+                    |key, value| Extent::of_slices(object, key, value),
+                )?
+                .flatten()
             && joins(&previous, &run)
         {
             run = Extent {
@@ -946,7 +968,7 @@ fn read_contiguous<D: BlockDevice>(
 ) -> Result<bool> {
     if !offset.is_multiple_of(UNIT_BYTES as u64)
         || !out.len().is_multiple_of(UNIT_BYTES)
-        || out.len() < 2 * UNIT_BYTES
+        || out.len() < UNIT_BYTES
     {
         return Ok(false);
     }
@@ -980,22 +1002,29 @@ fn read_contiguous<D: BlockDevice>(
         .ok_or(Error::Corrupt("data block offset overflow"))?;
     forest.read_data(device_offset, out, extent.device_end(), next_run)?;
     let first_unit = offset / UNIT_BYTES as u64;
-    let mut group = None;
+    let mut group_buf = [0u8; CHECKSUM_GROUP_BYTES];
+    let mut group_len: Option<usize> = None;
     for (index, unit_bytes) in out.chunks(UNIT_BYTES).enumerate() {
         let unit = first_unit + index as u64;
         if index == 0 || unit.is_multiple_of(UNITS_PER_GROUP) {
-            group = forest.lookup(
+            group_len = forest.lookup_with(
                 catalog,
                 TreeKind::Catalog,
                 &group_key(object, unit / UNITS_PER_GROUP),
+                |value| {
+                    if value.len() > CHECKSUM_GROUP_BYTES {
+                        return Err(Error::Corrupt("checksum group length"));
+                    }
+                    group_buf[..value.len()].copy_from_slice(value);
+                    Ok(value.len())
+                },
             )?;
         }
         let block = physical
             .checked_add(index as u64 * BLOCKS_PER_UNIT)
             .ok_or(Error::Corrupt("extent physical overflow"))?;
-        let crc = group
-            .as_deref()
-            .map(|group| checksum_slot(group, (unit % UNITS_PER_GROUP) as usize))
+        let crc = group_len
+            .map(|len| checksum_slot(&group_buf[..len], (unit % UNITS_PER_GROUP) as usize))
             .transpose()?
             .flatten()
             .ok_or(Error::Corruption {
@@ -1315,14 +1344,15 @@ impl<D: BlockDevice> Volume<D> {
 
     fn allocation_end_of(&mut self, object: ObjectId) -> Result<u64> {
         self.read_catalog(|forest, catalog| {
-            let record =
-                forest.floor(&catalog, TreeKind::Catalog, &extent_key(object.0, u64::MAX))?;
-            match record
-                .as_ref()
-                .map(|record| Extent::of(object.0, record))
-                .transpose()?
-                .flatten()
-            {
+            let extent = forest
+                .floor_with(
+                    &catalog,
+                    TreeKind::Catalog,
+                    &extent_key(object.0, u64::MAX),
+                    |key, value| Extent::of_slices(object.0, key, value),
+                )?
+                .flatten();
+            match extent {
                 Some(extent) => extent
                     .end()?
                     .checked_mul(BLOCK_BYTES as u64)

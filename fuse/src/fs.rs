@@ -1198,6 +1198,14 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
             if self.entry_ttl == NO_TTL {
                 flags |= InitFlags::FUSE_READDIRPLUS_AUTO;
             }
+            // Symlink targets are immutable in CarryFS, so Linux may cache
+            // readlink replies in the inode page cache when supported.
+            if config
+                .capabilities()
+                .contains(InitFlags::FUSE_CACHE_SYMLINKS)
+            {
+                flags |= InitFlags::FUSE_CACHE_SYMLINKS;
+            }
             config
                 .add_capabilities(flags)
                 .map_err(|_| io::Error::other("kernel lacks plus listings"))?;

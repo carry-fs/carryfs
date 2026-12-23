@@ -394,7 +394,8 @@ impl<D: BlockDevice> Volume<D> {
                     if let Some(progress) = scan.progress.as_mut() {
                         progress(scan.counts.bytes);
                     }
-                    if !has_more {
+                    // A scan cut off at `limit` may have stopped on this group.
+                    if !has_more && seen < limit {
                         break;
                     }
                     first_pass = false;

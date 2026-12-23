@@ -147,8 +147,15 @@ impl Leaf {
         self.spans.is_empty()
     }
 
+    #[inline(always)]
+    fn key_at(&self, span: Span) -> &[u8] {
+        let start = span.start as usize;
+        &self.bytes[start..start + usize::from(span.key)]
+    }
+
+    #[inline(always)]
     fn key(&self, index: usize) -> &[u8] {
-        self.record(index).0
+        self.key_at(self.spans[index])
     }
 
     fn record(&self, index: usize) -> (&[u8], &[u8]) {
@@ -176,13 +183,14 @@ impl Leaf {
     #[inline]
     fn search(&self, key: &[u8]) -> std::result::Result<usize, usize> {
         self.spans
-            .binary_search_by(|span| fast_cmp(self.at(*span).0, key))
+            .binary_search_by(|span| fast_cmp(self.key_at(*span), key))
     }
 
     /// The number of leading records whose keys satisfy `before`.
     #[inline]
     fn partition_point(&self, before: impl Fn(&[u8]) -> bool) -> usize {
-        self.spans.partition_point(|span| before(self.at(*span).0))
+        self.spans
+            .partition_point(|span| before(self.key_at(*span)))
     }
 
     /// The bytes record `index` takes in a page.
@@ -3739,6 +3747,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
     /// Encode each assigned draft at its block, and return with each page the
     /// node `load_disk` would rebuild from it, for the volume to cache once the
     /// publication commits.
+    #[cfg(any(test, feature = "fuzzing"))]
     pub fn encode(&self, assignments: &BTreeMap<usize, u64>) -> Result<Encoded> {
         let mut pages = Vec::with_capacity(assignments.len());
         let mut built = Vec::with_capacity(assignments.len());
@@ -3788,8 +3797,6 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                 node.edge.level,
                 node.edge.data_blocks,
             )?;
-            // The edge as `disk_page` rebuilds it: the minimum comes from the
-            // page's first record, not from the parent.
             let edge = Edge {
                 link: Link::Disk(reference),
                 minimum: slices
@@ -3807,6 +3814,91 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             #[cfg(debug_assertions)]
             self.assert_rebuilds(&page, reference, &node);
             pages.push((*block, page));
+            built.push(Built { reference, node });
+        }
+        Ok((pages, built))
+    }
+
+    /// Consuming-node encoder used by `Transaction::seal`: moves clean leaves
+    /// straight into `Built` instead of cloning every leaf buffer.
+    pub fn encode_mut(&mut self, assignments: &BTreeMap<usize, u64>) -> Result<Encoded> {
+        let mut pages = Vec::with_capacity(assignments.len());
+        let mut built = Vec::with_capacity(assignments.len());
+        for (&id, &block) in assignments {
+            let reference = TreeRef {
+                block,
+                generation: self.generation,
+            };
+            let (kind, level, data_blocks) = {
+                let node = self
+                    .nodes
+                    .get(id)
+                    .ok_or(Error::InvalidInput("unknown draft node"))?;
+                (node.kind, node.edge.level, node.edge.data_blocks)
+            };
+            let mut references = Vec::new();
+            let is_leaf = matches!(self.nodes[id].entries, Entries::Leaf(_));
+            let entries = if is_leaf {
+                let Entries::Leaf(records) = &mut self.nodes[id].entries else {
+                    unreachable!();
+                };
+                if records.dead == 0 {
+                    Entries::Leaf(std::mem::take(records))
+                } else {
+                    Entries::Leaf(records.clone())
+                }
+            } else {
+                let Entries::Branch(children) = &self.nodes[id].entries else {
+                    unreachable!();
+                };
+                let mut resolved = Vec::with_capacity(children.len());
+                for child in children.iter() {
+                    let child_ref = self.resolve(child, assignments)?;
+                    let mut bytes = [0; 16];
+                    bytes[..8].copy_from_slice(&child_ref.block.to_le_bytes());
+                    bytes[8..].copy_from_slice(&child_ref.generation.to_le_bytes());
+                    references.push(bytes);
+                    resolved.push(Edge {
+                        link: Link::Disk(child_ref),
+                        ..child.clone()
+                    });
+                }
+                Entries::Branch(resolved.into())
+            };
+            let slices: Vec<(&[u8], &[u8])> = match &entries {
+                Entries::Leaf(records) => records.slices(),
+                Entries::Branch(children) => children
+                    .iter()
+                    .zip(&references)
+                    .map(|(child, reference)| (child.minimum.as_ref(), &reference[..]))
+                    .collect(),
+            };
+            let page = encode_node(
+                reference,
+                &self.base.uuid,
+                kind,
+                &slices,
+                self.base.blocks,
+                level,
+                data_blocks,
+            )?;
+            let edge = Edge {
+                link: Link::Disk(reference),
+                minimum: slices
+                    .first()
+                    .map_or_else(|| Key::from(&[][..]), |(key, _)| Key::from(*key)),
+                level,
+                data_blocks,
+            };
+            drop(slices);
+            let node = Node {
+                kind,
+                entries,
+                edge,
+            };
+            #[cfg(debug_assertions)]
+            self.assert_rebuilds(&page, reference, &node);
+            pages.push((block, page));
             built.push(Built { reference, node });
         }
         Ok((pages, built))

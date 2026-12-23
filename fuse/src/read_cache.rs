@@ -12,8 +12,35 @@
 //! still verifies checksums on the bytes it gets back.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use carryfs_core::Result;
+
+/// Fast non-cryptographic hasher for trusted internal block-aligned offsets.
+#[derive(Default)]
+struct OffsetHasher(u64);
+
+impl Hasher for OffsetHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(byte);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 31)
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<OffsetHasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<OffsetHasher>>;
 
 const BLOCK: usize = 4096;
 /// One checksum unit, the granularity the core reads file data at (FORMAT.md).
@@ -33,7 +60,7 @@ pub struct ReadCache {
     /// last. A second one keeps a stream whose read jumped to a rewritten
     /// chunk elsewhere and came back.
     windows: VecDeque<(u64, Vec<u8>)>,
-    blocks: HashMap<u64, Box<[u8]>>,
+    blocks: FastMap<u64, Box<[u8]>>,
     /// Insertion order for eviction; may name blocks already removed.
     order: VecDeque<u64>,
 }
@@ -43,7 +70,7 @@ impl ReadCache {
         Self {
             byte_len,
             windows: VecDeque::new(),
-            blocks: HashMap::new(),
+            blocks: FastMap::default(),
             order: VecDeque::new(),
         }
     }
@@ -204,7 +231,7 @@ impl ReadCache {
 
     /// Fill `out` if every block it covers is cached.
     fn get(&self, offset: u64, out: &mut [u8]) -> bool {
-        if !Self::aligned(offset, out.len()) {
+        if self.blocks.is_empty() || !Self::aligned(offset, out.len()) {
             return false;
         }
         for (index, slot) in out.chunks_mut(BLOCK).enumerate() {
@@ -225,7 +252,10 @@ impl ReadCache {
         }
         for (index, block) in data.chunks(BLOCK).enumerate() {
             let at = offset + (index * BLOCK) as u64;
-            if self.blocks.insert(at, block.into()).is_none() {
+            if let Some(existing) = self.blocks.get_mut(&at) {
+                existing.copy_from_slice(block);
+            } else {
+                self.blocks.insert(at, block.into());
                 self.order.push_back(at);
             }
         }
@@ -240,7 +270,7 @@ impl ReadCache {
         // `forget` leaves stale names behind; drop them before they outgrow
         // the blocks they once named.
         if self.order.len() > 2 * CAPACITY {
-            let mut seen = HashSet::new();
+            let mut seen = FastSet::default();
             let blocks = &self.blocks;
             self.order
                 .retain(|at| blocks.contains_key(at) && seen.insert(*at));
@@ -248,6 +278,9 @@ impl ReadCache {
     }
 
     fn forget(&mut self, offset: u64, len: usize) {
+        if self.blocks.is_empty() {
+            return;
+        }
         let first = offset - offset % BLOCK as u64;
         let end = offset.saturating_add(len as u64);
         let mut at = first;

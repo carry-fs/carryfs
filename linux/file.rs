@@ -65,6 +65,16 @@ impl Unit {
     }
 }
 
+/// Last extent and checksum group looked up within one locked batch of units
+/// of the same file, sparing sequential readahead two B+tree searches per unit.
+#[derive(Default)]
+struct LocateCache {
+    /// Logical start, physical start, count, and whether unwritten.
+    extent: Option<(u64, u64, u64, bool)>,
+    /// Group index and stored value, empty for a group with no record.
+    group: Option<(u64, KVec<u8>)>,
+}
+
 /// The file being read: its object, and its size in the page cache, which
 /// bounds readahead.
 struct Source<'a> {
@@ -85,30 +95,67 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// The stored checksum of `unit`, or `None` for a hole.
-    fn checksum(&self, state: &State, unit: u64) -> Result<Option<u32>> {
-        let key = tree::numbered_key(self.object, tree::CHECKSUMS, unit / 256);
-        let slot = (unit % 256) as usize;
-        Ok(Tree::catalog(self.sb, state)
-            .get(&key, |group| checksum_slot(group, slot).map_err(errno))?
-            .flatten())
+    /// The stored checksum of `unit`, or `None` for a hole, reusing the last
+    /// checksum group read in `cache`.
+    fn checksum_cached(
+        &self,
+        state: &State,
+        unit: u64,
+        cache: &mut LocateCache,
+    ) -> Result<Option<u32>> {
+        let (group, slot) = (unit / 256, (unit % 256) as usize);
+        if let Some((cached, value)) = &cache.group {
+            if *cached == group {
+                return if value.is_empty() {
+                    Ok(None)
+                } else {
+                    checksum_slot(value, slot).map_err(errno)
+                };
+            }
+        }
+        let key = tree::numbered_key(self.object, tree::CHECKSUMS, group);
+        let mut value = KVec::new();
+        Tree::catalog(self.sb, state).get(&key, |found| tree::append(&mut value, found))?;
+        let crc = if value.is_empty() {
+            None
+        } else {
+            checksum_slot(&value, slot).map_err(errno)?
+        };
+        cache.group = Some((group, value));
+        Ok(crc)
     }
 
     /// The physical block of logical `block` and how many blocks after it
-    /// stay contiguous in its extent.
-    fn map(&self, state: &State, block: u64) -> Result<(u64, u64, bool)> {
+    /// stay contiguous in its extent, reusing the last extent in `cache`.
+    fn map_cached(
+        &self,
+        state: &State,
+        block: u64,
+        cache: &mut LocateCache,
+    ) -> Result<(u64, u64, bool)> {
+        let within = |(start, physical, count, unwritten): (u64, u64, u64, bool)| {
+            (block >= start && block - start < count)
+                .then(|| (physical + (block - start), count - (block - start), unwritten))
+        };
+        if let Some(found) = cache.extent.and_then(within) {
+            return Ok(found);
+        }
         let key = tree::numbered_key(self.object, tree::EXTENT, block);
-        let found = Tree::catalog(self.sb, state).floor(&key, |found, value| {
-            let owner = found.get(..9) == Some(&tree::prefix(self.object, tree::EXTENT)[..]);
-            let start = found
-                .get(9..17)
-                .and_then(|bytes| bytes.try_into().ok())
-                .map_or(0, u64::from_be_bytes);
-            let count = le_u64(value, 8) & u64::from(u32::MAX);
-            Ok((owner && block >= start && block - start < count)
-                .then(|| (le_u64(value, 0) + (block - start), count - (block - start), le_u64(value, 8) >> 32 != 0)))
-        })?;
-        found.flatten().ok_or_else(|| {
+        let extent = Tree::catalog(self.sb, state)
+            .floor(&key, |found, value| {
+                let owner = found.get(..9) == Some(&tree::prefix(self.object, tree::EXTENT)[..]);
+                Ok(owner.then(|| {
+                    (
+                        tree::be_u64(found, 9),
+                        le_u64(value, 0),
+                        le_u64(value, 8) & u64::from(u32::MAX),
+                        le_u64(value, 8) >> 32 != 0,
+                    )
+                }))
+            })?
+            .flatten();
+        cache.extent = extent;
+        extent.and_then(within).ok_or_else(|| {
             corrupt(
                 state.root.catalog.block,
                 Encoding::Corrupt("backed checksum unit has unmapped blocks"),
@@ -119,6 +166,20 @@ impl<'a> Source<'a> {
     /// Where `unit`'s blocks are, for a file whose stored size is `size`,
     /// with bounce pages to read them into. Called under the volume lock.
     fn locate(&self, state: &State, size: u64, unit: u64) -> Result<Located> {
+        self.locate_cached(state, size, unit, &mut LocateCache::default())
+    }
+
+    /// `locate` sharing extent and checksum-group lookups across a locked batch.
+    /// Written runs receive unzeroed bounce pages because the device read (or
+    /// `small_read`) fills all `BLOCK_BYTES` bytes before verification or copy;
+    /// unwritten runs (`physical == 0`) still allocate zeroed pages.
+    fn locate_cached(
+        &self,
+        state: &State,
+        size: u64,
+        unit: u64,
+        cache: &mut LocateCache,
+    ) -> Result<Located> {
         let start = unit * UNIT_BYTES as u64;
         let valid = size.saturating_sub(start).min(UNIT_BYTES as u64) as usize;
         let mut located = Located {
@@ -132,24 +193,30 @@ impl<'a> Source<'a> {
         let expected = if valid == 0 {
             None
         } else {
-            self.checksum(state, unit)?
+            self.checksum_cached(state, unit, cache)?
         };
         let Some(expected) = expected else {
             return Ok(located);
         };
         let blocks = valid.div_ceil(BLOCK_BYTES);
-        located.pages.reserve(blocks, GFP_KERNEL)?;
-        for _ in 0..blocks {
-            located
-                .pages
-                .push(Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?, GFP_KERNEL)?;
-        }
         let mut done = 0;
         while done < blocks {
-            let (physical, run, unwritten) = self.map(state, unit * UNIT_BLOCKS + done as u64)?;
+            let (physical, run, unwritten) =
+                self.map_cached(state, unit * UNIT_BLOCKS + done as u64, cache)?;
             let run = (run as usize).min(blocks - done);
             located.runs.push((if unwritten { 0 } else { physical }, run), GFP_KERNEL)?;
             done += run;
+        }
+        located.pages.reserve(blocks, GFP_KERNEL)?;
+        for &(physical, run) in located.runs.iter() {
+            let flags = if physical == 0 {
+                GFP_KERNEL | __GFP_ZERO
+            } else {
+                GFP_KERNEL
+            };
+            for _ in 0..run {
+                located.pages.push(Page::alloc_page(flags)?, GFP_KERNEL)?;
+            }
         }
         located.valid = valid;
         located.expected = expected;
@@ -297,18 +364,24 @@ impl Batch {
         for unit in self.units.iter_mut() {
             unit.ok = status == 0 && unit.check(&self.uuid, self.object).is_ok();
         }
-        let unit_of = |folio: &Folio| {
-            let block = folio.first_block();
-            let unit = self
-                .units
-                .iter()
-                .find(|unit| unit.ok && unit.index == block / UNIT_BLOCKS);
-            (unit, (block % UNIT_BLOCKS) as usize)
+        let find_unit = |units: &[Located], hint: &mut usize, target: u64| -> Option<&Located> {
+            while *hint < units.len() && units[*hint].index < target {
+                *hint += 1;
+            }
+            if let Some(unit) = units.get(*hint) {
+                if unit.index == target {
+                    return unit.ok.then_some(unit);
+                }
+            }
+            units.iter().find(|unit| unit.ok && unit.index == target)
         };
+        let mut hint = 0usize;
         for folio in self.folios.iter() {
             // SAFETY: The batch holds its folios locked.
             let folio = unsafe { Folio::from_raw(*folio) };
-            if let (Some(unit), first) = unit_of(folio) {
+            let block = folio.first_block();
+            let first = (block % UNIT_BLOCKS) as usize;
+            if let Some(unit) = find_unit(&self.units, &mut hint, block / UNIT_BLOCKS) {
                 for index in 0..folio.blocks() {
                     folio.with_block(index, |bytes| {
                         copy_block(&unit.pages, unit.valid, first + index, bytes)
@@ -319,10 +392,12 @@ impl Batch {
         if counted {
             volume::of(self.sb).lock().end_read();
         }
+        let mut end_hint = 0usize;
         for folio in self.folios.iter() {
             // SAFETY: As above; `read_folio` retries and reports failures.
             let folio = unsafe { Folio::from_raw(*folio) };
-            folio.end_read(unit_of(folio).0.is_some());
+            let target = folio.first_block() / UNIT_BLOCKS;
+            folio.end_read(find_unit(&self.units, &mut end_hint, target).is_some());
         }
     }
 }
@@ -360,13 +435,16 @@ fn read_batch(source: &Source<'_>, folios: KVec<*mut bindings::folio>) {
         let found = (|| -> Result {
             let size = source.stored_size(&state)?;
             batch.uuid = state.root.uuid;
+            let mut cache = LocateCache::default();
             let mut last = None;
             for position in 0..batch.folios.len() {
                 // SAFETY: Readahead folios are locked page-cache folios.
                 let folio = unsafe { Folio::from_raw(batch.folios[position]) };
                 let unit = folio.pos() / UNIT_BYTES as u64;
                 if last != Some(unit) {
-                    batch.units.push(source.locate(&state, size, unit)?, GFP_KERNEL)?;
+                    batch
+                        .units
+                        .push(source.locate_cached(&state, size, unit, &mut cache)?, GFP_KERNEL)?;
                     last = Some(unit);
                 }
             }

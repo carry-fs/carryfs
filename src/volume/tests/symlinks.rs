@@ -268,12 +268,15 @@ fn check_rejects_extents_under_a_symlink() {
                 .unwrap();
             entry[8] = 3;
             let mut catalog = transaction.catalog.clone();
-            for (key, value) in [(key.to_vec(), inode.encode()), (entry_key, entry)] {
+            for (key, value) in [
+                (key.as_slice(), &*inode.encode()),
+                (&*entry_key, entry.as_slice()),
+            ] {
                 catalog = transaction.forest.put(
                     catalog,
                     crate::format::TreeKind::Catalog,
-                    &key,
-                    &value,
+                    key,
+                    value,
                 )?;
             }
             transaction.catalog = catalog;

@@ -219,22 +219,29 @@ impl BlockDevice for FaultDevice {
         if self.mode != MountMode::ReadWrite {
             return Err(Error::ReadOnly);
         }
-        if data.len() != BLOCK_BYTES || !offset.is_multiple_of(BLOCK_BYTES as u64) {
+        if data.is_empty()
+            || !data.len().is_multiple_of(BLOCK_BYTES)
+            || !offset.is_multiple_of(BLOCK_BYTES as u64)
+        {
             return Err(Error::InvalidInput("model requires full pages"));
         }
-        let block = offset / BLOCK_BYTES as u64;
-        self.geometry.block_offset(block)?;
-        let mut page = Page(Box::new([0; BLOCK_BYTES]));
-        page.0.copy_from_slice(data);
-        let mut media = self.media.borrow_mut();
-        media.events.push(Event::Write(block));
-        let landed = match media.redirected_write {
-            Some((requested, landed)) if requested == block => landed,
-            _ => block,
-        };
-        self.geometry.block_offset(landed)?;
-        media.pending.push((landed, page));
-        media.finish_event()
+        let first = offset / BLOCK_BYTES as u64;
+        for (index, chunk) in data.as_chunks::<BLOCK_BYTES>().0.iter().enumerate() {
+            let block = first + index as u64;
+            self.geometry.block_offset(block)?;
+            let mut page = Page(Box::new([0; BLOCK_BYTES]));
+            page.0.copy_from_slice(chunk);
+            let mut media = self.media.borrow_mut();
+            media.events.push(Event::Write(block));
+            let landed = match media.redirected_write {
+                Some((requested, landed)) if requested == block => landed,
+                _ => block,
+            };
+            self.geometry.block_offset(landed)?;
+            media.pending.push((landed, page));
+            media.finish_event()?;
+        }
+        Ok(())
     }
     fn flush_durable(&mut self) -> Result<()> {
         if self.mode != MountMode::ReadWrite {

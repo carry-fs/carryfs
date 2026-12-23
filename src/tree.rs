@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
+#[cfg(debug_assertions)]
+use crate::format::decode_page;
 use crate::format::{
-    BLOCK_BYTES, Page, Root, TreeKind, TreeRef, decode_page, encode_node, leaf_data_blocks,
-    leaf_record_blocks,
+    BLOCK_BYTES, Page, Root, TreeKind, TreeRef, encode_node, leaf_data_blocks, leaf_record_blocks,
 };
 use crate::{BlockDevice, Error, Result};
 
@@ -69,6 +70,33 @@ impl Clone for Leaf {
     }
 }
 
+/// Fast lexicographic byte comparison using an 8-byte big-endian prefix.
+/// Catalog, allocation, and cleanup keys begin with fixed-width 8-byte fields,
+/// so comparing the leading `u64` avoids libc `memcmp` calls on almost every
+/// binary-search step.
+#[inline(always)]
+fn fast_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    if a.len() >= 8 && b.len() >= 8 {
+        let aw = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+        let bw = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        if aw != bw {
+            return aw.cmp(&bw);
+        }
+        let a = &a[8..];
+        let b = &b[8..];
+        if a.len() >= 8 && b.len() >= 8 {
+            let aw2 = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+            let bw2 = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            if aw2 != bw2 {
+                return aw2.cmp(&bw2);
+            }
+            return a[8..].cmp(&b[8..]);
+        }
+        return a.cmp(b);
+    }
+    a.cmp(b)
+}
+
 impl Leaf {
     fn from_records<'a>(records: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<Self> {
         let mut leaf = Self::default();
@@ -95,6 +123,22 @@ impl Leaf {
         Ok(leaf)
     }
 
+    /// Build a `Leaf` directly from an on-disk `PageView` without an
+    /// intermediate `Vec<(&[u8], &[u8])>` allocation.
+    fn from_view(view: &carryfs_ondisk::format::PageView<'_>) -> Result<Self> {
+        let count = view.len();
+        let payload = view.payload_len().saturating_sub(4 * count);
+        let mut leaf = Self {
+            bytes: Vec::with_capacity(payload),
+            spans: Vec::with_capacity(count),
+            dead: 0,
+        };
+        for (key, value) in view.records() {
+            leaf.push(key, value)?;
+        }
+        Ok(leaf)
+    }
+
     fn len(&self) -> usize {
         self.spans.len()
     }
@@ -111,6 +155,7 @@ impl Leaf {
         self.at(self.spans[index])
     }
 
+    #[inline(always)]
     fn at(&self, span: Span) -> (&[u8], &[u8]) {
         let start = span.start as usize;
         let value = start + usize::from(span.key);
@@ -128,12 +173,14 @@ impl Leaf {
         self.iter().collect()
     }
 
+    #[inline]
     fn search(&self, key: &[u8]) -> std::result::Result<usize, usize> {
         self.spans
-            .binary_search_by(|span| self.at(*span).0.cmp(key))
+            .binary_search_by(|span| fast_cmp(self.at(*span).0, key))
     }
 
     /// The number of leading records whose keys satisfy `before`.
+    #[inline]
     fn partition_point(&self, before: impl Fn(&[u8]) -> bool) -> usize {
         self.spans.partition_point(|span| before(self.at(*span).0))
     }
@@ -191,8 +238,17 @@ impl Leaf {
             self.bytes[at..at + value.len()].copy_from_slice(value);
             return Ok(());
         }
-        let key = self.bytes[start..start + usize::from(old.key)].to_vec();
-        self.spans[index] = self.store(&key, value)?;
+        let new_start = u32::try_from(self.bytes.len()).map_err(|_| Error::LimitExceeded)?;
+        let new_value =
+            u16::try_from(value.len()).map_err(|_| Error::InvalidInput("oversized record"))?;
+        self.bytes
+            .extend_from_within(start..start + usize::from(old.key));
+        self.bytes.extend_from_slice(value);
+        self.spans[index] = Span {
+            start: new_start,
+            key: old.key,
+            value: new_value,
+        };
         self.dead += usize::from(old.key) + usize::from(old.value);
         Ok(())
     }
@@ -338,10 +394,10 @@ impl LeafWalk {
                 .block
                 .checked_mul(BLOCK_BYTES as u64)
                 .ok_or(Error::Corrupt("tree page offset overflow"))?;
-            let mut page = Page(Box::new([0; BLOCK_BYTES]));
-            device.read_metadata_exact_at(offset, &mut page.0[..])?;
-            let decoded = decode_page(
-                &page.0[..],
+            let mut page = [0u8; BLOCK_BYTES];
+            device.read_metadata_exact_at(offset, &mut page)?;
+            let decoded = carryfs_ondisk::format::decode_page(
+                &page,
                 reference,
                 &root.uuid,
                 self.kind,
@@ -353,7 +409,7 @@ impl LeafWalk {
                 leaves.push(CheckedLeaf {
                     reference,
                     kind: self.kind,
-                    records: Leaf::from_page(&decoded.records)?,
+                    records: Leaf::from_view(&decoded)?,
                     data_blocks: decoded.data_blocks,
                 });
                 continue;
@@ -361,7 +417,7 @@ impl LeafWalk {
             let first = self.pending.len();
             // Hint the children in runs of adjacent blocks, as `load_disk` does.
             let mut run: Option<(u64, usize)> = None;
-            for (_, value) in &decoded.records {
+            for (_, value) in decoded.records() {
                 let child = tree_ref(value)?;
                 if child.generation > reference.generation {
                     return Err(Error::Corrupt("child generation exceeds parent"));
@@ -561,11 +617,31 @@ pub(crate) struct Edge {
 /// file creation's time. So a copy shares `base` and holds only the children
 /// it replaced since, and gets a base of its own once those pass `PATCHES`
 /// or the children's number changes.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Branch {
     base: Arc<[Edge]>,
     /// Replaced children by index. They hide `base` at the same index.
     patches: Vec<(usize, Edge)>,
+    /// True when no patch has changed a child's `minimum` key relative to
+    /// `base`, allowing binary search to read `base` directly without scanning
+    /// `patches`.
+    minimums_clean: bool,
+}
+
+impl Clone for Branch {
+    fn clone(&self) -> Self {
+        let mut patches = if self.patches.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity((self.patches.len() + 1).min(PATCHES))
+        };
+        patches.extend_from_slice(&self.patches);
+        Self {
+            base: Arc::clone(&self.base),
+            patches,
+            minimums_clean: self.minimums_clean,
+        }
+    }
 }
 
 /// Replaced children a branch holds before it copies its base.
@@ -576,6 +652,7 @@ impl From<Vec<Edge>> for Branch {
         Self {
             base: children.into(),
             patches: Vec::new(),
+            minimums_clean: true,
         }
     }
 }
@@ -613,6 +690,7 @@ impl Branch {
     }
 
     /// The number of leading children that satisfy `before`.
+    #[inline]
     fn partition_point(&self, before: impl Fn(&Edge) -> bool) -> usize {
         if self.patches.is_empty() {
             return self.base.partition_point(before);
@@ -629,20 +707,46 @@ impl Branch {
         low
     }
 
+    /// Number of leading children whose `minimum` satisfies `before`.
+    /// When no patch has changed a child's `minimum`, searches `base` directly.
+    #[inline]
+    fn partition_point_minimum(&self, before: impl Fn(&[u8]) -> bool) -> usize {
+        if self.minimums_clean || self.patches.is_empty() {
+            return self.base.partition_point(|child| before(&child.minimum));
+        }
+        let (mut low, mut high) = (0, self.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if before(&self[middle].minimum) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+
     fn into_vec(self) -> Vec<Edge> {
         self.iter().cloned().collect()
     }
 
     /// Replace the child at `index`, in the base when no other version shares it.
-    fn set(&mut self, index: usize, child: Edge) {
+    fn set(&mut self, index: usize, child: Edge, same_minimum: bool) {
         if let Some(base) = Arc::get_mut(&mut self.base) {
             for (at, patch) in self.patches.drain(..) {
                 base[at] = patch;
             }
             base[index] = child;
+            self.minimums_clean = true;
         } else if let Some((_, patch)) = self.patches.iter_mut().find(|(at, _)| *at == index) {
+            if !same_minimum {
+                self.minimums_clean = false;
+            }
             *patch = child;
         } else if self.patches.len() < PATCHES {
+            if !same_minimum {
+                self.minimums_clean = false;
+            }
             self.patches.push((index, child));
         } else {
             let mut children = std::mem::take(self).into_vec();
@@ -706,6 +810,29 @@ impl Node {
     }
 }
 
+/// File data queued for a contiguous run of whole 4 KiB pages.
+enum DataBytes<'a> {
+    Owned(Vec<u8>),
+    /// Borrowed directly from the caller's write buffer; sent before `suspend()`.
+    Borrowed(&'a [u8]),
+}
+
+impl DataBytes<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.len(),
+            Self::Borrowed(bytes) => bytes.len(),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Borrowed(bytes) => bytes,
+        }
+    }
+}
+
 pub(crate) struct Forest<'a, D> {
     pub device: &'a mut D,
     pub base: &'a Root,
@@ -718,12 +845,14 @@ pub(crate) struct Forest<'a, D> {
     reads: usize,
     drafts: usize,
     cache: Option<&'a mut Cache>,
-    /// File data pages the current operation wrote, in order, and their
-    /// positions by block. Reads of these blocks are served from here. An
-    /// eager plan publishes them; a batch sends them once it accepts the
-    /// operation (`send_data`), so a refused one never reaches the device.
-    data: Vec<(u64, Page)>,
-    data_index: BTreeMap<u64, usize>,
+    /// File data runs the current operation wrote, in order: `(first_block, bytes)`
+    /// where `bytes.len()` is a positive multiple of `BLOCK_BYTES`. Reads of
+    /// these blocks are served from here. An eager plan publishes them; a batch
+    /// sends them once it accepts the operation (`send_data`), so a refused one
+    /// never reaches the device.
+    data_runs: Vec<(u64, DataBytes<'a>)>,
+    /// Total 4 KiB pages currently held in `data_runs`.
+    held_data_pages: usize,
     /// Data pages this batch has already sent to the device.
     sent: usize,
     /// Drafts left after the last `compact`.
@@ -763,7 +892,8 @@ pub(crate) struct Mark {
     retired: usize,
     reads: usize,
     drafts: usize,
-    data: usize,
+    data_runs: usize,
+    held_data_pages: usize,
 }
 
 /// What a removal descent did to the node it visited.
@@ -793,8 +923,8 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             retired_log: Vec::new(),
             reads: 0,
             drafts: 0,
-            data: Vec::new(),
-            data_index: BTreeMap::new(),
+            data_runs: Vec::new(),
+            held_data_pages: 0,
             sent: 0,
             compacted: 0,
             owned: 0,
@@ -824,8 +954,8 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             retired_log: Vec::new(),
             reads: drafts.reads,
             drafts: drafts.drafts,
-            data: Vec::new(),
-            data_index: BTreeMap::new(),
+            data_runs: Vec::new(),
+            held_data_pages: 0,
             sent: drafts.sent,
             compacted: drafts.compacted,
         })
@@ -842,6 +972,11 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             sent: self.sent,
             compacted: self.compacted,
         }
+    }
+
+    /// Whether `compact` would run for `at_least`.
+    pub fn needs_compact(&self, at_least: usize) -> bool {
+        self.nodes.len() >= at_least && self.nodes.len() >= 2 * self.compacted
     }
 
     /// Drop drafts that no longer hang from `roots` and renumber the rest.
@@ -918,7 +1053,8 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             retired: self.retired_log.len(),
             reads: self.reads,
             drafts: self.drafts,
-            data: self.data.len(),
+            data_runs: self.data_runs.len(),
+            held_data_pages: self.held_data_pages,
         }
     }
 
@@ -931,9 +1067,8 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         }
         self.reads = mark.reads;
         self.drafts = mark.drafts;
-        for (block, _) in self.data.drain(mark.data..) {
-            self.data_index.remove(&block);
-        }
+        self.data_runs.truncate(mark.data_runs);
+        self.held_data_pages = mark.held_data_pages;
     }
 
     /// Page loads counted against this transaction. A read-only operation on
@@ -948,22 +1083,46 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
 
     /// Queue a data page for `block`, once.
     pub fn write_data(&mut self, block: u64, page: Page) -> Result<()> {
-        if self.data_index.contains_key(&block) {
-            return Err(Error::InvalidInput("data block written twice in a plan"));
+        self.write_data_run(block, (page.0 as Box<[u8]>).into_vec())
+    }
+
+    /// Queue a contiguous run of whole 4 KiB data pages starting at `block`.
+    pub fn write_data_run(&mut self, block: u64, bytes: Vec<u8>) -> Result<()> {
+        self.push_data_run(block, DataBytes::Owned(bytes))
+    }
+
+    /// Queue a borrowed contiguous run of whole 4 KiB data pages starting at `block`.
+    pub fn write_data_slice(&mut self, block: u64, bytes: &'a [u8]) -> Result<()> {
+        self.push_data_run(block, DataBytes::Borrowed(bytes))
+    }
+
+    fn push_data_run(&mut self, block: u64, bytes: DataBytes<'a>) -> Result<()> {
+        if bytes.len() == 0 || !bytes.len().is_multiple_of(BLOCK_BYTES) {
+            return Err(Error::InvalidInput("data run is not whole pages"));
         }
-        self.data_index.insert(block, self.data.len());
-        self.data.push((block, page));
+        let pages = bytes.len() / BLOCK_BYTES;
+        let end = block
+            .checked_add(pages as u64)
+            .ok_or(Error::InvalidInput("data block offset overflow"))?;
+        for (existing_start, existing_bytes) in &self.data_runs {
+            let existing_end = *existing_start + (existing_bytes.len() / BLOCK_BYTES) as u64;
+            if block < existing_end && *existing_start < end {
+                return Err(Error::InvalidInput("data block written twice in a plan"));
+            }
+        }
+        self.data_runs.push((block, bytes));
+        self.held_data_pages += pages;
         Ok(())
     }
 
     /// Data pages held for the current plan plus those the batch sent.
     pub fn data_pages(&self) -> usize {
-        self.data.len() + self.sent
+        self.held_data_pages + self.sent
     }
 
     /// Data pages held for the current plan.
     pub fn held_pages(&self) -> usize {
-        self.data.len()
+        self.held_data_pages
     }
 
     /// Data pages the batch sent before this plan was sealed.
@@ -977,20 +1136,59 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
     /// the flush that precedes the plan's roots. The device returns them to
     /// later reads.
     pub fn send_data(&mut self) -> Result<()> {
-        self.data_index.clear();
-        for (block, page) in std::mem::take(&mut self.data) {
+        self.held_data_pages = 0;
+        for (block, bytes) in std::mem::take(&mut self.data_runs) {
+            let pages = bytes.len() / BLOCK_BYTES;
             let offset = block
                 .checked_mul(BLOCK_BYTES as u64)
                 .ok_or(Error::InvalidInput("data block offset overflow"))?;
-            self.device.write_page(offset, page.0)?;
-            self.sent += 1;
+            match bytes {
+                DataBytes::Borrowed(slice) => {
+                    self.device.write_all_at(offset, slice)?;
+                }
+                DataBytes::Owned(bytes) => {
+                    if pages == 1 {
+                        let page: Box<[u8; BLOCK_BYTES]> = bytes
+                            .into_boxed_slice()
+                            .try_into()
+                            .map_err(|_| Error::InvalidInput("data page length"))?;
+                        self.device.write_page(offset, page)?;
+                    } else {
+                        self.device.write_all_at(offset, &bytes)?;
+                    }
+                }
+            }
+            self.sent += pages;
         }
         Ok(())
     }
 
     pub fn take_data(&mut self) -> Vec<(u64, Page)> {
-        self.data_index.clear();
-        std::mem::take(&mut self.data)
+        let mut out = Vec::with_capacity(self.held_data_pages);
+        self.held_data_pages = 0;
+        for (start, bytes) in std::mem::take(&mut self.data_runs) {
+            match bytes {
+                DataBytes::Owned(bytes) if bytes.len() == BLOCK_BYTES => {
+                    if let Ok(page) = bytes.into_boxed_slice().try_into() {
+                        out.push((start, Page(page)));
+                        continue;
+                    }
+                    unreachable!("verified BLOCK_BYTES length");
+                }
+                other => {
+                    for (index, chunk) in other
+                        .as_slice()
+                        .as_chunks::<BLOCK_BYTES>()
+                        .0
+                        .iter()
+                        .enumerate()
+                    {
+                        out.push((start + index as u64, Page::from_prefix(chunk)));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Read file data at `offset`, seeing pages this transaction queued but has
@@ -1005,12 +1203,25 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         run_end: u64,
         next_run: Option<u64>,
     ) -> Result<()> {
+        if self.data_runs.is_empty() {
+            return self
+                .device
+                .read_data_exact_at(offset, out, run_end, next_run);
+        }
         let block_bytes = BLOCK_BYTES as u64;
         let first = offset / block_bytes;
         let end = offset
             .saturating_add(out.len() as u64)
             .div_ceil(block_bytes);
-        let queued = self.data_index.range(first..end).count() as u64;
+        let mut queued = 0u64;
+        for (run_start, run_bytes) in &self.data_runs {
+            let run_end_block = *run_start + (run_bytes.len() / BLOCK_BYTES) as u64;
+            let low = (*run_start).max(first);
+            let high = run_end_block.min(end);
+            if low < high {
+                queued += high - low;
+            }
+        }
         if queued < end - first {
             self.device
                 .read_data_exact_at(offset, out, run_end, next_run)?;
@@ -1018,13 +1229,18 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         if queued == 0 {
             return Ok(());
         }
-        for (&block, &at) in self.data_index.range(first..end) {
-            let page = &self.data[at].1.0;
-            let low = (block * block_bytes).max(offset);
-            let high = ((block + 1) * block_bytes).min(offset + out.len() as u64);
-            out[(low - offset) as usize..(high - offset) as usize].copy_from_slice(
-                &page[(low - block * block_bytes) as usize..(high - block * block_bytes) as usize],
-            );
+        let out_end = offset + out.len() as u64;
+        for (run_start, run_bytes) in &self.data_runs {
+            let run_byte_start = *run_start * block_bytes;
+            let run_byte_end = run_byte_start + run_bytes.len() as u64;
+            let low = run_byte_start.max(offset);
+            let high = run_byte_end.min(out_end);
+            if low < high {
+                out[(low - offset) as usize..(high - offset) as usize].copy_from_slice(
+                    &run_bytes.as_slice()
+                        [(low - run_byte_start) as usize..(high - run_byte_start) as usize],
+                );
+            }
         }
         Ok(())
     }
@@ -1039,15 +1255,14 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
 
     fn disk_page(&mut self, reference: TreeRef, kind: TreeKind) -> Result<(Edge, Leaf)> {
         self.count_read()?;
-        let mut page = Page(Box::new([0; BLOCK_BYTES]));
+        let mut page = [0u8; BLOCK_BYTES];
         let offset = reference
             .block
             .checked_mul(BLOCK_BYTES as u64)
             .ok_or(Error::Corrupt("tree page offset overflow"))?;
-        self.device
-            .read_metadata_exact_at(offset, &mut page.0[..])?;
-        let decoded = decode_page(
-            &page.0[..],
+        self.device.read_metadata_exact_at(offset, &mut page)?;
+        let decoded = carryfs_ondisk::format::decode_page(
+            &page,
             reference,
             &self.base.uuid,
             kind,
@@ -1055,7 +1270,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             None,
             self.base.blocks,
         )?;
-        let records = Leaf::from_page(&decoded.records)?;
+        let records = Leaf::from_view(&decoded)?;
         Ok((
             Edge {
                 link: Link::Disk(reference),
@@ -1195,6 +1410,17 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             edge: node.edge.clone(),
         };
         Ok(std::mem::replace(node, taken))
+    }
+
+    /// Put an unmodified node back into its owned draft slot after `take`,
+    /// when an operation decides not to replace it (e.g. `Absent` / `EmptiesLeaf`).
+    fn restore(&mut self, edge: &Edge, node: Node) {
+        if let Link::Draft(id) = edge.link
+            && id >= self.owned
+            && let Some(slot) = self.nodes.get_mut(id)
+        {
+            *slot = node;
+        }
     }
 
     fn load_disk(&mut self, reference: TreeRef, edge: &Edge, kind: TreeKind) -> Result<Node> {
@@ -1410,6 +1636,22 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         self.lookup_with(root, kind, key, |value| Ok(value.to_vec()))
     }
 
+    /// Point lookup starting from a published disk root, checking the finger
+    /// cache before resolving the root node summary.
+    pub fn lookup_root_with<T>(
+        &mut self,
+        root_ref: TreeRef,
+        kind: TreeKind,
+        key: &[u8],
+        mut read: impl FnMut(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if let Some(found) = self.lookup_at_finger_ref(root_ref, kind, key, &mut read)? {
+            return found.transpose();
+        }
+        let root = self.root(root_ref, kind)?;
+        self.lookup_with(&root, kind, key, read)
+    }
+
     /// Decode a value while its leaf is borrowed, avoiding an intermediate copy.
     pub fn lookup_with<T>(
         &mut self,
@@ -1418,7 +1660,9 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         key: &[u8],
         mut read: impl FnMut(&[u8]) -> Result<T>,
     ) -> Result<Option<T>> {
-        if let Some(found) = self.lookup_at_finger(root, kind, key, &mut read)? {
+        if let Link::Disk(root_ref) = root.link
+            && let Some(found) = self.lookup_at_finger_ref(root_ref, kind, key, &mut read)?
+        {
             return found.transpose();
         }
         let mut edge = root.clone();
@@ -1433,7 +1677,8 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                         .map(|index| read(records.record(index).1)),
                 )),
                 Entries::Branch(children) => {
-                    let index = children.partition_point(|child| child.minimum.as_ref() <= key);
+                    let index =
+                        children.partition_point_minimum(|minimum| fast_cmp(minimum, key).is_le());
                     match index.checked_sub(1) {
                         Some(index) => Ok(children[index].clone()),
                         None => Err(None),
@@ -1460,14 +1705,14 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
     /// the leaf's first and last keys. Leaves of one tree hold disjoint key
     /// ranges, so the key is in that leaf or nowhere. `None` means the
     /// descent has to run.
-    fn lookup_at_finger<T>(
+    fn lookup_at_finger_ref<T>(
         &mut self,
-        root: &Edge,
+        root: TreeRef,
         kind: TreeKind,
         key: &[u8],
         read: &mut impl FnMut(&[u8]) -> T,
     ) -> Result<Option<Option<T>>> {
-        let (Link::Disk(root), Some(cache)) = (root.link, self.cache.as_deref()) else {
+        let Some(cache) = self.cache.as_deref() else {
             return Ok(None);
         };
         let Some(finger) = cache
@@ -1486,7 +1731,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         let Some(last) = records.len().checked_sub(1) else {
             return Ok(None);
         };
-        if key < records.key(0) || key > records.key(last) {
+        if fast_cmp(key, records.key(0)).is_lt() || fast_cmp(key, records.key(last)).is_gt() {
             return Ok(None);
         }
         let found = records
@@ -1503,7 +1748,8 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         loop {
             let step = self.read_node(&edge, kind, |node| match &node.entries {
                 Entries::Leaf(records) => {
-                    let index = records.partition_point(|candidate| candidate <= key);
+                    let index =
+                        records.partition_point(|candidate| fast_cmp(candidate, key).is_le());
                     Err(index.checked_sub(1).map(|index| {
                         let (key, value) = records.record(index);
                         (key.to_vec(), value.to_vec())
@@ -1512,7 +1758,8 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                 // Each child's minimum is at most `key` and the next child's
                 // exceeds it, so the floor lies in this child.
                 Entries::Branch(children) => {
-                    let index = children.partition_point(|child| child.minimum.as_ref() <= key);
+                    let index =
+                        children.partition_point_minimum(|minimum| fast_cmp(minimum, key).is_le());
                     match index.checked_sub(1) {
                         Some(index) => Ok(children[index].clone()),
                         None => Err(None),
@@ -1547,61 +1794,84 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         end: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<Record>> {
-        let past = |key: &[u8]| end.is_some_and(|end| key >= end);
+        let mut out = Vec::new();
+        self.scan_before_with(root, kind, start, end, limit, |key, value| {
+            out.push((key.to_vec(), value.to_vec()));
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// Streaming version of `scan_before` that visits `(key, value)` slices
+    /// directly in each borrowed leaf without allocating `Vec<Record>`.
+    /// Returning `Ok(false)` from `visit` stops the scan early.
+    pub fn scan_before_with(
+        &mut self,
+        root: &Edge,
+        kind: TreeKind,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let past = |key: &[u8]| end.is_some_and(|end| fast_cmp(key, end).is_ge());
         if limit > 64 {
             return Err(Error::LimitExceeded);
         }
-        let mut out = Vec::new();
+        let mut count = 0usize;
+        let mut last_key: Option<Key> = None;
         let mut pending = vec![root.clone()];
         let mut ended = false;
         while let Some(edge) = pending.pop() {
-            if out.len() == limit || ended {
+            if count == limit || ended {
                 break;
             }
-            let overlap = self.read_node(&edge, kind, |node| match &node.entries {
-                Entries::Leaf(records) => {
-                    // A leaf's keys ascend, so skip to the first one at or
-                    // past `start` instead of comparing each.
-                    let first = records.partition_point(|key| key < start);
-                    for (key, value) in records.iter().skip(first) {
-                        if past(key) {
-                            ended = true;
-                            break;
+            let step = self.read_node(&edge, kind, |node| -> Result<()> {
+                match &node.entries {
+                    Entries::Leaf(records) => {
+                        // A leaf's keys ascend, so skip to the first one at or
+                        // past `start` instead of comparing each.
+                        let first = records.partition_point(|key| fast_cmp(key, start).is_lt());
+                        for (key, value) in records.iter().skip(first) {
+                            if past(key) {
+                                ended = true;
+                                break;
+                            }
+                            if last_key
+                                .as_ref()
+                                .is_some_and(|last| fast_cmp(last.as_ref(), key).is_ge())
+                            {
+                                return Err(Error::Corrupt("overlapping child key ranges"));
+                            }
+                            last_key = Some(Key::from(key));
+                            count += 1;
+                            if !visit(key, value)? || count == limit {
+                                ended = true;
+                                break;
+                            }
                         }
-                        if out
-                            .last()
-                            .is_some_and(|last: &Record| last.0.as_slice() >= key)
-                        {
-                            return true;
-                        }
-                        out.push((key.to_vec(), value.to_vec()));
-                        if out.len() == limit {
-                            break;
-                        }
+                        Ok(())
                     }
-                    false
-                }
-                Entries::Branch(children) => {
-                    let first = children
-                        .partition_point(|child| child.minimum.as_ref() <= start)
-                        .saturating_sub(1);
-                    let last = children.partition_point(|child| !past(&child.minimum));
-                    // Each child after the first holds its minimum, a key past
-                    // `start`, so one child per record still wanted is enough.
-                    let wanted = first + 1 + (limit - out.len());
-                    pending.extend(
-                        (first.min(last)..last.min(wanted))
-                            .rev()
-                            .map(|index| children[index].clone()),
-                    );
-                    false
+                    Entries::Branch(children) => {
+                        let first = children
+                            .partition_point_minimum(|minimum| fast_cmp(minimum, start).is_le())
+                            .saturating_sub(1);
+                        let last = children.partition_point_minimum(|minimum| !past(minimum));
+                        // Each child after the first holds its minimum, a key past
+                        // `start`, so one child per record still wanted is enough.
+                        let wanted = first + 1 + (limit - count);
+                        pending.extend(
+                            (first.min(last)..last.min(wanted))
+                                .rev()
+                                .map(|index| children[index].clone()),
+                        );
+                        Ok(())
+                    }
                 }
             })?;
-            if overlap {
-                return Err(Error::Corrupt("overlapping child key ranges"));
-            }
+            step?;
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn split(
@@ -1753,11 +2023,15 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                 // it encodes, so only the new record needs checking here.
                 let mut total = node.edge.data_blocks;
                 let new = leaf_record_blocks(kind, key, value, self.base.blocks, self.generation)?;
-                let appended = records
-                    .len()
-                    .checked_sub(1)
-                    .is_none_or(|last| records.key(last) < key);
-                match records.search(key) {
+                let (appended, found) = match records.len().checked_sub(1) {
+                    None => (true, Err(0)),
+                    Some(last) => match fast_cmp(records.key(last), key) {
+                        std::cmp::Ordering::Less => (true, Err(last + 1)),
+                        std::cmp::Ordering::Equal => (false, Ok(last)),
+                        std::cmp::Ordering::Greater => (false, records.search(key)),
+                    },
+                };
+                match found {
                     Ok(index) => {
                         // Only catalog extent records carry data blocks.
                         let (old_key, old_value) = records.record(index);
@@ -1777,7 +2051,13 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                             .ok_or(Error::Corrupt("leaf data-block total underflow"))?;
                         records.replace_value(index, value)?;
                     }
-                    Err(index) => records.insert(index, key, value)?,
+                    Err(index) => {
+                        if index == records.len() {
+                            records.push(key, value)?;
+                        } else {
+                            records.insert(index, key, value)?;
+                        }
+                    }
                 }
                 total = total
                     .checked_add(new)
@@ -1794,7 +2074,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             }
             Entries::Branch(children) => {
                 let index = children
-                    .partition_point(|child| child.minimum.as_ref() <= key)
+                    .partition_point_minimum(|minimum| fast_cmp(minimum, key).is_le())
                     .saturating_sub(1);
                 let replacements = self.put_nodes(&children[index], kind, key, value)?;
                 self.replace_child(kind, &node.edge, children, index, replacements)?
@@ -1816,44 +2096,49 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         index: usize,
         mut replacements: Vec<Edge>,
     ) -> Result<Vec<Edge>> {
-        let grown = replacements
-            .first()
-            .map_or(0, |child| child.minimum.len())
-            .saturating_sub(children[index].minimum.len());
-        let bytes = |children: &Branch| -> usize {
-            children.iter().map(|child| 20 + child.minimum.len()).sum()
-        };
-        // Every branch fits its page: it was decoded from one, packed into
-        // one, or passed this check. So it still fits unless the key grew,
-        // and most edits skip a pass over all its children.
-        debug_assert!(bytes(&children) <= PAYLOAD);
-        if let ([child], true) = (
-            replacements.as_slice(),
-            children.len() >= 2 && (grown == 0 || bytes(&children) + grown <= PAYLOAD),
-        ) && child.level + 1 == edge.level
+        if let [child] = replacements.as_slice()
+            && children.len() >= 2
+            && child.level + 1 == edge.level
             && !child.minimum.is_empty()
-            && index
-                .checked_sub(1)
-                .is_none_or(|previous| children[previous].minimum < child.minimum)
-            && children
-                .get(index + 1)
-                .is_none_or(|next| child.minimum < next.minimum)
         {
-            let total = edge
-                .data_blocks
-                .checked_sub(children[index].data_blocks)
-                .and_then(|total| total.checked_add(child.data_blocks))
-                .filter(|total| *total <= self.base.blocks)
-                .ok_or(Error::Corrupt("subtree total exceeds volume"))?;
-            children.set(index, replacements.remove(0));
-            let minimum = children[0].minimum.clone();
-            return Ok(vec![self.draft(
-                kind,
-                Entries::Branch(children),
-                minimum,
-                edge.level,
-                total,
-            )?]);
+            let old = &children[index];
+            let old_data_blocks = old.data_blocks;
+            let same_minimum = old.minimum.as_ref() == child.minimum.as_ref();
+            let fits_and_ordered = if same_minimum {
+                true
+            } else {
+                let grown = child.minimum.len().saturating_sub(old.minimum.len());
+                let fits = grown == 0
+                    || children.iter().map(|c| 20 + c.minimum.len()).sum::<usize>() + grown
+                        <= PAYLOAD;
+                fits && index.checked_sub(1).is_none_or(|previous| {
+                    fast_cmp(&children[previous].minimum, &child.minimum).is_lt()
+                }) && children
+                    .get(index + 1)
+                    .is_none_or(|next| fast_cmp(&child.minimum, &next.minimum).is_lt())
+            };
+            if fits_and_ordered {
+                let total = edge
+                    .data_blocks
+                    .checked_sub(old_data_blocks)
+                    .and_then(|total| total.checked_add(child.data_blocks))
+                    .filter(|total| *total <= self.base.blocks)
+                    .ok_or(Error::Corrupt("subtree total exceeds volume"))?;
+                let new_child = replacements.remove(0);
+                let minimum = if index == 0 && !same_minimum {
+                    new_child.minimum.clone()
+                } else {
+                    edge.minimum.clone()
+                };
+                children.set(index, new_child, same_minimum);
+                return Ok(vec![self.draft(
+                    kind,
+                    Entries::Branch(children),
+                    minimum,
+                    edge.level,
+                    total,
+                )?]);
+            }
         }
         // A split of the last child is an append at this branch's end too.
         let append = index + 1 == children.len();
@@ -1917,13 +2202,29 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
     // retired or drafted before the recursion returns, so those removals
     // report back and the caller rebuilds by interval instead.
     fn remove_nodes(&mut self, root: &Edge, kind: TreeKind, key: &[u8]) -> Result<Removal> {
-        let node = self.load(root, kind)?;
+        let node = self.take(root, kind)?;
         let replacements = match node.entries {
             Entries::Leaf(mut records) => {
                 let Ok(index) = records.search(key) else {
+                    self.restore(
+                        root,
+                        Node {
+                            kind: node.kind,
+                            entries: Entries::Leaf(records),
+                            edge: node.edge,
+                        },
+                    );
                     return Ok(Removal::Absent);
                 };
                 if records.len() == 1 {
+                    self.restore(
+                        root,
+                        Node {
+                            kind: node.kind,
+                            entries: Entries::Leaf(records),
+                            edge: node.edge,
+                        },
+                    );
                     return Ok(Removal::EmptiesLeaf);
                 }
                 // The others were checked when they entered this leaf.
@@ -1939,7 +2240,7 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             }
             Entries::Branch(children) => {
                 let index = children
-                    .partition_point(|child| child.minimum.as_ref() <= key)
+                    .partition_point_minimum(|minimum| fast_cmp(minimum, key).is_le())
                     .saturating_sub(1);
                 match self.remove_nodes(&children[index], kind, key)? {
                     Removal::Replaced(replacements) => {
@@ -1948,7 +2249,17 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
                     Removal::EmptiesLeaf if node.edge.level == 1 && children.len() > 2 => {
                         vec![self.drop_leaf(kind, &node.edge, children, index)?]
                     }
-                    other => return Ok(other),
+                    other => {
+                        self.restore(
+                            root,
+                            Node {
+                                kind: node.kind,
+                                entries: Entries::Branch(children),
+                                edge: node.edge,
+                            },
+                        );
+                        return Ok(other);
+                    }
                 }
             }
         };
@@ -1983,16 +2294,32 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
         low: &[u8],
         high: &[u8],
     ) -> Result<Option<Vec<Edge>>> {
-        let node = self.load(root, kind)?;
+        let node = self.take(root, kind)?;
         let replacements = match node.entries {
             Entries::Leaf(mut records) => {
-                let first = records.partition_point(|key| key < low);
-                let last = records.partition_point(|key| key < high);
+                let first = records.partition_point(|key| fast_cmp(key, low).is_lt());
+                let last = records.partition_point(|key| fast_cmp(key, high).is_lt());
                 if first == last {
+                    self.restore(
+                        root,
+                        Node {
+                            kind: node.kind,
+                            entries: Entries::Leaf(records),
+                            edge: node.edge,
+                        },
+                    );
                     return Ok(None);
                 }
                 if last - first == records.len() {
                     // The parent drops this leaf, or the caller falls back.
+                    self.restore(
+                        root,
+                        Node {
+                            kind: node.kind,
+                            entries: Entries::Leaf(records),
+                            edge: node.edge,
+                        },
+                    );
                     return Ok(Some(Vec::new()));
                 }
                 let mut total = node.edge.data_blocks;
@@ -2008,18 +2335,44 @@ impl<'a, D: BlockDevice> Forest<'a, D> {
             }
             Entries::Branch(children) => {
                 let index = children
-                    .partition_point(|child| child.minimum.as_ref() <= low)
+                    .partition_point_minimum(|minimum| fast_cmp(minimum, low).is_le())
                     .saturating_sub(1);
                 if children
                     .get(index + 1)
-                    .is_some_and(|next| next.minimum.as_ref() < high)
+                    .is_some_and(|next| fast_cmp(next.minimum.as_ref(), high).is_lt())
                 {
+                    self.restore(
+                        root,
+                        Node {
+                            kind: node.kind,
+                            entries: Entries::Branch(children),
+                            edge: node.edge,
+                        },
+                    );
                     return Ok(None);
                 }
                 match self.run_nodes(&children[index], kind, low, high)? {
-                    None => return Ok(None),
+                    None => {
+                        self.restore(
+                            root,
+                            Node {
+                                kind: node.kind,
+                                entries: Entries::Branch(children),
+                                edge: node.edge,
+                            },
+                        );
+                        return Ok(None);
+                    }
                     Some(emptied) if emptied.is_empty() => {
                         if node.edge.level != 1 || children.len() <= 2 {
+                            self.restore(
+                                root,
+                                Node {
+                                    kind: node.kind,
+                                    entries: Entries::Branch(children),
+                                    edge: node.edge,
+                                },
+                            );
                             return Ok(None);
                         }
                         vec![self.drop_leaf(kind, &node.edge, children, index)?]
@@ -2588,7 +2941,8 @@ mod tests {
             }
             let index = step * 7 % model.len();
             let new = child(Link::Draft(step), index);
-            branch.set(index, new.clone());
+            let same_min = branch[index].minimum == new.minimum;
+            branch.set(index, new.clone(), same_min);
             model[index] = new;
             assert!(branch.patches.len() <= PATCHES);
             same(&branch, &model);
@@ -2630,7 +2984,7 @@ mod tests {
         for shared in [true, false] {
             let mut branch = Branch::from(vec![child(1), child(7)]);
             let older = branch.clone();
-            branch.set(1, child(8));
+            branch.set(1, child(8), true);
             assert_eq!(branch.patches.len(), 1);
             // Dropped here unless shared, leaving the patch on an unshared base.
             let older = shared.then_some(older);

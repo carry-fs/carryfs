@@ -107,14 +107,15 @@ impl Extent {
     }
 }
 
-fn encode_extent(physical: u64, count: u64, unwritten: bool) -> Result<Vec<u8>> {
-    let mut value = physical.to_le_bytes().to_vec();
-    value.extend_from_slice(
+fn encode_extent(physical: u64, count: u64, unwritten: bool) -> Result<[u8; 16]> {
+    let mut value = [0u8; 16];
+    value[..8].copy_from_slice(&physical.to_le_bytes());
+    value[8..12].copy_from_slice(
         &u32::try_from(count)
             .map_err(|_| Error::LimitExceeded)?
             .to_le_bytes(),
     );
-    value.extend_from_slice(&(if unwritten { EXTENT_UNWRITTEN } else { 0 }).to_le_bytes());
+    value[12..16].copy_from_slice(&(if unwritten { EXTENT_UNWRITTEN } else { 0 }).to_le_bytes());
     Ok(value)
 }
 
@@ -491,18 +492,141 @@ fn rewrite_unit<D: BlockDevice>(
     data_unit_crc(&transaction.forest.base.uuid, change.object, unit, data).map(Some)
 }
 
+/// Fast path for writes that append (or fill an empty file) at a unit boundary
+/// with no existing extents in the target range: allocates all blocks in one
+/// call, queues contiguous multi-page runs, and skips per-unit extent scans.
+fn rewrite_units_fresh_append<'a, D: BlockDevice>(
+    transaction: &mut Transaction<'a, D>,
+    change: &Change<'a>,
+    inode: &mut Inode,
+    units: &[u64],
+    hint: &mut u64,
+    empty_file: bool,
+) -> Result<()> {
+    let first_logical = units[0] * BLOCKS_PER_UNIT;
+    let total_blocks = change.bytes.len().div_ceil(BLOCK_BYTES) as u64;
+    let runs = transaction.allocate_data(total_blocks, *hint)?;
+    let mut mapped = Vec::with_capacity(runs.len());
+    let mut logical = first_logical;
+    let mut byte_pos = 0usize;
+    for (physical, count) in runs {
+        let run_bytes_len = count as usize * BLOCK_BYTES;
+        let take = (change.bytes.len() - byte_pos).min(run_bytes_len);
+        let full_bytes = take & !(BLOCK_BYTES - 1);
+        if full_bytes > 0 {
+            transaction
+                .write_data_slice(physical, &change.bytes[byte_pos..byte_pos + full_bytes])?;
+        }
+        if take > full_bytes {
+            let tail_block = physical + (full_bytes / BLOCK_BYTES) as u64;
+            transaction.write_data(
+                tail_block,
+                Page::from_prefix(&change.bytes[byte_pos + full_bytes..byte_pos + take]),
+            )?;
+        }
+        *hint = (physical + count - 1) / GROUP;
+        mapped.push(Extent {
+            logical,
+            physical,
+            count,
+            unwritten: false,
+        });
+        logical += count;
+        byte_pos += take;
+    }
+    inode.allocated_blocks =
+        inode
+            .allocated_blocks
+            .checked_add(total_blocks)
+            .ok_or(Error::Corrupt(
+                "inode allocation count disagrees with extents",
+            ))?;
+
+    let uuid = transaction.forest.base.uuid;
+    for group_units in units.chunk_by(|a, b| a / UNITS_PER_GROUP == b / UNITS_PER_GROUP) {
+        let key = group_key(change.object, group_units[0] / UNITS_PER_GROUP);
+        let mut group = [0; CHECKSUM_GROUP_BYTES];
+        if !empty_file
+            && let Some(existing) =
+                transaction
+                    .forest
+                    .lookup(&transaction.catalog, TreeKind::Catalog, &key)?
+        {
+            group = crate::format::expand_group(&existing);
+        }
+        for &unit in group_units {
+            let start = unit * UNIT_BYTES as u64;
+            let from = (start - change.offset) as usize;
+            let valid = (change.new_size - start).min(UNIT_BYTES as u64) as usize;
+            let crc = data_unit_crc(
+                &uuid,
+                change.object,
+                unit,
+                &change.bytes[from..from + valid],
+            )?;
+            set_checksum_slot(&mut group, (unit % UNITS_PER_GROUP) as usize, Some(crc));
+        }
+        put(transaction, &key, crate::format::compact_group(&group))?;
+    }
+
+    if empty_file {
+        for run in mapped {
+            put(
+                transaction,
+                &extent_key(change.object, run.logical),
+                &encode_extent(run.physical, run.count, run.unwritten)?,
+            )?;
+        }
+        Ok(())
+    } else {
+        map_extents(transaction, change.object, mapped)
+    }
+}
+
 /// Apply each checksum group once. Units are distinct and sorted, so reading
 /// an old unit never needs a checksum produced earlier in this operation.
 /// New mappings are recorded last, coalesced with each other and with the
 /// adjacent records they continue, so a sequential file keeps one extent per
 /// physical run instead of one per unit.
-fn rewrite_units<D: BlockDevice>(
-    transaction: &mut Transaction<'_, D>,
-    change: &Change<'_>,
+fn rewrite_units<'a, D: BlockDevice>(
+    transaction: &mut Transaction<'a, D>,
+    change: &Change<'a>,
     inode: &mut Inode,
     units: &[u64],
     hint: &mut u64,
 ) -> Result<()> {
+    let unit_bytes = UNIT_BYTES as u64;
+    if !units.is_empty()
+        && !change.bytes.is_empty()
+        && change.offset.is_multiple_of(unit_bytes)
+        && (change.bytes.len().is_multiple_of(UNIT_BYTES) || change.end() == change.new_size)
+        && (change.new_size == change.old_size
+            || (change.offset >= change.old_size && change.old_size.is_multiple_of(unit_bytes)))
+    {
+        let empty_file = inode.allocated_blocks == 0 && change.old_size == 0;
+        let first_logical = units[0] * BLOCKS_PER_UNIT;
+        let last_logical = units[units.len() - 1] * BLOCKS_PER_UNIT + BLOCKS_PER_UNIT - 1;
+        let no_overlap = if empty_file {
+            true
+        } else {
+            let catalog = transaction.catalog.clone();
+            match transaction.forest.floor(
+                &catalog,
+                TreeKind::Catalog,
+                &extent_key(change.object, last_logical),
+            )? {
+                Some(record) => match Extent::of(change.object, &record)? {
+                    Some(extent) => extent.end()? <= first_logical,
+                    None => true,
+                },
+                None => true,
+            }
+        };
+        if no_overlap {
+            return rewrite_units_fresh_append(transaction, change, inode, units, hint, empty_file);
+        }
+    }
+
     // A unit's lookups never see another unit's pending runs: runs cover only
     // their own unit, and splits of shared old extents are recorded at once.
     let mut mapped = Vec::new();
@@ -543,9 +667,8 @@ fn map_extents<D: BlockDevice>(
             && left.count + right.count <= u64::from(u32::MAX)
     };
     for mut run in mapped {
-        let catalog = transaction.catalog.clone();
         if let Some(next) = transaction.forest.lookup(
-            &catalog,
+            &transaction.catalog,
             TreeKind::Catalog,
             &extent_key(object, run.end()?),
         )? {
@@ -558,7 +681,7 @@ fn map_extents<D: BlockDevice>(
         }
         if let Some(previous) = run.logical.checked_sub(1)
             && let Some(record) = transaction.forest.floor(
-                &catalog,
+                &transaction.catalog,
                 TreeKind::Catalog,
                 &extent_key(object, previous),
             )?
@@ -1019,7 +1142,7 @@ impl<D: BlockDevice> Volume<D> {
             .ok_or(Error::LimitExceeded)?;
         let now = Timestamp::now()?;
         let mut hint = self.data_hint;
-        self.edit(|transaction| {
+        self.edit_with_data(bytes, |transaction, bytes| {
             let key = inode_key(object.0);
             let mut inode = transaction
                 .forest
@@ -1318,7 +1441,7 @@ impl<D: BlockDevice> Volume<D> {
                 break;
             };
             unit = unit.max(next);
-            self.edit(|transaction| {
+            self.edit_with_data(&zeros, |transaction, zeros| {
                 let key = inode_key(object.0);
                 let mut inode = transaction
                     .forest

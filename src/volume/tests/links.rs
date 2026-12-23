@@ -276,10 +276,13 @@ fn check_rejects_entries_in_an_orphaned_directory() {
     // Move entry "g" into the orphaned directory: totals still balance.
     let image = forge(&volume, |records| {
         let from = super::super::namespace::dirent_key(ROOT.0, &name("g").folded);
-        let at = records.iter().position(|(k, _)| *k == from).unwrap();
+        let at = records
+            .iter()
+            .position(|(k, _)| k.as_slice() == &*from)
+            .unwrap();
         let (_, value) = records.remove(at);
         records.push((
-            super::super::namespace::dirent_key(dir.0, &name("g").folded),
+            super::super::namespace::dirent_key(dir.0, &name("g").folded).to_vec(),
             value,
         ));
         for (owner, delta) in [(ROOT.0, -1i64), (dir.0, 1)] {

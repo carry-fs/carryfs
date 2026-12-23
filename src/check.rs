@@ -5,11 +5,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasherDefault;
 
 use crate::format::{
-    BLOCK_BYTES, EXTENT_UNWRITTEN, Page, Root, TreeKind, TreeRef, checksum_slot, decode_page,
+    BLOCK_BYTES, EXTENT_UNWRITTEN, Page, Root, TreeKind, TreeRef, all_zero, checksum_slot,
     extra_links, link_hash,
 };
-use crate::tree::{PageHasher, Record, tree_ref, u64_be, u64_le};
+use crate::tree::{PageHasher, tree_ref, u64_be, u64_le};
 use crate::{BlockDevice, Error, Result};
+use carryfs_ondisk::format::decode_page as decode_page_view;
 
 // A 32 MiB ownership bitmap covers 1 TiB, so volumes up to that size need one
 // forest pass and 32 TiB needs 32.
@@ -115,12 +116,90 @@ struct Position {
     level: Option<u8>,
 }
 
+#[inline(always)]
+fn fast_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    if a.len() >= 8 && b.len() >= 8 {
+        let aw = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+        let bw = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        if aw != bw {
+            return aw.cmp(&bw);
+        }
+        let a = &a[8..];
+        let b = &b[8..];
+        if a.len() >= 8 && b.len() >= 8 {
+            let aw2 = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+            let bw2 = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            if aw2 != bw2 {
+                return aw2.cmp(&bw2);
+            }
+            return a[8..].cmp(&b[8..]);
+        }
+        return a.cmp(b);
+    }
+    a.cmp(b)
+}
+
+/// Compact decoded page cached for point lookups: holds the raw 4 KiB page and
+/// a small offset table instead of allocating two `Vec<u8>`s per record.
+struct LookupPage {
+    level: u8,
+    bytes: Box<[u8; BLOCK_BYTES]>,
+    /// `(key_offset, key_len, value_len)` inside `bytes`.
+    spans: Vec<(u16, u16, u16)>,
+}
+
+impl LookupPage {
+    fn from_page(page: Page, position: Position, root: &Root) -> Result<Self> {
+        let view = decode_page_view(
+            &page.0[..],
+            position.reference,
+            &root.uuid,
+            position.kind,
+            position.parent_generation,
+            position.level,
+            root.blocks,
+        )
+        .map_err(|error| Error::from(error).at_block(position.reference.block))?;
+        let base = page.0.as_ptr() as usize;
+        let mut spans = Vec::with_capacity(view.len());
+        for (key, value) in view.records() {
+            let key_off = (key.as_ptr() as usize - base) as u16;
+            spans.push((key_off, key.len() as u16, value.len() as u16));
+        }
+        let level = view.level;
+        Ok(Self {
+            level,
+            bytes: page.0,
+            spans,
+        })
+    }
+
+    #[inline(always)]
+    fn record(&self, index: usize) -> (&[u8], &[u8]) {
+        let (off, klen, vlen) = self.spans[index];
+        let start = usize::from(off);
+        let mid = start + usize::from(klen);
+        (
+            &self.bytes[start..mid],
+            &self.bytes[mid..mid + usize::from(vlen)],
+        )
+    }
+
+    #[inline]
+    fn partition_point_le(&self, key: &[u8]) -> usize {
+        self.spans.partition_point(|&(off, klen, _)| {
+            let start = usize::from(off);
+            fast_cmp(&self.bytes[start..start + usize::from(klen)], key).is_le()
+        })
+    }
+}
+
 struct Reader<'a, D> {
     device: &'a mut D,
     root: &'a Root,
     // Pages this check's point lookups already decoded, keyed by everything
     // the decode validated. The check holds the device, so bytes cannot change.
-    lookups: HashMap<LookupKey, (u8, Vec<Record>), BuildHasherDefault<PageHasher>>,
+    lookups: HashMap<LookupKey, LookupPage, BuildHasherDefault<PageHasher>>,
     // Pages point lookups read that the walk has not reached yet: a directory
     // entry looks up its child's inode, which sits in a later leaf. The walk
     // takes the page from here instead of reading it again. Each visit still
@@ -169,7 +248,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         }
     }
 
-    fn read(&mut self, position: Position, lookup: bool) -> Result<Page> {
+    fn read_into(&mut self, position: Position, buf: &mut [u8; BLOCK_BYTES]) -> Result<()> {
         let reference = position.reference;
         if reference.block < 512 || reference.block >= self.root.blocks - 512 {
             return Err(Error::Corrupt("out-of-range tree page").at_block(reference.block));
@@ -178,20 +257,31 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
             .block
             .checked_mul(BLOCK_BYTES as u64)
             .ok_or(Error::Corrupt("tree offset overflow"))?;
-        if !lookup && let Some(page) = self.ahead.remove(&reference.block) {
-            return Ok(page);
+        if let Some(page) = self.ahead.remove(&reference.block) {
+            buf.copy_from_slice(&page.0[..]);
+            return Ok(());
         }
+        self.device.read_exact_at(offset, &mut buf[..])
+    }
+
+    fn read_lookup_page(&mut self, position: Position) -> Result<Page> {
+        let reference = position.reference;
+        if reference.block < 512 || reference.block >= self.root.blocks - 512 {
+            return Err(Error::Corrupt("out-of-range tree page").at_block(reference.block));
+        }
+        let offset = reference
+            .block
+            .checked_mul(BLOCK_BYTES as u64)
+            .ok_or(Error::Corrupt("tree offset overflow"))?;
         let mut page = Page(Box::new([0; BLOCK_BYTES]));
         self.device.read_exact_at(offset, &mut page.0[..])?;
-        if lookup {
-            if self.ahead_order.len() == AHEAD_PAGES
-                && let Some(oldest) = self.ahead_order.pop_front()
-            {
-                self.ahead.remove(&oldest);
-            }
-            if self.ahead.insert(reference.block, page.clone()).is_none() {
-                self.ahead_order.push_back(reference.block);
-            }
+        if self.ahead_order.len() == AHEAD_PAGES
+            && let Some(oldest) = self.ahead_order.pop_front()
+        {
+            self.ahead.remove(&oldest);
+        }
+        if self.ahead.insert(reference.block, page.clone()).is_none() {
+            self.ahead_order.push_back(reference.block);
         }
         Ok(page)
     }
@@ -240,9 +330,10 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
             return Err(Error::Corrupt("tree visits exceed volume"));
         }
         let block = position.reference.block;
-        let page = self.read(position, false)?;
-        let decoded = decode_page(
-            &page.0[..],
+        let mut buf = [0u8; BLOCK_BYTES];
+        self.read_into(position, &mut buf)?;
+        let decoded = decode_page_view(
+            &buf,
             position.reference,
             &self.root.uuid,
             position.kind,
@@ -250,26 +341,25 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
             position.level,
             self.root.blocks,
         )
-        .map_err(|error| error.at_block(block))?;
-        let first = decoded
-            .records
+        .map_err(|error| Error::from(error).at_block(block))?;
+        let mut records = Vec::with_capacity(decoded.len());
+        records.extend(decoded.records());
+        let first = records
             .first()
             .map_or_else(Vec::new, |(key, _)| key.to_vec());
-        let last = decoded
-            .records
+        let last = records
             .last()
             .map_or_else(Vec::new, |(key, _)| key.to_vec());
-        visitor(self, block, decoded.level, &decoded.records)
-            .map_err(|error| error.at_block(block))?;
+        visitor(self, block, decoded.level, &records).map_err(|error| error.at_block(block))?;
         if decoded.level == 0 {
-            if decoded.records.is_empty() && position.level.is_some() {
+            if records.is_empty() && position.level.is_some() {
                 return Err(Error::Corrupt("empty non-root leaf").at_block(block));
             }
             if let Some(cache) = self.keep.as_deref_mut() {
                 cache.keep_checked_leaf(
                     position.reference,
                     position.kind,
-                    &decoded.records,
+                    &records,
                     decoded.data_blocks,
                 )?;
             }
@@ -279,10 +369,10 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                 data: decoded.data_blocks,
             });
         }
-        self.prefetch_children(&decoded.records)?;
+        self.prefetch_children(&records)?;
         let mut previous = Vec::new();
         let mut total = 0u64;
-        for (key, value) in decoded.records {
+        for (key, value) in records {
             let child = self.walk(
                 Position {
                     reference: tree_ref(value)?,
@@ -311,7 +401,13 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         })
     }
 
-    fn lookup(&mut self, kind: TreeKind, key: &[u8], floor: bool) -> Result<Option<Record>> {
+    fn lookup_with<T>(
+        &mut self,
+        kind: TreeKind,
+        key: &[u8],
+        floor: bool,
+        read: impl FnOnce(&[u8], &[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
         let reference = match kind {
             TreeKind::Catalog => self.root.catalog,
             TreeKind::Allocation => self.root.allocation,
@@ -322,29 +418,33 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         };
         let mut position = self.position(reference, kind);
         for _ in 0..8 {
-            let (level, records) = self.lookup_page(position)?;
-            let at = records.partition_point(|(candidate, _)| candidate.as_slice() <= key);
-            if *level == 0 {
-                return Ok(at
-                    .checked_sub(1)
-                    .and_then(|index| records.get(index))
-                    .filter(|(candidate, _)| floor || candidate == key)
-                    .cloned());
+            let page = self.lookup_page(position)?;
+            let at = page.partition_point_le(key);
+            if page.level == 0 {
+                let Some(index) = at.checked_sub(1) else {
+                    return Ok(None);
+                };
+                let (candidate, value) = page.record(index);
+                if floor || candidate == key {
+                    return Ok(Some(read(candidate, value)?));
+                }
+                return Ok(None);
             }
             if at == 0 {
                 return Ok(None);
             }
+            let (_, value) = page.record(at - 1);
             position = Position {
-                reference: tree_ref(&records[at - 1].1)?,
+                reference: tree_ref(value)?,
                 kind,
                 parent_generation: position.reference.generation,
-                level: Some(level - 1),
+                level: Some(page.level - 1),
             };
         }
         Err(Error::Corrupt("lookup exceeds maximum tree depth"))
     }
 
-    fn lookup_page(&mut self, position: Position) -> Result<&(u8, Vec<Record>)> {
+    fn lookup_page(&mut self, position: Position) -> Result<&LookupPage> {
         let key = (
             position.reference.block,
             position.reference.generation,
@@ -353,45 +453,36 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
             position.level,
         );
         if !self.lookups.contains_key(&key) {
-            let page = self.read(position, true)?;
-            let decoded = decode_page(
-                &page.0[..],
-                position.reference,
-                &self.root.uuid,
-                position.kind,
-                position.parent_generation,
-                position.level,
-                self.root.blocks,
-            )
-            .map_err(|error| error.at_block(position.reference.block))?;
-            let records = decoded
-                .records
-                .iter()
-                .map(|(key, value)| (key.to_vec(), value.to_vec()))
-                .collect();
+            let page = self.read_lookup_page(position)?;
+            let parsed = LookupPage::from_page(page, position, self.root)?;
             // Drop the memo at the page limit to bound memory without tracking recency.
             if self.lookups.len() >= LOOKUP_PAGES {
                 self.lookups.clear();
             }
-            self.lookups.insert(key, (decoded.level, records));
+            self.lookups.insert(key, parsed);
         }
         self.lookups
             .get(&key)
             .ok_or(Error::InvalidInput("lookup page memo"))
     }
 
-    fn inode(&mut self, owner: u64) -> Result<Vec<u8>> {
-        self.lookup(TreeKind::Catalog, &catalog_key(owner, 1, None), false)?
-            .map(|(_, value)| value)
-            .ok_or(Error::Corrupt("missing inode"))
+    fn inode_with<T>(&mut self, owner: u64, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+        self.lookup_with(
+            TreeKind::Catalog,
+            &catalog_key9(owner, 1),
+            false,
+            |_, value| read(value),
+        )?
+        .ok_or(Error::Corrupt("missing inode"))
     }
 
     fn parent(&mut self, owner: u64) -> Result<u64> {
-        let inode = self.inode(owner)?;
-        if inode[0] != 2 || inode[1] != 0 {
-            return Err(Error::Corrupt("linked ancestor is not a linked directory"));
-        }
-        u64_le(&inode[8..16])
+        self.inode_with(owner, |inode| {
+            if inode[0] != 2 || inode[1] != 0 {
+                return Err(Error::Corrupt("linked ancestor is not a linked directory"));
+            }
+            u64_le(&inode[8..16])
+        })
     }
 
     // Follow parents from `parent` to the root or to a directory already proven
@@ -416,7 +507,9 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
     fn inode_link(&mut self, owner: u64, inode: &[u8]) -> Result<()> {
         let orphan = inode[1] & 1 != 0;
         let marker = self
-            .lookup(TreeKind::Cleanup, &cleanup_key(3, owner), false)?
+            .lookup_with(TreeKind::Cleanup, &cleanup_key(3, owner), false, |_, _| {
+                Ok(())
+            })?
             .is_some();
         if owner == 1 {
             if inode[0] != 2 || orphan || u64_le(&inode[8..16])? != 1 || marker {
@@ -535,12 +628,12 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         else {
             return Err(Error::Corrupt(LINK_REASON));
         };
-        let key = catalog_key(culprit, 1, None);
+        let key = catalog_key9(culprit, 1);
         self.walk(
             self.position(self.root.catalog, TreeKind::Catalog),
             &mut 0,
             &mut |_, page, level, records| {
-                if level == 0 && records.iter().any(|(record, _)| *record == key) {
+                if level == 0 && records.iter().any(|(record, _)| *record == key.as_slice()) {
                     return Err(Error::Corrupt(LINK_REASON).at_block(page));
                 }
                 Ok(())
@@ -560,19 +653,19 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         floor: bool,
     ) -> Result<Option<Nearby<'r>>> {
         if let (Some(first), Some(last)) = (leaf.first(), leaf.last())
-            && first.0 <= key
-            && key <= last.0
+            && fast_cmp(first.0, key).is_le()
+            && fast_cmp(key, last.0).is_le()
         {
-            let at = leaf.partition_point(|(candidate, _)| *candidate <= key);
+            let at = leaf.partition_point(|(candidate, _)| fast_cmp(candidate, key).is_le());
             return Ok(at
                 .checked_sub(1)
                 .and_then(|index| leaf.get(index))
                 .filter(|(candidate, _)| floor || *candidate == key)
                 .map(|(key, value)| (Cow::Borrowed(*key), Cow::Borrowed(*value))));
         }
-        Ok(self
-            .lookup(TreeKind::Catalog, key, floor)?
-            .map(|(key, value)| (Cow::Owned(key), Cow::Owned(value))))
+        self.lookup_with(TreeKind::Catalog, key, floor, |k, v| {
+            Ok((Cow::Owned(k.to_vec()), Cow::Owned(v.to_vec())))
+        })
     }
 
     fn checksums_for_extent(
@@ -586,7 +679,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         let last = (logical + count - 1) / 16;
         for group in first / 256..=last / 256 {
             let (_, value) = self
-                .nearby(leaf, &catalog_key(owner, 4, Some(group)), false)?
+                .nearby(leaf, &catalog_key17(owner, 4, group), false)?
                 .ok_or(Error::Corrupt("backed range has no checksum group"))?;
             for unit in first.max(group * 256)..=last.min(group * 256 + 255) {
                 if checksum_slot(&value, (unit % 256) as usize)?.is_none() {
@@ -620,7 +713,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                 continue;
             }
             let (key, value) = self
-                .nearby(leaf, &catalog_key(owner, 3, Some(block)), true)?
+                .nearby(leaf, &catalog_key17(owner, 3, block), true)?
                 .ok_or(Error::Corrupt("checksum refers to a hole"))?;
             if key.len() != 17 || key[8] != 3 || u64_be(&key[..8])? != owner {
                 return Err(Error::Corrupt("checksum refers to a hole"));
@@ -644,6 +737,14 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
     }
 
     fn catalog(&mut self) -> Result<u64> {
+        self.catalog_with_ownership(None, &mut 0)
+    }
+
+    fn catalog_with_ownership(
+        &mut self,
+        mut ownership: Option<&mut Ownership>,
+        visits: &mut u64,
+    ) -> Result<u64> {
         let mut state: Option<Object> = None;
         let mut count = 0;
         // While every issued ID fits one link window, this walk also does the
@@ -652,8 +753,11 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         let mut links = Links::new(0..if fused { self.root.next_object } else { 0 });
         self.walk(
             self.position(self.root.catalog, TreeKind::Catalog),
-            &mut 0,
+            visits,
             &mut |reader, page, level, records| {
+                if let Some(own) = ownership.as_deref_mut() {
+                    own.page(page, reader.root.blocks)?;
+                }
                 if level != 0 {
                     return Ok(());
                 }
@@ -711,17 +815,20 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                                     Error::Corrupt("invalid directory target").at_block(page)
                                 );
                             }
-                            let target_inode = reader.inode(target)?;
-                            // Only a directory has one entry, matching its parent.
-                            if target_inode[0] != value[8]
-                                || target_inode[1] & 1 != 0
-                                || (target_inode[0] == 2 && u64_le(&target_inode[8..16])? != owner)
-                            {
-                                return Err(Error::Corrupt(
-                                    "directory target type or parent mismatch",
-                                )
-                                .at_block(page));
-                            }
+                            let expected_kind = value[8];
+                            reader.inode_with(target, |target_inode| {
+                                // Only a directory has one entry, matching its parent.
+                                if target_inode[0] != expected_kind
+                                    || target_inode[1] & 1 != 0
+                                    || (target_inode[0] == 2
+                                        && u64_le(&target_inode[8..16])? != owner)
+                                {
+                                    return Err(Error::Corrupt(
+                                        "directory target type or parent mismatch",
+                                    ));
+                                }
+                                Ok(())
+                            })?;
                             links.entry(target);
                             state.children += 1;
                         }
@@ -729,12 +836,16 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                             if state.inode[0] != 1 {
                                 return Err(Error::Corrupt("non-file has extents").at_block(page));
                             }
+                            let physical = u64_le(&value[..8])?;
                             let logical = u64_be(&key[9..])?;
                             let extent_count = u64::from(u32::from_le_bytes(
                                 value[8..12]
                                     .try_into()
                                     .map_err(|_| Error::Corrupt("extent count"))?,
                             ));
+                            if let Some(own) = ownership.as_deref_mut() {
+                                own.data(physical, extent_count, reader.root.blocks, page)?;
+                            }
                             let size = u64_le(&state.inode[16..24])?;
                             let unwritten = u32::from_le_bytes(
                                 value[12..16]
@@ -778,17 +889,23 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                                 .get(..32)
                                 .ok_or(Error::Corrupt("checksum group slot"))?;
                             let mut held = None;
-                            for slot in (0..256u64)
-                                .filter(|slot| present[*slot as usize / 8] & (1 << (slot % 8)) != 0)
-                            {
-                                let unit = group
-                                    .checked_mul(256)
-                                    .and_then(|first| first.checked_add(slot))
-                                    .ok_or(Error::Corrupt("checksum unit overflow"))?;
-                                if unit.checked_mul(65_536).is_none_or(|start| start >= size) {
-                                    return Err(Error::Corrupt("checksum past EOF").at_block(page));
+                            for (byte_idx, &byte) in present.iter().enumerate() {
+                                let mut mask = byte;
+                                while mask != 0 {
+                                    let bit = mask.trailing_zeros() as u64;
+                                    mask &= mask - 1;
+                                    let slot = (byte_idx as u64) * 8 + bit;
+                                    let unit = group
+                                        .checked_mul(256)
+                                        .and_then(|first| first.checked_add(slot))
+                                        .ok_or(Error::Corrupt("checksum unit overflow"))?;
+                                    if unit.checked_mul(65_536).is_none_or(|start| start >= size) {
+                                        return Err(
+                                            Error::Corrupt("checksum past EOF").at_block(page)
+                                        );
+                                    }
+                                    reader.backed_unit(records, owner, unit, size, &mut held)?;
                                 }
-                                reader.backed_unit(records, owner, unit, size, &mut held)?;
                             }
                         }
                         _ => return Err(Error::Corrupt("unknown catalog kind").at_block(page)),
@@ -799,7 +916,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
         )?;
         let state = state.ok_or(Error::Corrupt("catalog is empty"))?;
         state.finish()?;
-        self.inode(1)?;
+        self.inode_with(1, |_| Ok(()))?;
         if fused {
             return if links.balanced() {
                 Ok(count)
@@ -838,6 +955,24 @@ impl Object {
     }
 }
 
+#[inline(always)]
+fn catalog_key9(owner: u64, kind: u8) -> [u8; 9] {
+    let mut key = [0u8; 9];
+    key[..8].copy_from_slice(&owner.to_be_bytes());
+    key[8] = kind;
+    key
+}
+
+#[inline(always)]
+fn catalog_key17(owner: u64, kind: u8, suffix: u64) -> [u8; 17] {
+    let mut key = [0u8; 17];
+    key[..8].copy_from_slice(&owner.to_be_bytes());
+    key[8] = kind;
+    key[9..17].copy_from_slice(&suffix.to_be_bytes());
+    key
+}
+
+#[cfg(test)]
 fn catalog_key(owner: u64, kind: u8, suffix: Option<u64>) -> Vec<u8> {
     let mut key = Vec::with_capacity(if suffix.is_some() { 17 } else { 9 });
     key.extend_from_slice(&owner.to_be_bytes());
@@ -906,24 +1041,49 @@ impl Ownership {
                 .ok_or(Error::Corrupt("ownership total overflow"))?;
             return Ok(());
         }
-        for block in start.max(self.start)..end.min(self.end) {
-            let bit = block - self.start;
-            let byte = &mut self.bits[bit as usize / 8];
-            let mask = 1 << (bit % 8);
+        let low = start.max(self.start);
+        let high = end.min(self.end);
+        if low >= high {
+            return Ok(());
+        }
+        let first_bit = (low - self.start) as usize;
+        let end_bit = (high - self.start) as usize;
+        // Fast word-by-word marking when the range spans at least one aligned 64-bit word.
+        let mut bit = first_bit;
+        while bit < end_bit && (bit & 63) != 0 {
+            let byte = &mut self.bits[bit / 8];
+            let mask = 1u8 << (bit & 7);
             if *byte & mask != 0 {
                 return Err(Error::Corrupt("block has multiple owners").at_block(source));
             }
             *byte |= mask;
-            self.count += 1;
+            bit += 1;
         }
+        while bit + 64 <= end_bit {
+            let off = bit / 8;
+            let word = u64::from_le_bytes(self.bits[off..off + 8].try_into().unwrap());
+            if word != 0 {
+                return Err(Error::Corrupt("block has multiple owners").at_block(source));
+            }
+            self.bits[off..off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            bit += 64;
+        }
+        while bit < end_bit {
+            let byte = &mut self.bits[bit / 8];
+            let mask = 1u8 << (bit & 7);
+            if *byte & mask != 0 {
+                return Err(Error::Corrupt("block has multiple owners").at_block(source));
+            }
+            *byte |= mask;
+            bit += 1;
+        }
+        self.count += high - low;
         Ok(())
     }
 }
 
 pub(crate) fn validate(device: &mut impl BlockDevice, root: &Root) -> Result<CheckSummary> {
-    let mut summary = validate_ownership(device, root)?;
-    summary.objects = Reader::new(device, root).catalog()?;
-    Ok(summary)
+    validate_with_cache(device, root, None)
 }
 
 /// `validate` for a writable open, which keeps the catalog leaves it verified
@@ -933,11 +1093,155 @@ pub(crate) fn validate_keeping(
     root: &Root,
     cache: &mut crate::tree::Cache,
 ) -> Result<CheckSummary> {
+    validate_with_cache(device, root, Some(cache))
+}
+
+fn validate_with_cache(
+    device: &mut impl BlockDevice,
+    root: &Root,
+    keep: Option<&mut crate::tree::Cache>,
+) -> Result<CheckSummary> {
+    // Volumes up to 1 TiB fit in a single ownership window: fuse the catalog
+    // ownership walk and semantic catalog walk into one pass so every catalog
+    // page is read and verified once instead of twice.
+    if root.blocks <= WINDOW_BLOCKS {
+        return validate_single_window(device, root, keep);
+    }
     let mut summary = validate_ownership(device, root)?;
     let mut reader = Reader::new(device, root);
-    reader.keep = Some(cache);
+    reader.keep = keep;
     summary.objects = reader.catalog()?;
     Ok(summary)
+}
+
+fn validate_single_window(
+    device: &mut impl BlockDevice,
+    root: &Root,
+    keep: Option<&mut crate::tree::Cache>,
+) -> Result<CheckSummary> {
+    let workspace = crate::workspace::read(device, root)?;
+    let mut reader = Reader::new(device, root);
+    reader.keep = keep;
+    let mut ownership = Ownership {
+        start: 0,
+        end: root.blocks,
+        bits: vec![0; root.blocks.div_ceil(8) as usize],
+        ranges: None,
+        ranges_full: false,
+        count: 0,
+        pages: 0,
+        data: 0,
+    };
+    for &block in &workspace {
+        ownership.mark(block, 1, root.blocks, root.workspace.block)?;
+    }
+    let mut visits = 0;
+    let objects = reader.catalog_with_ownership(Some(&mut ownership), &mut visits)?;
+    // Walk allocation and cleanup ownership, then reconcile allocation bitmaps.
+    walk_non_catalog_ownership(&mut reader, root, &mut visits, &mut ownership)?;
+    reconcile_allocation_bitmaps(&mut reader, root, 0, root.blocks, &mut ownership.bits)?;
+    if !all_zero(&ownership.bits) {
+        return Err(Error::Corrupt(
+            "owned block is free in an implicit allocation group",
+        ));
+    }
+    let free_blocks = root
+        .blocks
+        .checked_sub(1024)
+        .and_then(|count| count.checked_sub(ownership.count))
+        .and_then(|count| count.checked_add(workspace.len() as u64))
+        .ok_or(Error::Corrupt("ownership exceeds volume"))?;
+    if free_blocks != root.free_blocks {
+        return Err(Error::Corrupt("root free count disagrees with ownership"));
+    }
+    Ok(CheckSummary {
+        metadata_pages: ownership.pages,
+        data_blocks: ownership.data,
+        objects,
+        free_blocks,
+        inspected_files: 0,
+        verified_units: 0,
+        unreadable_ranges: 0,
+    })
+}
+
+fn reconcile_allocation_bitmaps(
+    reader: &mut Reader<'_, impl BlockDevice>,
+    root: &Root,
+    start: u64,
+    end: u64,
+    bits: &mut [u8],
+) -> Result<()> {
+    reader.walk(
+        reader.position(root.allocation, TreeKind::Allocation),
+        &mut 0,
+        &mut |_, page, level, records| {
+            if level != 0 {
+                return Ok(());
+            }
+            for (key, bitmap) in records {
+                let group_start = u64_be(key)?
+                    .checked_mul(GROUP)
+                    .ok_or(Error::Corrupt("allocation group overflow"))?;
+                if group_start >= end || group_start + GROUP <= start {
+                    continue;
+                }
+                let from = group_start.max(start).max(512);
+                let to = (group_start + GROUP).min(end).min(root.blocks - 512);
+                if from >= to {
+                    continue;
+                }
+                // Fast word-by-word reconciliation when window start is 64-block aligned.
+                if start.is_multiple_of(64) && from.is_multiple_of(64) {
+                    let mut block = from;
+                    while block + 64 <= to {
+                        let own_off = ((block - start) / 8) as usize;
+                        let bmp_off = ((block - group_start) / 8) as usize;
+                        let own_word =
+                            u64::from_le_bytes(bits[own_off..own_off + 8].try_into().unwrap());
+                        let bmp_word =
+                            u64::from_le_bytes(bitmap[bmp_off..bmp_off + 8].try_into().unwrap());
+                        if own_word != bmp_word {
+                            return Err(Error::Corrupt(
+                                "allocation bitmap disagrees with ownership",
+                            )
+                            .at_block(page));
+                        }
+                        bits[own_off..own_off + 8].fill(0);
+                        block += 64;
+                    }
+                    for b in block..to {
+                        let index = (b - start) as usize;
+                        let set = bitmap[(b - group_start) as usize / 8] & (1 << (b % 8)) != 0;
+                        let owned = bits[index / 8] & (1 << (index % 8)) != 0;
+                        if set != owned {
+                            return Err(Error::Corrupt(
+                                "allocation bitmap disagrees with ownership",
+                            )
+                            .at_block(page));
+                        }
+                        bits[index / 8] &= !(1 << (index % 8));
+                    }
+                } else {
+                    for block in from..to {
+                        let index = (block - start) as usize;
+                        let set =
+                            bitmap[(block - group_start) as usize / 8] & (1 << (block % 8)) != 0;
+                        let owned = bits[index / 8] & (1 << (index % 8)) != 0;
+                        if set != owned {
+                            return Err(Error::Corrupt(
+                                "allocation bitmap disagrees with ownership",
+                            )
+                            .at_block(page));
+                        }
+                        bits[index / 8] &= !(1 << (index % 8));
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
 }
 
 // Reconcile every allocated block independently of namespace semantics. The
@@ -1013,40 +1317,8 @@ pub(crate) fn ownership_in_windows(
         total_owned = total_owned
             .checked_add(ownership.count)
             .ok_or(Error::Corrupt("ownership total overflow"))?;
-        reader.walk(
-            reader.position(root.allocation, TreeKind::Allocation),
-            &mut 0,
-            &mut |_, page, level, records| {
-                if level != 0 {
-                    return Ok(());
-                }
-                for (key, bitmap) in records {
-                    let group_start = u64_be(key)?
-                        .checked_mul(GROUP)
-                        .ok_or(Error::Corrupt("allocation group overflow"))?;
-                    if group_start >= end || group_start + GROUP <= start {
-                        continue;
-                    }
-                    for block in group_start.max(start).max(512)
-                        ..(group_start + GROUP).min(end).min(root.blocks - 512)
-                    {
-                        let index = (block - start) as usize;
-                        let set =
-                            bitmap[(block - group_start) as usize / 8] & (1 << (block % 8)) != 0;
-                        let owned = ownership.bits[index / 8] & (1 << (index % 8)) != 0;
-                        if set != owned {
-                            return Err(Error::Corrupt(
-                                "allocation bitmap disagrees with ownership",
-                            )
-                            .at_block(page));
-                        }
-                        ownership.bits[index / 8] &= !(1 << (index % 8));
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        if ownership.bits.iter().any(|byte| *byte != 0) {
+        reconcile_allocation_bitmaps(&mut reader, root, start, end, &mut ownership.bits)?;
+        if !all_zero(&ownership.bits) {
             return Err(Error::Corrupt(
                 "owned block is free in an implicit allocation group",
             ));
@@ -1075,36 +1347,45 @@ fn walk_ownership(
         ownership.mark(*block, 1, root.blocks, root.workspace.block)?;
     }
     let mut visits = 0;
-    for (reference, kind) in [
-        (root.catalog, TreeKind::Catalog),
-        (root.allocation, TreeKind::Allocation),
-    ] {
-        reader.walk(
-            reader.position(reference, kind),
-            &mut visits,
-            &mut |_, block, level, records| {
-                ownership.page(block, root.blocks)?;
+    reader.walk(
+        reader.position(root.catalog, TreeKind::Catalog),
+        &mut visits,
+        &mut |_, block, level, records| {
+            ownership.page(block, root.blocks)?;
 
-                if level == 0 && kind == TreeKind::Catalog {
-                    for (key, value) in records {
-                        if key[8] == 3 {
-                            let physical = u64_le(&value[..8])?;
-                            let count = u64::from(u32::from_le_bytes(
-                                value[8..12]
-                                    .try_into()
-                                    .map_err(|_| Error::Corrupt("extent count"))?,
-                            ));
-                            ownership.data(physical, count, root.blocks, block)?;
-                        }
+            if level == 0 {
+                for (key, value) in records {
+                    if key[8] == 3 {
+                        let physical = u64_le(&value[..8])?;
+                        let count = u64::from(u32::from_le_bytes(
+                            value[8..12]
+                                .try_into()
+                                .map_err(|_| Error::Corrupt("extent count"))?,
+                        ));
+                        ownership.data(physical, count, root.blocks, block)?;
                     }
                 }
-                Ok(())
-            },
-        )?;
-    }
+            }
+            Ok(())
+        },
+    )?;
+    walk_non_catalog_ownership(reader, root, &mut visits, ownership)
+}
+
+fn walk_non_catalog_ownership(
+    reader: &mut Reader<'_, impl BlockDevice>,
+    root: &Root,
+    visits: &mut u64,
+    ownership: &mut Ownership,
+) -> Result<()> {
+    reader.walk(
+        reader.position(root.allocation, TreeKind::Allocation),
+        visits,
+        &mut |_, block, _, _| ownership.page(block, root.blocks),
+    )?;
     reader.walk(
         reader.position(root.cleanup, TreeKind::Cleanup),
-        &mut visits,
+        visits,
         &mut |reader, block, level, records| {
             ownership.page(block, root.blocks)?;
 
@@ -1189,7 +1470,7 @@ fn walk_ownership(
                         let owner = u64_be(&key[1..])?;
                         if owner == 1
                             || owner >= root.next_object
-                            || reader.inode(owner)?[1] & 1 == 0
+                            || reader.inode_with(owner, |inode| Ok(inode[1] & 1 == 0))?
                         {
                             return Err(Error::Corrupt("invalid orphan marker").at_block(block));
                         }
@@ -1294,7 +1575,7 @@ pub(crate) fn ownership_compact(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{crc32c, encode_leaf};
+    use crate::format::{crc32c, decode_page, encode_leaf};
     use crate::volume::model::{FaultDevice, GEOMETRY, formatted_volume};
     use crate::{MountMode, Volume};
     use std::collections::{BTreeMap, BTreeSet};

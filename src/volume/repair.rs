@@ -706,7 +706,7 @@ impl<D: BlockDevice> Repair<D> {
                     }
                     ObjectKind::File => {
                         let file = target.create_file(directory.destination, entry.name.clone())?;
-                        let object = target.lookup(directory.destination, &entry.name)?;
+                        let object = target.handle_object(&file)?;
                         target.truncate(&file, attributes.size)?;
                         let mut source_damage: Vec<_> = self
                             .missing
@@ -714,18 +714,51 @@ impl<D: BlockDevice> Repair<D> {
                             .filter(|range| range.object == entry.object.0)
                             .map(|range| range.damage.clone())
                             .collect();
+                        let mut write_buf: Vec<u8> = Vec::new();
+                        let mut buf_start: u64 = 0;
+                        let flush_buf = |target: &mut Volume<E>,
+                                         file: &crate::Handle,
+                                         buf_start: &mut u64,
+                                         write_buf: &mut Vec<u8>|
+                         -> Result<()> {
+                            if write_buf.is_empty() {
+                                return Ok(());
+                            }
+                            let count = target.write(file, *buf_start, write_buf)?;
+                            if count != write_buf.len() {
+                                return Err(Error::io(
+                                    "write recovered image",
+                                    std::io::Error::from(std::io::ErrorKind::WriteZero),
+                                ));
+                            }
+                            write_buf.clear();
+                            Ok(())
+                        };
                         let copied = source.copy_verified_file(
                             entry.object,
                             attributes.size,
                             &path,
                             &mut |offset, bytes| {
-                                let count = target.write(&file, offset, bytes)?;
-                                if count != bytes.len() {
-                                    return Err(Error::io(
-                                        "write recovered image",
-                                        std::io::Error::from(std::io::ErrorKind::WriteZero),
-                                    ));
+                                if !write_buf.is_empty()
+                                    && (offset != buf_start + write_buf.len() as u64
+                                        || write_buf.len() + bytes.len() > 1 << 20)
+                                {
+                                    flush_buf(&mut target, &file, &mut buf_start, &mut write_buf)?;
                                 }
+                                if write_buf.is_empty() {
+                                    if bytes.len() >= 1 << 20 {
+                                        let count = target.write(&file, offset, bytes)?;
+                                        if count != bytes.len() {
+                                            return Err(Error::io(
+                                                "write recovered image",
+                                                std::io::Error::from(std::io::ErrorKind::WriteZero),
+                                            ));
+                                        }
+                                        return Ok(());
+                                    }
+                                    buf_start = offset;
+                                }
+                                write_buf.extend_from_slice(bytes);
                                 Ok(())
                             },
                             &mut |finding| {
@@ -733,8 +766,12 @@ impl<D: BlockDevice> Repair<D> {
                                 report(finding);
                             },
                         );
+                        let flushed = copied.and_then(|res| {
+                            flush_buf(&mut target, &file, &mut buf_start, &mut write_buf)?;
+                            Ok(res)
+                        });
                         let closed = target.close_handle(file);
-                        let (bytes, unreadable) = copied?;
+                        let (bytes, unreadable) = flushed?;
                         closed?;
                         manifest.files.push(FileRecord {
                             path: path.clone(),
@@ -1301,7 +1338,7 @@ fn normalize_catalog(
                 })?;
                 // Generated names for different object IDs cannot collide.
                 // Check only retained source entries using the catalog index.
-                let occupied = match records.get(&dirent_key(lost, &name.folded)) {
+                let occupied = match records.get(&*dirent_key(lost, &name.folded)) {
                     Some(value) => {
                         let target = DirentValue::decode(value)?.target;
                         let here = |(parent, candidate): &(u64, Name)| {
@@ -1367,7 +1404,10 @@ fn normalize_catalog(
             kind: inodes[&id].kind,
             stored_name: name.stored(),
         };
-        records.insert(dirent_key(parent, &name.folded), entry.encode()?);
+        records.insert(
+            dirent_key(parent, &name.folded).to_vec(),
+            entry.encode()?.to_vec(),
+        );
         inodes
             .get_mut(&parent)
             .ok_or(Error::Corrupt("recovery parent missing"))?
@@ -1375,7 +1415,7 @@ fn normalize_catalog(
     }
     plan.objects = inodes.len() as u64;
     for (id, inode) in inodes {
-        records.insert(inode_key(id).to_vec(), inode.encode());
+        records.insert(inode_key(id).to_vec(), inode.encode().to_vec());
     }
     Ok(())
 }

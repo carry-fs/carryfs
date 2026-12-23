@@ -3,11 +3,11 @@
 use std::fs::{File, FileTimes};
 use std::io::{Seek, SeekFrom, Write};
 
-use crate::format::{TreeKind, checksum_slot};
+use crate::format::TreeKind;
 use crate::tree::{Forest, u64_be};
 use crate::{BlockDevice, CheckSummary, Error, MountMode, Name, Result};
 
-use super::file::{UnitError, group_key, inspect_unit};
+use super::file::{UnitError, group_key, inspect_unit_into};
 use super::namespace::{Inode, inode_key};
 use super::{Attributes, DirectoryCursor, DirectoryEntry, Handle, ObjectId, ObjectKind, Volume};
 
@@ -180,8 +180,28 @@ impl<D: BlockDevice> Volume<D> {
         report: &mut dyn FnMut(Finding<'_>),
         progress: &mut dyn FnMut(u64),
     ) -> Result<CheckSummary> {
+        self.inspection_mode()?;
         self.cache = crate::tree::Cache::default();
-        let summary = self.check_with_report(report)?;
+        // Retain verified catalog leaves from the structural preflight so
+        // `scrub_data` does not re-read and re-decode them immediately after.
+        let summary = {
+            let device = self.device.as_mut().ok_or(Error::Ejected)?;
+            let root = self
+                .root
+                .as_ref()
+                .ok_or(Error::InvalidInput("volume is not published"))?;
+            let result = crate::check::validate_keeping(device, root, &mut self.cache);
+            self.record_corruption(result)
+        }
+        .inspect_err(|error| {
+            report(Finding {
+                object: None,
+                path: &[],
+                offset: None,
+                length: 0,
+                error,
+            });
+        })?;
         self.inspection_metadata_cache = true;
         let result = self.scrub_data(summary, report, progress);
         self.inspection_metadata_cache = false;
@@ -262,55 +282,63 @@ impl<D: BlockDevice> Volume<D> {
                     return Ok(None);
                 }
                 let group = u64_be(&key[9..])?;
+                let present = value
+                    .get(..32)
+                    .ok_or(Error::Corrupt("checksum group slot"))?;
                 // Extents ahead of the units of this group, carried between them.
                 // The walk covers the whole file, so they have no end.
                 let mut held = Vec::new();
+                let mut unit_buf = Vec::new();
                 let mut destination = Ok(());
-                for slot in 0..256 {
-                    if checksum_slot(&value, slot)?.is_none() {
-                        continue;
-                    }
-                    let unit = group
-                        .checked_mul(256)
-                        .and_then(|n| n.checked_add(slot as u64))
-                        .ok_or(Error::Corrupt("checksum unit overflow"))?;
-                    let offset = unit
-                        .checked_mul(UNIT_BYTES)
-                        .filter(|offset| *offset < size)
-                        .ok_or(Error::Corrupt("checksum past EOF"))?;
-                    match inspect_unit(
-                        forest,
-                        &catalog,
-                        object.0,
-                        size,
-                        unit,
-                        Some(&value),
-                        Some((&mut held, u64::MAX)),
-                    ) {
-                        Ok(Some(bytes)) => {
-                            if let Some(write) = scan.output.as_mut() {
-                                destination =
-                                    write(offset, &bytes).map_err(ExtractionError::Destination);
-                                if destination.is_err() {
-                                    break;
+                'slots: for (byte_idx, &byte) in present.iter().enumerate() {
+                    let mut mask = byte;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let slot = byte_idx * 8 + bit;
+                        let unit = group
+                            .checked_mul(256)
+                            .and_then(|n| n.checked_add(slot as u64))
+                            .ok_or(Error::Corrupt("checksum unit overflow"))?;
+                        let offset = unit
+                            .checked_mul(UNIT_BYTES)
+                            .filter(|offset| *offset < size)
+                            .ok_or(Error::Corrupt("checksum past EOF"))?;
+                        match inspect_unit_into(
+                            forest,
+                            &catalog,
+                            object.0,
+                            size,
+                            unit,
+                            Some(&value),
+                            Some((&mut held, u64::MAX)),
+                            &mut unit_buf,
+                        ) {
+                            Ok(true) => {
+                                if let Some(write) = scan.output.as_mut() {
+                                    destination = write(offset, &unit_buf)
+                                        .map_err(ExtractionError::Destination);
+                                    if destination.is_err() {
+                                        break 'slots;
+                                    }
                                 }
+                                scan.counts.verified += 1;
+                                scan.counts.bytes += unit_buf.len() as u64;
                             }
-                            scan.counts.verified += 1;
-                            scan.counts.bytes += bytes.len() as u64;
-                        }
-                        Ok(None) => {
-                            return Err(Error::Corrupt("enumerated checksum disappeared"));
-                        }
-                        Err(UnitError::Metadata(error)) => return Err(error),
-                        Err(UnitError::Data(error)) => {
-                            (scan.report)(Finding {
-                                object: Some(object),
-                                path: scan.path,
-                                offset: Some(offset),
-                                length: (size - offset).min(UNIT_BYTES),
-                                error: &error,
-                            });
-                            scan.counts.unreadable += 1;
+                            Ok(false) => {
+                                return Err(Error::Corrupt("enumerated checksum disappeared"));
+                            }
+                            Err(UnitError::Metadata(error)) => return Err(error),
+                            Err(UnitError::Data(error)) => {
+                                (scan.report)(Finding {
+                                    object: Some(object),
+                                    path: scan.path,
+                                    offset: Some(offset),
+                                    length: (size - offset).min(UNIT_BYTES),
+                                    error: &error,
+                                });
+                                scan.counts.unreadable += 1;
+                            }
                         }
                     }
                 }

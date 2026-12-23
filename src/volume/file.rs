@@ -1028,8 +1028,31 @@ pub(super) fn inspect_unit<D: BlockDevice>(
     size: u64,
     unit: u64,
     group: Option<&[u8]>,
-    mut held: Option<(&mut Vec<Extent>, u64)>,
+    held: Option<(&mut Vec<Extent>, u64)>,
 ) -> std::result::Result<Option<Vec<u8>>, UnitError> {
+    let mut bytes = Vec::new();
+    if inspect_unit_into(forest, catalog, object, size, unit, group, held, &mut bytes)? {
+        Ok(Some(bytes))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Verify one data unit into a reusable caller-provided buffer, avoiding
+/// per-unit 64 KiB allocations during scrub and recovery verification.
+/// Returns `Ok(true)` when backed (with valid bytes placed in `bytes`) or
+/// `Ok(false)` for a hole.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inspect_unit_into<D: BlockDevice>(
+    forest: &mut Forest<'_, D>,
+    catalog: &Edge,
+    object: u64,
+    size: u64,
+    unit: u64,
+    group: Option<&[u8]>,
+    mut held: Option<(&mut Vec<Extent>, u64)>,
+    bytes: &mut Vec<u8>,
+) -> std::result::Result<bool, UnitError> {
     let start = unit
         .checked_mul(UNIT_BYTES as u64)
         .filter(|start| *start < size)
@@ -1059,10 +1082,12 @@ pub(super) fn inspect_unit<D: BlockDevice>(
                 .into());
             }
         }
-        return Ok(None);
+        return Ok(false);
     };
 
-    let mut bytes = vec![0; (end - first) as usize * BLOCK_BYTES];
+    let alloc_len = (end - first) as usize * BLOCK_BYTES;
+    bytes.clear();
+    bytes.resize(alloc_len, 0);
     let mut logical = first;
     let mut first_physical = None;
     while logical < end {
@@ -1120,13 +1145,13 @@ pub(super) fn inspect_unit<D: BlockDevice>(
         }));
     }
     bytes.truncate(valid);
-    if data_unit_crc(&forest.base.uuid, object, unit, &bytes)? != crc {
+    if data_unit_crc(&forest.base.uuid, object, unit, bytes)? != crc {
         return Err(UnitError::Data(Error::DamagedData {
             block,
             reason: "file data checksum mismatch",
         }));
     }
-    Ok(Some(bytes))
+    Ok(true)
 }
 
 /// The most one edit reserves: half of what its metadata budget covers when

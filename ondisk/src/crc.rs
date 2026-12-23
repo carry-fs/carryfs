@@ -104,34 +104,89 @@ mod hardware {
     }
 }
 
-/// CRC32C through the SSE4.2 instructions when this processor has them. The
-/// result matches `software_extend`, which every other target uses.
+/// CRC32C through x86-64 SSE4.2, PCLMULQDQ, and AVX2+VPCLMULQDQ instructions
+/// when this processor has them. The result matches `software_extend`, which
+/// every other target uses.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod hardware {
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    const UNKNOWN: u8 = 2;
+    const SOFTWARE: u8 = 0;
+    const SSE42: u8 = 1;
+    const PCLMUL: u8 = 2;
+    const VPCLMUL: u8 = 3;
+    const UNKNOWN: u8 = 4;
     static SUPPORTED: AtomicU8 = AtomicU8::new(UNKNOWN);
 
-    pub(super) fn available() -> bool {
+    pub(super) fn level() -> u8 {
         match SUPPORTED.load(Ordering::Relaxed) {
-            0 => false,
-            1 => true,
-            _ => {
-                // Miri cannot query the processor, but runs the intrinsics:
-                // a build with SSE4.2 enabled checks the path below under it.
+            UNKNOWN => {
+                // Miri cannot query the processor, but runs SSE4.2 and PCLMUL
+                // intrinsics when enabled at compile time.
                 let detected = if cfg!(miri) {
-                    cfg!(target_feature = "sse4.2")
+                    if cfg!(all(
+                        target_feature = "sse4.2",
+                        target_feature = "pclmulqdq",
+                        target_feature = "avx2",
+                        target_feature = "vpclmulqdq"
+                    )) {
+                        VPCLMUL
+                    } else if cfg!(all(target_feature = "sse4.2", target_feature = "pclmulqdq")) {
+                        PCLMUL
+                    } else if cfg!(target_feature = "sse4.2") {
+                        SSE42
+                    } else {
+                        SOFTWARE
+                    }
+                } else if is_x86_feature_detected!("sse4.2") {
+                    if is_x86_feature_detected!("pclmulqdq") {
+                        if is_x86_feature_detected!("avx2")
+                            && is_x86_feature_detected!("vpclmulqdq")
+                        {
+                            VPCLMUL
+                        } else {
+                            PCLMUL
+                        }
+                    } else {
+                        SSE42
+                    }
                 } else {
-                    is_x86_feature_detected!("sse4.2")
+                    SOFTWARE
                 };
-                SUPPORTED.store(u8::from(detected), Ordering::Relaxed);
+                SUPPORTED.store(detected, Ordering::Relaxed);
                 detected
             }
+            cached => cached,
         }
     }
 
-    /// Bytes per stream of the three-way interleave below.
+    pub(super) fn available() -> bool {
+        level() != SOFTWARE
+    }
+
+    /// Reflected CRC32C folding constants (bitrev32(x^(8*S + 31) mod P),
+    /// bitrev32(x^(8*S - 33) mod P)) for advancing a 128-bit lane by S bytes.
+    const K16_LO: i64 = 0xf20c_0dfe;
+    const K16_HI: i64 = 0x493c_7d27;
+    const K32_LO: i64 = 0x3da6_d0cb;
+    const K32_HI: i64 = 0xba4f_c28e;
+    const K64_LO: i64 = 0x740e_ef02;
+    const K64_HI: i64 = 0x9e4a_ddf8;
+    const K128_LO: i64 = 0x6992_cea2;
+    const K128_HI: i64 = 0x0d3b_6092;
+    const K256_LO: i64 = 0xdcb1_7aa4;
+    const K256_HI: i64 = 0xb9e0_2b86;
+
+    /// Reflected CRC32C shift constants (bitrev32(x^(8*(D - 8) + 31) mod P))
+    /// such that `_mm_crc32_u64(0, clmul(crc, K_SHIFT_D)) == extend(crc, &[0; D])`.
+    const K_SHIFT_256: i64 = 0xb9e0_2b86;
+    const K_SHIFT_512: i64 = 0xdd7e_3b0c;
+    const K_SHIFT_768: i64 = 0xd7a4_825c;
+    const K_SHIFT_1024: i64 = 0x1700_76fa;
+    const K_SHIFT_1536: i64 = 0x9ef6_8d35;
+    const K_SHIFT_2048: i64 = 0xa51b_6135;
+
+    /// Bytes per stream of the three-way SSE4.2 fallback below.
     const LANE: usize = 256;
     const STRIDE: usize = 3 * LANE;
 
@@ -171,12 +226,465 @@ mod hardware {
         SHIFTS.get_or_init(|| (Shift::new(LANE), Shift::new(2 * LANE)))
     }
 
+    /// Finish a short slice with SSE4.2 `crc32` instructions.
+    ///
     /// # Safety
     ///
-    /// The processor must support SSE4.2, which `available` reports.
+    /// The processor must support SSE4.2.
+    #[inline]
     #[target_feature(enable = "sse4.2")]
-    pub(super) unsafe fn extend(crc: u32, bytes: &[u8]) -> u32 {
-        use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    unsafe fn extend_short(crc: u32, bytes: &[u8]) -> u32 {
+        use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u32, _mm_crc32_u64};
+
+        let mut wide = u64::from(crc);
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            wide = _mm_crc32_u64(wide, u64::from_le_bytes(*chunk));
+        }
+        let mut crc = wide as u32;
+        let (words, tail) = rest.as_chunks::<4>();
+        for word in words {
+            crc = _mm_crc32_u32(crc, u32::from_le_bytes(*word));
+        }
+        for &byte in tail {
+            crc = _mm_crc32_u8(crc, byte);
+        }
+        crc
+    }
+
+    /// Carryless product of a 32-bit CRC register and a 32-bit shift constant.
+    ///
+    /// # Safety
+    ///
+    /// The processor must support PCLMULQDQ.
+    #[inline]
+    #[target_feature(enable = "pclmulqdq")]
+    unsafe fn clmul_u32(crc: u32, k: i64) -> u64 {
+        use std::arch::x86_64::{_mm_clmulepi64_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si64};
+        let prod =
+            _mm_clmulepi64_si128::<0x00>(_mm_cvtsi64_si128(crc as i64), _mm_cvtsi64_si128(k));
+        _mm_cvtsi128_si64(prod) as u64
+    }
+
+    /// Fold one 128-bit lane forward into `next` using `k = (k_lo, k_hi)`.
+    ///
+    /// # Safety
+    ///
+    /// The processor must support PCLMULQDQ.
+    #[inline]
+    #[target_feature(enable = "pclmulqdq")]
+    unsafe fn fold128(
+        x: std::arch::x86_64::__m128i,
+        next: std::arch::x86_64::__m128i,
+        k: std::arch::x86_64::__m128i,
+    ) -> std::arch::x86_64::__m128i {
+        use std::arch::x86_64::{_mm_clmulepi64_si128, _mm_xor_si128};
+        let lo = _mm_clmulepi64_si128::<0x00>(x, k);
+        let hi = _mm_clmulepi64_si128::<0x11>(x, k);
+        _mm_xor_si128(_mm_xor_si128(next, lo), hi)
+    }
+
+    /// Fold one 256-bit vector (two 128-bit lanes) forward into `next`.
+    ///
+    /// # Safety
+    ///
+    /// The processor must support AVX2 and VPCLMULQDQ.
+    #[inline]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    unsafe fn fold256(
+        x: std::arch::x86_64::__m256i,
+        next: std::arch::x86_64::__m256i,
+        k: std::arch::x86_64::__m256i,
+    ) -> std::arch::x86_64::__m256i {
+        use std::arch::x86_64::{_mm256_clmulepi64_epi128, _mm256_xor_si256};
+        let lo = _mm256_clmulepi64_epi128::<0x00>(x, k);
+        let hi = _mm256_clmulepi64_epi128::<0x11>(x, k);
+        _mm256_xor_si256(_mm256_xor_si256(next, lo), hi)
+    }
+
+    /// Reduce a single 128-bit folded state to a 32-bit reflected CRC32C.
+    ///
+    /// # Safety
+    ///
+    /// The processor must support SSE4.2.
+    #[inline]
+    #[target_feature(enable = "sse4.2")]
+    unsafe fn reduce128(v: std::arch::x86_64::__m128i) -> u32 {
+        use std::arch::x86_64::{_mm_crc32_u64, _mm_cvtsi128_si64, _mm_extract_epi64};
+        let lo = _mm_cvtsi128_si64(v) as u64;
+        let hi = _mm_extract_epi64::<1>(v) as u64;
+        let c = _mm_crc32_u64(0, lo);
+        _mm_crc32_u64(c, hi) as u32
+    }
+
+    /// Process a 4096-byte block by running four integer `crc32q` streams on
+    /// the first half (0..2048) concurrently with four AVX2+VPCLMULQDQ streams
+    /// on the second half (2048..4096), saturating both integer and vector
+    /// execution pipes in parallel.
+    ///
+    /// # Safety
+    ///
+    /// The processor must support SSE4.2, PCLMULQDQ, AVX2, and VPCLMULQDQ.
+    #[inline]
+    #[target_feature(enable = "sse4.2,pclmulqdq,avx2,vpclmulqdq")]
+    unsafe fn extend_4096_hybrid_vpclmul(crc: u32, block: &[u8; 4096]) -> u32 {
+        use std::arch::x86_64::{
+            __m256i, _mm_crc32_u64, _mm_set_epi64x, _mm256_castsi256_si128,
+            _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set_epi64x,
+        };
+
+        let (a0, _) = block[0..512].as_chunks::<8>();
+        let (a1, _) = block[512..1024].as_chunks::<8>();
+        let (a2, _) = block[1024..1536].as_chunks::<8>();
+        let (a3, _) = block[1536..2048].as_chunks::<8>();
+        let b_ptr = block[2048..4096].as_ptr().cast::<__m256i>();
+
+        let (mut s0, mut s1, mut s2, mut s3) = (u64::from(crc), 0u64, 0u64, 0u64);
+        // SAFETY: `b_ptr` points to 2048 bytes (64 `__m256i` vectors).
+        let (mut y0, mut y1, mut y2, mut y3) = unsafe {
+            (
+                _mm256_loadu_si256(b_ptr),
+                _mm256_loadu_si256(b_ptr.add(1)),
+                _mm256_loadu_si256(b_ptr.add(2)),
+                _mm256_loadu_si256(b_ptr.add(3)),
+            )
+        };
+        let k128 = _mm256_set_epi64x(K128_HI, K128_LO, K128_HI, K128_LO);
+
+        // 16 rounds: each round advances the 4 integer streams by 4x8 = 32 bytes
+        // each (128 bytes total = 16 crc32q) and folds 128 bytes of the second
+        // half via 4x fold256 (8 vpclmulqdq). Round 0 loads y0..y3 above and
+        // folds round 1..15 in lockstep with integer rounds 0..14.
+        for round in 0..15 {
+            let base = round * 4;
+            for step in 0..4 {
+                let idx = base + step;
+                s0 = _mm_crc32_u64(s0, u64::from_le_bytes(a0[idx]));
+                s1 = _mm_crc32_u64(s1, u64::from_le_bytes(a1[idx]));
+                s2 = _mm_crc32_u64(s2, u64::from_le_bytes(a2[idx]));
+                s3 = _mm_crc32_u64(s3, u64::from_le_bytes(a3[idx]));
+            }
+            // SAFETY: `(round + 1) * 4 + 3 <= 63`, within the 2048-byte half.
+            unsafe {
+                let p = b_ptr.add((round + 1) * 4);
+                y0 = fold256(y0, _mm256_loadu_si256(p), k128);
+                y1 = fold256(y1, _mm256_loadu_si256(p.add(1)), k128);
+                y2 = fold256(y2, _mm256_loadu_si256(p.add(2)), k128);
+                y3 = fold256(y3, _mm256_loadu_si256(p.add(3)), k128);
+            }
+        }
+        // Final integer round (indices 60..64) overlaps the vector fold-down.
+        for idx in 60..64 {
+            s0 = _mm_crc32_u64(s0, u64::from_le_bytes(a0[idx]));
+            s1 = _mm_crc32_u64(s1, u64::from_le_bytes(a1[idx]));
+            s2 = _mm_crc32_u64(s2, u64::from_le_bytes(a2[idx]));
+            s3 = _mm_crc32_u64(s3, u64::from_le_bytes(a3[idx]));
+        }
+
+        let k64 = _mm256_set_epi64x(K64_HI, K64_LO, K64_HI, K64_LO);
+        let k32 = _mm256_set_epi64x(K32_HI, K32_LO, K32_HI, K32_LO);
+        let k16 = _mm_set_epi64x(K16_HI, K16_LO);
+        // SAFETY: AVX2, VPCLMULQDQ, PCLMULQDQ, and SSE4.2 are enabled.
+        unsafe {
+            let y2 = fold256(y0, y2, k64);
+            let y3 = fold256(y1, y3, k64);
+            let y = fold256(y2, y3, k32);
+            let v = fold128(
+                _mm256_castsi256_si128(y),
+                _mm256_extracti128_si256::<1>(y),
+                k16,
+            );
+            let crc_b = reduce128(v);
+            let p0 = clmul_u32(s0 as u32, K_SHIFT_1536);
+            let p1 = clmul_u32(s1 as u32, K_SHIFT_1024);
+            let p2 = clmul_u32(s2 as u32, K_SHIFT_512);
+            let crc_a = (_mm_crc32_u64(0, p0 ^ p1 ^ p2) as u32) ^ (s3 as u32);
+            (_mm_crc32_u64(0, clmul_u32(crc_a, K_SHIFT_2048)) as u32) ^ crc_b
+        }
+    }
+
+    /// Process a 2048-byte block by running four integer `crc32q` streams on
+    /// `0..1024` concurrently with four AVX2+VPCLMULQDQ streams on `1024..2048`.
+    ///
+    /// # Safety
+    ///
+    /// The processor must support SSE4.2, PCLMULQDQ, AVX2, and VPCLMULQDQ.
+    #[inline]
+    #[target_feature(enable = "sse4.2,pclmulqdq,avx2,vpclmulqdq")]
+    unsafe fn extend_2048_hybrid_vpclmul(crc: u32, block: &[u8; 2048]) -> u32 {
+        use std::arch::x86_64::{
+            __m256i, _mm_crc32_u64, _mm_set_epi64x, _mm256_castsi256_si128,
+            _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set_epi64x,
+        };
+
+        let (a0, _) = block[0..256].as_chunks::<8>();
+        let (a1, _) = block[256..512].as_chunks::<8>();
+        let (a2, _) = block[512..768].as_chunks::<8>();
+        let (a3, _) = block[768..1024].as_chunks::<8>();
+        let b_ptr = block[1024..2048].as_ptr().cast::<__m256i>();
+
+        let (mut s0, mut s1, mut s2, mut s3) = (u64::from(crc), 0u64, 0u64, 0u64);
+        // SAFETY: `b_ptr` points to 1024 bytes (32 `__m256i` vectors).
+        let (mut y0, mut y1, mut y2, mut y3) = unsafe {
+            (
+                _mm256_loadu_si256(b_ptr),
+                _mm256_loadu_si256(b_ptr.add(1)),
+                _mm256_loadu_si256(b_ptr.add(2)),
+                _mm256_loadu_si256(b_ptr.add(3)),
+            )
+        };
+        let k128 = _mm256_set_epi64x(K128_HI, K128_LO, K128_HI, K128_LO);
+
+        for round in 0..7 {
+            let base = round * 4;
+            for step in 0..4 {
+                let idx = base + step;
+                s0 = _mm_crc32_u64(s0, u64::from_le_bytes(a0[idx]));
+                s1 = _mm_crc32_u64(s1, u64::from_le_bytes(a1[idx]));
+                s2 = _mm_crc32_u64(s2, u64::from_le_bytes(a2[idx]));
+                s3 = _mm_crc32_u64(s3, u64::from_le_bytes(a3[idx]));
+            }
+            // SAFETY: `(round + 1) * 4 + 3 <= 31`, within the 1024-byte half.
+            unsafe {
+                let p = b_ptr.add((round + 1) * 4);
+                y0 = fold256(y0, _mm256_loadu_si256(p), k128);
+                y1 = fold256(y1, _mm256_loadu_si256(p.add(1)), k128);
+                y2 = fold256(y2, _mm256_loadu_si256(p.add(2)), k128);
+                y3 = fold256(y3, _mm256_loadu_si256(p.add(3)), k128);
+            }
+        }
+        for idx in 28..32 {
+            s0 = _mm_crc32_u64(s0, u64::from_le_bytes(a0[idx]));
+            s1 = _mm_crc32_u64(s1, u64::from_le_bytes(a1[idx]));
+            s2 = _mm_crc32_u64(s2, u64::from_le_bytes(a2[idx]));
+            s3 = _mm_crc32_u64(s3, u64::from_le_bytes(a3[idx]));
+        }
+
+        let k64 = _mm256_set_epi64x(K64_HI, K64_LO, K64_HI, K64_LO);
+        let k32 = _mm256_set_epi64x(K32_HI, K32_LO, K32_HI, K32_LO);
+        let k16 = _mm_set_epi64x(K16_HI, K16_LO);
+        // SAFETY: AVX2, VPCLMULQDQ, PCLMULQDQ, and SSE4.2 are enabled.
+        unsafe {
+            let y2 = fold256(y0, y2, k64);
+            let y3 = fold256(y1, y3, k64);
+            let y = fold256(y2, y3, k32);
+            let v = fold128(
+                _mm256_castsi256_si128(y),
+                _mm256_extracti128_si256::<1>(y),
+                k16,
+            );
+            let crc_b = reduce128(v);
+            let p0 = clmul_u32(s0 as u32, K_SHIFT_768);
+            let p1 = clmul_u32(s1 as u32, K_SHIFT_512);
+            let p2 = clmul_u32(s2 as u32, K_SHIFT_256);
+            let crc_a = (_mm_crc32_u64(0, p0 ^ p1 ^ p2) as u32) ^ (s3 as u32);
+            (_mm_crc32_u64(0, clmul_u32(crc_a, K_SHIFT_1024)) as u32) ^ crc_b
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The processor must support SSE4.2, PCLMULQDQ, AVX2, and VPCLMULQDQ.
+    #[target_feature(enable = "sse4.2,pclmulqdq,avx2,vpclmulqdq")]
+    pub(super) unsafe fn extend_vpclmul(mut crc: u32, mut bytes: &[u8]) -> u32 {
+        use std::arch::x86_64::{
+            __m128i, __m256i, _mm_cvtsi32_si128, _mm_loadu_si128, _mm_set_epi64x,
+            _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_extracti128_si256,
+            _mm256_loadu_si256, _mm256_set_epi64x, _mm256_xor_si256,
+        };
+
+        if bytes.len() >= 4096 {
+            let (pages, rem) = bytes.as_chunks::<4096>();
+            for page in pages {
+                // SAFETY: caller guarantees SSE4.2, PCLMULQDQ, AVX2, VPCLMULQDQ.
+                crc = unsafe { extend_4096_hybrid_vpclmul(crc, page) };
+            }
+            bytes = rem;
+        }
+        if let Some((half, rem)) = bytes.split_first_chunk::<2048>() {
+            // SAFETY: caller guarantees SSE4.2, PCLMULQDQ, AVX2, VPCLMULQDQ.
+            crc = unsafe { extend_2048_hybrid_vpclmul(crc, half) };
+            bytes = rem;
+        }
+        if bytes.is_empty() {
+            return crc;
+        }
+
+        let (blocks, mut rest) = bytes.as_chunks::<256>();
+        let Some((first, tail_blocks)) = blocks.split_first() else {
+            // SAFETY: caller guarantees sse4.2 and pclmulqdq.
+            return unsafe { extend_pclmul(crc, bytes) };
+        };
+
+        // SAFETY: `first` is 256 bytes, so all 8 unaligned 32-byte loads are in bounds.
+        let (mut y0, mut y1, mut y2, mut y3, mut y4, mut y5, mut y6, mut y7) = unsafe {
+            let p = first.as_ptr().cast::<__m256i>();
+            (
+                _mm256_loadu_si256(p),
+                _mm256_loadu_si256(p.add(1)),
+                _mm256_loadu_si256(p.add(2)),
+                _mm256_loadu_si256(p.add(3)),
+                _mm256_loadu_si256(p.add(4)),
+                _mm256_loadu_si256(p.add(5)),
+                _mm256_loadu_si256(p.add(6)),
+                _mm256_loadu_si256(p.add(7)),
+            )
+        };
+        let init = _mm256_castsi128_si256(_mm_cvtsi32_si128(crc as i32));
+        y0 = _mm256_xor_si256(y0, init);
+
+        let k256 = _mm256_set_epi64x(K256_HI, K256_LO, K256_HI, K256_LO);
+        for block in tail_blocks {
+            // SAFETY: `block` is 256 bytes, and AVX2+VPCLMULQDQ are enabled.
+            unsafe {
+                let p = block.as_ptr().cast::<__m256i>();
+                y0 = fold256(y0, _mm256_loadu_si256(p), k256);
+                y1 = fold256(y1, _mm256_loadu_si256(p.add(1)), k256);
+                y2 = fold256(y2, _mm256_loadu_si256(p.add(2)), k256);
+                y3 = fold256(y3, _mm256_loadu_si256(p.add(3)), k256);
+                y4 = fold256(y4, _mm256_loadu_si256(p.add(4)), k256);
+                y5 = fold256(y5, _mm256_loadu_si256(p.add(5)), k256);
+                y6 = fold256(y6, _mm256_loadu_si256(p.add(6)), k256);
+                y7 = fold256(y7, _mm256_loadu_si256(p.add(7)), k256);
+            }
+        }
+
+        // Fold 8 -> 4 -> 2 -> 1 256-bit vectors.
+        let k128 = _mm256_set_epi64x(K128_HI, K128_LO, K128_HI, K128_LO);
+        let k64 = _mm256_set_epi64x(K64_HI, K64_LO, K64_HI, K64_LO);
+        let k32 = _mm256_set_epi64x(K32_HI, K32_LO, K32_HI, K32_LO);
+        // SAFETY: AVX2+VPCLMULQDQ are enabled.
+        let mut y = unsafe {
+            y4 = fold256(y0, y4, k128);
+            y5 = fold256(y1, y5, k128);
+            y6 = fold256(y2, y6, k128);
+            y7 = fold256(y3, y7, k128);
+            y6 = fold256(y4, y6, k64);
+            y7 = fold256(y5, y7, k64);
+            fold256(y6, y7, k32)
+        };
+
+        let (chunks32, rem) = rest.as_chunks::<32>();
+        rest = rem;
+        for chunk in chunks32 {
+            // SAFETY: `chunk` is 32 bytes, and AVX2+VPCLMULQDQ are enabled.
+            y = unsafe { fold256(y, _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>()), k32) };
+        }
+
+        let k16 = _mm_set_epi64x(K16_HI, K16_LO);
+        // SAFETY: PCLMULQDQ is enabled.
+        let mut v = unsafe {
+            fold128(
+                _mm256_castsi256_si128(y),
+                _mm256_extracti128_si256::<1>(y),
+                k16,
+            )
+        };
+        if let Some((chunk16, rem)) = rest.split_first_chunk::<16>() {
+            rest = rem;
+            // SAFETY: `chunk16` is 16 bytes, and PCLMULQDQ is enabled.
+            v = unsafe { fold128(v, _mm_loadu_si128(chunk16.as_ptr().cast::<__m128i>()), k16) };
+        }
+        // SAFETY: SSE4.2 is enabled.
+        unsafe {
+            let c = reduce128(v);
+            extend_short(c, rest)
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The processor must support SSE4.2 and PCLMULQDQ.
+    #[target_feature(enable = "sse4.2,pclmulqdq")]
+    pub(super) unsafe fn extend_pclmul(crc: u32, bytes: &[u8]) -> u32 {
+        use std::arch::x86_64::{
+            __m128i, _mm_cvtsi32_si128, _mm_loadu_si128, _mm_set_epi64x, _mm_xor_si128,
+        };
+
+        let (blocks, mut rest) = bytes.as_chunks::<128>();
+        let mut v = if let Some((first, tail_blocks)) = blocks.split_first() {
+            // SAFETY: `first` is 128 bytes.
+            let (mut x0, mut x1, mut x2, mut x3, mut x4, mut x5, mut x6, mut x7) = unsafe {
+                let p = first.as_ptr().cast::<__m128i>();
+                (
+                    _mm_loadu_si128(p),
+                    _mm_loadu_si128(p.add(1)),
+                    _mm_loadu_si128(p.add(2)),
+                    _mm_loadu_si128(p.add(3)),
+                    _mm_loadu_si128(p.add(4)),
+                    _mm_loadu_si128(p.add(5)),
+                    _mm_loadu_si128(p.add(6)),
+                    _mm_loadu_si128(p.add(7)),
+                )
+            };
+            x0 = _mm_xor_si128(x0, _mm_cvtsi32_si128(crc as i32));
+            let k128 = _mm_set_epi64x(K128_HI, K128_LO);
+            for block in tail_blocks {
+                // SAFETY: `block` is 128 bytes, and PCLMULQDQ is enabled.
+                unsafe {
+                    let p = block.as_ptr().cast::<__m128i>();
+                    x0 = fold128(x0, _mm_loadu_si128(p), k128);
+                    x1 = fold128(x1, _mm_loadu_si128(p.add(1)), k128);
+                    x2 = fold128(x2, _mm_loadu_si128(p.add(2)), k128);
+                    x3 = fold128(x3, _mm_loadu_si128(p.add(3)), k128);
+                    x4 = fold128(x4, _mm_loadu_si128(p.add(4)), k128);
+                    x5 = fold128(x5, _mm_loadu_si128(p.add(5)), k128);
+                    x6 = fold128(x6, _mm_loadu_si128(p.add(6)), k128);
+                    x7 = fold128(x7, _mm_loadu_si128(p.add(7)), k128);
+                }
+            }
+            let k64 = _mm_set_epi64x(K64_HI, K64_LO);
+            let k32 = _mm_set_epi64x(K32_HI, K32_LO);
+            let k16 = _mm_set_epi64x(K16_HI, K16_LO);
+            // SAFETY: PCLMULQDQ is enabled.
+            unsafe {
+                x4 = fold128(x0, x4, k64);
+                x5 = fold128(x1, x5, k64);
+                x6 = fold128(x2, x6, k64);
+                x7 = fold128(x3, x7, k64);
+                x6 = fold128(x4, x6, k32);
+                x7 = fold128(x5, x7, k32);
+                fold128(x6, x7, k16)
+            }
+        } else if let Some((first, rem)) = bytes.split_first_chunk::<64>() {
+            rest = rem;
+            // SAFETY: `first` is 64 bytes, and PCLMULQDQ is enabled.
+            unsafe {
+                let p = first.as_ptr().cast::<__m128i>();
+                let x0 = _mm_xor_si128(_mm_loadu_si128(p), _mm_cvtsi32_si128(crc as i32));
+                let x1 = _mm_loadu_si128(p.add(1));
+                let x2 = _mm_loadu_si128(p.add(2));
+                let x3 = _mm_loadu_si128(p.add(3));
+                let k32 = _mm_set_epi64x(K32_HI, K32_LO);
+                let k16 = _mm_set_epi64x(K16_HI, K16_LO);
+                let y0 = fold128(x0, x2, k32);
+                let y1 = fold128(x1, x3, k32);
+                fold128(y0, y1, k16)
+            }
+        } else {
+            // SAFETY: SSE4.2 is enabled.
+            return unsafe { extend_short(crc, bytes) };
+        };
+
+        let k16 = _mm_set_epi64x(K16_HI, K16_LO);
+        let (chunks16, rem) = rest.as_chunks::<16>();
+        for chunk in chunks16 {
+            // SAFETY: `chunk` is 16 bytes, and PCLMULQDQ is enabled.
+            v = unsafe { fold128(v, _mm_loadu_si128(chunk.as_ptr().cast::<__m128i>()), k16) };
+        }
+        // SAFETY: SSE4.2 is enabled.
+        unsafe {
+            let c = reduce128(v);
+            extend_short(c, rem)
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The processor must support SSE4.2.
+    #[target_feature(enable = "sse4.2")]
+    pub(super) unsafe fn extend_sse42(crc: u32, bytes: &[u8]) -> u32 {
+        use std::arch::x86_64::_mm_crc32_u64;
 
         let mut wide = u64::from(crc);
         // One `crc32` takes three cycles but a new one can start every cycle,
@@ -201,15 +709,28 @@ mod hardware {
                 wide = u64::from(two.apply(x as u32) ^ one.apply(y as u32) ^ z as u32);
             }
         }
-        let (chunks, rest) = tail.as_chunks::<8>();
-        for chunk in chunks {
-            wide = _mm_crc32_u64(wide, u64::from_le_bytes(*chunk));
+        // SAFETY: SSE4.2 is enabled.
+        unsafe { extend_short(wide as u32, tail) }
+    }
+
+    /// # Safety
+    ///
+    /// The processor must support at least SSE4.2, which `available` reports.
+    pub(super) unsafe fn extend(crc: u32, bytes: &[u8]) -> u32 {
+        match level() {
+            VPCLMUL => {
+                // SAFETY: `level()` reported SSE4.2, PCLMULQDQ, AVX2, and VPCLMULQDQ.
+                unsafe { extend_vpclmul(crc, bytes) }
+            }
+            PCLMUL => {
+                // SAFETY: `level()` reported SSE4.2 and PCLMULQDQ.
+                unsafe { extend_pclmul(crc, bytes) }
+            }
+            _ => {
+                // SAFETY: caller guarantees at least SSE4.2.
+                unsafe { extend_sse42(crc, bytes) }
+            }
         }
-        let mut crc = wide as u32;
-        for &byte in rest {
-            crc = _mm_crc32_u8(crc, byte);
-        }
-        crc
     }
 }
 
@@ -359,6 +880,9 @@ fn apply_shift(table: &[[u32; 256]; 4], crc: u32) -> u32 {
 /// otherwise checksums the 60 KiB of zeros that pad its unit.
 #[cfg(feature = "std")]
 fn extend_zeros(crc: u32, len: usize) -> u32 {
+    if len == 0 {
+        return crc;
+    }
     if len > UNIT_BYTES {
         return extend(crc, &std::vec![0; len]);
     }
@@ -386,9 +910,22 @@ fn extend_zeros(mut crc: u32, mut len: usize) -> u32 {
 pub(crate) fn crc32c_with_zero(bytes: &[u8], zero_start: usize, zero_end: usize) -> u32 {
     let end = zero_end.min(bytes.len());
     let start = zero_start.min(end);
+    let zeros = end - start;
     let crc = extend(0xFFFF_FFFF, &bytes[..start]);
-    let crc = extend(crc, &ZEROS[..end - start]);
-    extend(crc, &bytes[end..]) ^ 0xFFFF_FFFF
+    let crc = if zeros == 4 {
+        extend(crc, &[0; 4])
+    } else if zeros > 0 {
+        extend(crc, &ZEROS[..zeros])
+    } else {
+        crc
+    };
+    let tail = &bytes[end..];
+    let crc = if tail.is_empty() {
+        crc
+    } else {
+        extend(crc, tail)
+    };
+    crc ^ 0xFFFF_FFFF
 }
 
 #[cfg(test)]
@@ -429,11 +966,18 @@ mod tests {
         // length where the hardware loop changes stride still reach every path.
         let short = if cfg!(miri) { 17 } else { 71 };
         let long: &[usize] = if cfg!(miri) {
-            &[255, 256, 767, 768, 769, 1543, 2304]
+            &[127, 128, 129, 255, 256, 257, 767, 768, 769, 1543, 2304]
         } else {
             &[
+                127,
+                128,
+                129,
                 255,
                 256,
+                257,
+                511,
+                512,
+                513,
                 767,
                 768,
                 769,
@@ -448,13 +992,41 @@ mod tests {
             for len in (0..=short).chain(long.iter().copied()) {
                 let input = &bytes[start..start + len];
                 for seed in [0, 0xFFFF_FFFF, 0x1234_5678] {
+                    let expected = software_extend(seed, input);
                     // SAFETY: `available` reported support.
                     let fast = unsafe { hardware::extend(seed, input) };
                     assert_eq!(
-                        fast,
-                        software_extend(seed, input),
+                        fast, expected,
                         "start {start}, length {len}, seed {seed:#x}"
                     );
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let lvl = hardware::level();
+                        if lvl >= 1 {
+                            // SAFETY: level >= 1 guarantees SSE4.2.
+                            let v = unsafe { hardware::extend_sse42(seed, input) };
+                            assert_eq!(
+                                v, expected,
+                                "sse42 start {start}, length {len}, seed {seed:#x}"
+                            );
+                        }
+                        if lvl >= 2 {
+                            // SAFETY: level >= 2 guarantees SSE4.2 + PCLMULQDQ.
+                            let v = unsafe { hardware::extend_pclmul(seed, input) };
+                            assert_eq!(
+                                v, expected,
+                                "pclmul start {start}, length {len}, seed {seed:#x}"
+                            );
+                        }
+                        if lvl >= 3 {
+                            // SAFETY: level >= 3 guarantees AVX2 + VPCLMULQDQ.
+                            let v = unsafe { hardware::extend_vpclmul(seed, input) };
+                            assert_eq!(
+                                v, expected,
+                                "vpclmul start {start}, length {len}, seed {seed:#x}"
+                            );
+                        }
+                    }
                 }
             }
         }

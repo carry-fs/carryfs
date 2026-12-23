@@ -722,10 +722,11 @@ impl<D: BlockDevice> State<D> {
             None => return Err(Errno::EBADF),
         };
         self.volume.close_handle(handle).map_err(|e| errno(&e))?;
-        let pinned = self.open.values().any(|open| match open {
-            Open::File(other, _) => *other == object,
-            Open::Directory(listing) => listing.directory == object,
-        });
+        let pinned = !self.open.is_empty()
+            && self.open.values().any(|open| match open {
+                Open::File(other, _) => *other == object,
+                Open::Directory(listing) => listing.directory == object,
+            });
         let trimmed: Reply<()> = Ok(());
         #[cfg(target_os = "macos")]
         let trimmed = if !pinned && self.transient_allocations.remove(&object.get()) {
@@ -735,14 +736,16 @@ impl<D: BlockDevice> State<D> {
             trimmed
         };
         // An unpinned orphan is new cleanup work. Marking the volume unquiet
-        // lets the timer pick it up; a close does not publish. If attributes
-        // fail, the next maintenance step reports the underlying error.
-        let unpinned_orphan = !pinned
+        // lets the timer pick it up; a close does not publish. Skip the core
+        // lookup when the volume is already unquiet. If attributes fail, the
+        // next maintenance step reports the underlying error.
+        if self.quiet.is_some()
+            && !pinned
             && self
                 .volume
                 .attributes(object)
-                .map_or(true, |attributes| attributes.orphan);
-        if unpinned_orphan {
+                .map_or(true, |attributes| attributes.orphan)
+        {
             self.quiet = None;
         }
         trimmed
@@ -1444,7 +1447,7 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        match self.with(|s| s.volume.read_symlink(id(ino)?).map_err(|e| errno(&e))) {
+        match self.reading(|s| s.volume.read_symlink(id(ino)?).map_err(|e| errno(&e))) {
             Ok(target) => reply.data(&target),
             Err(e) => reply.error(e),
         }
@@ -1575,7 +1578,7 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
             OpenAccMode::O_WRONLY | OpenAccMode::O_RDWR => Access::ReadWrite,
         };
         // The kernel sends opendir, not open, for directories.
-        match self.with(|s| {
+        match self.reading(|s| {
             let object = id(ino)?;
             let handle = s
                 .volume
@@ -1609,7 +1612,7 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
             s.changed_directory(parent);
             let attr = s
                 .volume
-                .lookup(parent, &name)
+                .handle_object(&handle)
                 .map_err(|e| errno(&e))
                 .and_then(|object| Ok((object, s.entry(self, object)?)));
             match attr {
@@ -1710,7 +1713,7 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
         if buffer.len() < size {
             buffer.resize(size, 0);
         }
-        let result = self.with(|s| {
+        let result = self.reading(|s| {
             let handle = match s.open.get(&u64::from(fh)) {
                 Some(Open::File(_, handle)) => handle,
                 _ => return Err(Errno::EBADF),
@@ -1776,7 +1779,7 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
         mode: i32,
         reply: ReplyEmpty,
     ) {
-        let result = self.with(|s| {
+        let result = self.reading(|s| {
             let handle = match s.open.get(&u64::from(fh)) {
                 Some(Open::File(_, handle)) => handle,
                 _ => return Err(Errno::EBADF),

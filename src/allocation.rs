@@ -560,6 +560,7 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
     }
 
     pub(crate) fn mark(&mut self) -> Undo {
+        self.forest.enable_in_place_undo();
         Undo {
             forest: self.forest.mark(),
             catalog: self.catalog.clone(),
@@ -1079,6 +1080,58 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         let mut count = 0usize;
         let mut extents = Vec::new();
         let mut blocks = 0u64;
+        // Fast path: inspect and remove the object's entire catalog run in one
+        // descent when all of its records sit inside a single leaf.
+        match self.forest.remove_run_if(
+            &self.catalog,
+            TreeKind::Catalog,
+            &low,
+            &high,
+            |key, value| {
+                count += 1;
+                if count == DIRECT_RECORDS {
+                    return Ok(false);
+                }
+                if key.len() < 9 || u64_be(&key[..8])? != owner || !(1..=4).contains(&key[8]) {
+                    return Err(Error::Corrupt("orphan record owner or kind mismatch"));
+                }
+                if key[8] == 3 {
+                    let start = value
+                        .get(..8)
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .map(u64::from_le_bytes)
+                        .ok_or(Error::Corrupt("extent physical length"))?;
+                    let extent_count = value
+                        .get(8..12)
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .map(|bytes| u64::from(u32::from_le_bytes(bytes)))
+                        .ok_or(Error::Corrupt("extent count length"))?;
+                    blocks = blocks
+                        .checked_add(extent_count)
+                        .ok_or(Error::Corrupt("orphan extent total overflow"))?;
+                    if blocks > DIRECT_BLOCKS {
+                        return Ok(false);
+                    }
+                    extents.push(Range {
+                        start,
+                        count: extent_count,
+                    });
+                }
+                Ok(true)
+            },
+        )? {
+            crate::tree::RunOutcome::Removed(catalog) => {
+                self.catalog = catalog;
+                self.retired_data.extend(extents);
+                return Ok(true);
+            }
+            crate::tree::RunOutcome::Rejected => return Ok(false),
+            crate::tree::RunOutcome::Fallback => {
+                count = 0;
+                blocks = 0;
+                extents.clear();
+            }
+        }
         self.forest.scan_before_with(
             &self.catalog,
             TreeKind::Catalog,
@@ -1121,25 +1174,17 @@ impl<'a, D: BlockDevice> Transaction<'a, D> {
         if count == DIRECT_RECORDS || blocks > DIRECT_BLOCKS {
             return Ok(false);
         }
-        match self
-            .forest
-            .remove_run(&self.catalog, TreeKind::Catalog, &low, &high)?
-        {
-            Some(catalog) => self.catalog = catalog,
-            None => {
-                let records = self.forest.scan_before(
-                    &self.catalog,
-                    TreeKind::Catalog,
-                    &low,
-                    Some(&high),
-                    DIRECT_RECORDS,
-                )?;
-                for (key, _) in &records {
-                    self.catalog =
-                        self.forest
-                            .remove(self.catalog.clone(), TreeKind::Catalog, key)?;
-                }
-            }
+        let records = self.forest.scan_before(
+            &self.catalog,
+            TreeKind::Catalog,
+            &low,
+            Some(&high),
+            DIRECT_RECORDS,
+        )?;
+        for (key, _) in &records {
+            self.catalog = self
+                .forest
+                .remove(self.catalog.clone(), TreeKind::Catalog, key)?;
         }
         self.retired_data.extend(extents);
         Ok(true)

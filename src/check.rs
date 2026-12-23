@@ -782,7 +782,11 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                             .map_err(|error| error.at_block(page))?;
                         state = Some(Object {
                             owner,
-                            inode: value.to_vec(),
+                            kind: value[0],
+                            orphan: value[1] & 1 != 0,
+                            size: u64_le(&value[16..24])?,
+                            expected_blocks: u64_le(&value[24..32])?,
+                            expected_children: u64_le(&value[32..40])?,
                             children: 0,
                             blocks: 0,
                             end: 0,
@@ -798,11 +802,11 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                     match key[8] {
                         1 => {}
                         2 => {
-                            if state.inode[0] != 2 {
+                            if state.kind != 2 {
                                 return Err(Error::Corrupt("non-directory has directory entries")
                                     .at_block(page));
                             }
-                            if state.inode[1] & 1 != 0 {
+                            if state.orphan {
                                 return Err(
                                     Error::Corrupt("orphaned directory has entries").at_block(page)
                                 );
@@ -833,7 +837,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                             state.children += 1;
                         }
                         3 => {
-                            if state.inode[0] != 1 {
+                            if state.kind != 1 {
                                 return Err(Error::Corrupt("non-file has extents").at_block(page));
                             }
                             let physical = u64_le(&value[..8])?;
@@ -846,7 +850,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                             if let Some(own) = ownership.as_deref_mut() {
                                 own.data(physical, extent_count, reader.root.blocks, page)?;
                             }
-                            let size = u64_le(&state.inode[16..24])?;
+                            let size = state.size;
                             let unwritten = u32::from_le_bytes(
                                 value[12..16]
                                     .try_into()
@@ -880,11 +884,11 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                             }
                         }
                         4 => {
-                            if state.inode[0] != 1 {
+                            if state.kind != 1 {
                                 return Err(Error::Corrupt("non-file has checksums").at_block(page));
                             }
                             let group = u64_be(&key[9..])?;
-                            let size = u64_le(&state.inode[16..24])?;
+                            let size = state.size;
                             let present = value
                                 .get(..32)
                                 .ok_or(Error::Corrupt("checksum group slot"))?;
@@ -938,7 +942,11 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
 
 struct Object {
     owner: u64,
-    inode: Vec<u8>,
+    kind: u8,
+    orphan: bool,
+    size: u64,
+    expected_blocks: u64,
+    expected_children: u64,
     children: u64,
     blocks: u64,
     end: u64,
@@ -946,9 +954,7 @@ struct Object {
 
 impl Object {
     fn finish(self) -> Result<()> {
-        if self.children != u64_le(&self.inode[32..40])?
-            || self.blocks != u64_le(&self.inode[24..32])?
-        {
+        if self.children != self.expected_children || self.blocks != self.expected_blocks {
             return Err(Error::Corrupt("inode child or allocation count mismatch"));
         }
         Ok(())

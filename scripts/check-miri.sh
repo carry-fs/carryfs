@@ -16,5 +16,8 @@ run carryfs-ondisk crc::tests::crc32c_matches_reference_vectors
 # With SSE4.2 and PCLMUL enabled, Miri runs the hardware CRC path's intrinsics.
 run carryfs-ondisk crc::tests::hardware_crc32c_matches_the_software_tables \
     "-C target-feature=+sse4.2,+pclmulqdq"
+# Adding AVX2 and VPCLMULQDQ also runs the 256-bit path.
+run carryfs-ondisk crc::tests::hardware_crc32c_matches_the_software_tables \
+    "-C target-feature=+sse4.2,+pclmulqdq,+avx2,+vpclmulqdq"
 run carryfs-core tree::tests::a_full_cache_drops_leaves_and_keeps_branches
 run carryfs-core tree::tests::discarded_drafts_still_count_toward_transaction_work

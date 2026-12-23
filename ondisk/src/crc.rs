@@ -489,8 +489,8 @@ mod hardware {
     pub(super) unsafe fn extend_vpclmul(mut crc: u32, mut bytes: &[u8]) -> u32 {
         use std::arch::x86_64::{
             __m128i, __m256i, _mm_cvtsi32_si128, _mm_loadu_si128, _mm_set_epi64x,
-            _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_extracti128_si256,
-            _mm256_loadu_si256, _mm256_set_epi64x, _mm256_xor_si256,
+            _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256,
+            _mm256_set_epi64x, _mm256_xor_si256, _mm256_zextsi128_si256,
         };
 
         if bytes.len() >= 4096 {
@@ -530,7 +530,7 @@ mod hardware {
                 _mm256_loadu_si256(p.add(7)),
             )
         };
-        let init = _mm256_castsi128_si256(_mm_cvtsi32_si128(crc as i32));
+        let init = _mm256_zextsi128_si256(_mm_cvtsi32_si128(crc as i32));
         y0 = _mm256_xor_si256(y0, init);
 
         let k256 = _mm256_set_epi64x(K256_HI, K256_LO, K256_HI, K256_LO);

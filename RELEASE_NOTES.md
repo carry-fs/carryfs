@@ -67,6 +67,29 @@ reformatting the partition.
 - With the native NetBSD driver, hard links and renames on an almost full
   volume leave enough space to delete files afterwards.
 
+## Performance
+
+The filesystem core that the FUSE, Windows, and Android adapters and the
+command-line tools share does less work for each change and check. Times below
+are medians on an Apple M1 with the volume in memory, against the code just
+before this work:
+
+| Operation | Before | After | Speedup |
+| --- | --- | --- | --- |
+| Create 10,000 4 KiB files and sync | 87.3 ms | 30.1 ms | 2.9× |
+| Write 256 MiB and sync | 47.5 ms | 20.9 ms | 2.3× |
+| Remove 10,000 files and sync | 51.6 ms | 14.5 ms | 3.6× |
+| `carryfs check` | 15.0 ms | 2.7 ms | 5.5× |
+| Read 256 MiB | 17.5 ms | 17.5 ms | None |
+
+These times leave out the drive and the operating system, so expect smaller
+gains on a mounted volume, especially on a slow drive. They do not apply to the
+native Linux and NetBSD drivers, which have their own code.
+
+`fsck.carryfs --repair --output` rebuilds a damaged image 1.3 to 2 times as
+fast in the same setup. An undamaged image with 1,000 small files gains the
+most, from 465 ms to 13.8 ms.
+
 ## Downloads
 
 The installers fetch the packages for your system. These need manual steps:

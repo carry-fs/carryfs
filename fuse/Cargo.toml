@@ -21,11 +21,6 @@ fault-injection = []
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "netbsd"))'.dependencies]
 carryfs-core = { path = ".." }
 libc = "0.2"
-
-[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"))'.dependencies]
-fuser = { version = "0.19", default-features = false }
-
-# fuser mounts through macFUSE's fuse_mount_compat25, which fails on macFUSE 5.
-# mount_macos runs mount_macfuse itself, so fuser neither mounts nor links libfuse.
-[target.'cfg(target_os = "macos")'.dependencies]
-fuser = { version = "0.19", default-features = false, features = ["macos-no-mount"] }
+# On macOS fuser mounts only through macFUSE's FSKit backend. mount_macos uses
+# the kernel extension: it runs mount_macfuse and passes fuser the descriptor.
+fuser = { version = "0.23", default-features = false }

@@ -1359,18 +1359,8 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
         &self,
         _req: &Request,
         ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        changes: fuser::SetAttr,
         _fh: Option<FileHandle>,
-        crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        flags: Option<fuser::BsdFileFlags>,
         _killpriv: bool,
         reply: ReplyAttr,
     ) {
@@ -1378,28 +1368,27 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
             let object = id(ino)?;
             let current = s.volume.attributes(object).map_err(|e| errno(&e))?;
             let shown = s.entry(self, object)?;
-            if uid.is_some_and(|uid| uid != shown.uid) || gid.is_some_and(|gid| gid != shown.gid) {
+            if changes.uid.is_some_and(|uid| uid != shown.uid)
+                || changes.gid.is_some_and(|gid| gid != shown.gid)
+            {
                 return Err(Errno::EPERM);
             }
             // Setuid, setgid and sticky are dropped: CarryFS stores nine bits.
-            let mode = mode.map(Mode::from_host);
+            let mode = changes.mode.map(|mode| Mode::from_host(mode.bits().into()));
             // Other BSD flags are accepted and dropped, as before.
             #[cfg(target_os = "macos")]
-            let hidden = flags.map(|flags| flags.bits() & UF_HIDDEN != 0);
+            let hidden = changes.flags.map(|flags| flags.bits() & UF_HIDDEN != 0);
             // Linux has no file flags, and FreeBSD's fusefs drops them.
             #[cfg(not(target_os = "macos"))]
-            let hidden: Option<bool> = {
-                let _ = flags;
-                None
-            };
+            let hidden = None;
             let change = AttributeChange {
-                creation: crtime.map(timestamp).transpose()?,
+                creation: changes.crtime.map(timestamp).transpose()?,
                 mode,
                 hidden,
                 ..AttributeChange::default()
             };
-            let resize = size.filter(|&size| size != current.size);
-            s.set_size_and_attributes(object, resize, mtime, change)?;
+            let resize = changes.size.filter(|&size| size != current.size);
+            s.set_size_and_attributes(object, resize, changes.mtime, change)?;
             s.entry(self, object)
         }) {
             Ok(attr) => reply.attr(&self.attr_ttl, &attr),
@@ -1412,15 +1401,16 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
+        mode: fuser::Mode,
+        _umask: fuser::Mode,
         _owner: fuser::Owner,
+        _security: &[fuser::SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         match self.with(|s| {
             let (parent, requested, name) = (id(parent)?, name, parse(name)?);
             let object = with_space(&mut s.volume, |volume| {
-                volume.create_directory_with(parent, name.clone(), created(mode))
+                volume.create_directory_with(parent, name.clone(), created(mode.bits().into()))
             })
             .map_err(|e| errno(&e))?;
             s.changed_directory(parent);
@@ -1443,6 +1433,7 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
         link_name: &OsStr,
         target: &Path,
         _owner: fuser::Owner,
+        _security: &[fuser::SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         match self.with(|s| {
@@ -1612,17 +1603,18 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
-        _flags: i32,
+        mode: fuser::Mode,
+        _umask: fuser::Mode,
+        _flags: OpenFlags,
         _killpriv: bool,
         _owner: fuser::Owner,
+        _security: &[fuser::SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         match self.with(|s| {
             let (parent, requested, name) = (id(parent)?, name, parse(name)?);
             let handle = with_space(&mut s.volume, |volume| {
-                volume.create_file_with(parent, name.clone(), created(mode))
+                volume.create_file_with(parent, name.clone(), created(mode.bits().into()))
             })
             .map_err(|e| open_errno(&e))?;
             s.changed_directory(parent);
@@ -1662,17 +1654,18 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
         &self,
         _req: &Request,
         parent: INodeNo,
-        mode: u32,
-        _umask: u32,
-        _flags: i32,
+        mode: fuser::Mode,
+        _umask: fuser::Mode,
+        _flags: OpenFlags,
         _killpriv: bool,
         _owner: fuser::Owner,
+        _security: &[fuser::SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         match self.with(|s| {
             let parent = id(parent)?;
             let (object, handle) = with_space(&mut s.volume, |volume| {
-                volume.create_tmpfile(parent, created(mode))
+                volume.create_tmpfile(parent, created(mode.bits().into()))
             })
             .map_err(|e| open_errno(&e))?;
             let attr = match s.entry(self, object) {
@@ -1792,9 +1785,10 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
         fh: FileHandle,
         offset: u64,
         length: u64,
-        mode: i32,
+        mode: fuser::FallocateFlags,
         reply: ReplyEmpty,
     ) {
+        let mode = mode.bits();
         let result = self.reading(|s| {
             let handle = match s.open.get(&u64::from(fh)) {
                 Some(Open::File(_, handle)) => handle,
@@ -2027,7 +2021,6 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
                                     self.entry_ttl
                                 };
                                 full = reply.add_with_ttls(
-                                    INodeNo(ino),
                                     next,
                                     name,
                                     &self.attr_ttl,

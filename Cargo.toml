@@ -66,4 +66,4 @@ codegen-units = 1
 # fuseblk mount may have released its device, so it cannot publish safely.
 # Return to upstream once it covers both.
 [patch.crates-io]
-fuser = { git = "https://github.com/carry-fs/fuser", branch = "master" }
+fuser = { git = "https://github.com/carry-fs/fuser", branch = "rebase-0.23" }

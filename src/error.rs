@@ -97,7 +97,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { operation, source } => write!(f, "{operation}: {source}"),
-            Self::InvalidGeometry => f.write_str("unsupported device geometry"),
+            Self::InvalidGeometry => f.write_str(
+                "unsupported device geometry: CarryFS needs 256 MiB to 32 TiB in a multiple \
+                 of 4096 bytes, with 512-byte or 4096-byte sectors",
+            ),
             Self::InvalidInput(reason) => write!(f, "invalid request: {reason}"),
             Self::Corrupt(reason) => write!(f, "corrupt CarryFS metadata: {reason}"),
             Self::Corruption { block, reason } => {

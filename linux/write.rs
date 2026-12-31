@@ -1177,9 +1177,8 @@ pub(crate) unsafe extern "C" fn write_begin(
         // data, which settles that, and retry once, as btrfs flushes
         // delalloc and ext4 retries allocation before reporting ENOSPC.
         retried = true;
-        // SAFETY: `sb` is the super block of a file being written; no folio
-        // is held.
-        unsafe { glue::carryfs_write_dirty_inodes(sb) };
+        // The files keep their errors; the retry reports a lack of space.
+        let _ = reserve::write_dirty_files(sb);
     };
     // Partial writes need the old contents of the whole folio. If allocation
     // falls back to a smaller folio, the write may cover it without a read.
@@ -1704,10 +1703,8 @@ pub(crate) unsafe extern "C" fn fsync(
     }
     // Write back all dirty files before the volume-wide commit so subsequent
     // fsyncs can share this publication.
-    // SAFETY: `sb` is the super block of an open file.
-    let status = unsafe { glue::carryfs_write_dirty_inodes(sb) };
-    if status != 0 {
-        return status;
+    if let Err(error) = reserve::write_dirty_files(sb) {
+        return error.to_errno();
     }
     match commit::commit(sb, &mut volume.lock()) {
         Ok(()) => 0,

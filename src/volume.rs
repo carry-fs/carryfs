@@ -98,7 +98,7 @@ pub struct Space {
     pub total_blocks: u64,
     /// Recorded free blocks, including the maintenance reserve.
     pub free_blocks: u64,
-    /// Free blocks outside the maintenance reserve.
+    /// Free blocks outside the maintenance reserve and the metadata workspace.
     pub available_blocks: u64,
 }
 
@@ -749,7 +749,7 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Report capacity for adapter statistics. Available space excludes the
-    /// maintenance reserve; metadata workspace can still make a write fail with `NoSpace`.
+    /// maintenance reserve and the metadata workspace, which file data cannot use.
     pub fn space(&self) -> Result<Space> {
         // The published free count, less data the open batch has allocated.
         let batched = self
@@ -761,7 +761,8 @@ impl<D: BlockDevice> Volume<D> {
             block_bytes: BLOCK_BYTES as u32,
             total_blocks: self.geometry.blocks(),
             free_blocks,
-            available_blocks: free_blocks.saturating_sub(crate::allocation::RESERVE),
+            available_blocks: free_blocks
+                .saturating_sub(crate::allocation::RESERVE + crate::allocation::TARGET as u64),
         })
     }
 

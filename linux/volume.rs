@@ -17,7 +17,7 @@ use kernel::sync::{new_condvar, new_mutex, CondVar, Mutex, MutexGuard};
 use crate::edit::Txn;
 use crate::glue;
 use crate::ondisk::format::{
-    self, Root, TreeKind, TreeRef, BLOCK_BYTES, LEGACY_REVISION, MAINTENANCE_RESERVE,
+    self, Root, TreeKind, TreeRef, BLOCK_BYTES, LEGACY_REVISION,
     RESERVED_TOTAL_BLOCKS,
 };
 use crate::tree::{Block, Tree};
@@ -758,7 +758,7 @@ unsafe extern "C" fn statfs(dentry: *mut bindings::dentry, buf: *mut bindings::k
             BLOCK_BYTES as u64,
             root.blocks.saturating_sub(RESERVED_TOTAL_BLOCKS),
             free,
-            free.saturating_sub(MAINTENANCE_RESERVE),
+            free.saturating_sub(crate::write::WRITE_HEADROOM),
             255,
             word(0) ^ word(8),
             word(4) ^ word(12),

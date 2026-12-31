@@ -2,4 +2,10 @@
 # mkfs(8) helper for fstests. Options pass through: local.config sets
 # MKFS_OPTIONS=-f, as fstests passes -f to mkfs.xfs, and generic/740 runs
 # without it to check that mkfs refuses another file system.
+# A volume fills its device, so the scratch image takes the size that a
+# full-disk test asks for in FSSIZE, and its normal size otherwise.
+for device in "$@"; do :; done
+if [ "$device" = "$SCRATCH_DEV" ] && [ -n "$SCRATCH_IMAGE" ]; then
+	truncate -s "${FSSIZE:-2560M}" "$SCRATCH_IMAGE" && losetup -c "$SCRATCH_DEV" || exit 1
+fi
 exec "$CARRYFS_BIN/carryfs-fuse" mkfs "$@"

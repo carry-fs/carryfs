@@ -9,6 +9,7 @@ for vector in testdata/vectors/*.bin; do
 done
 
 # Targets to run, all by default: scripts/check-fuzz.sh [TARGET...]
+# FUZZ_SECONDS is the time per target. FUZZ_FORK runs that many processes.
 targets=("$@")
 [[ ${#targets[@]} -gt 0 ]] || targets=(parsers commits storage files ondisk)
 
@@ -20,5 +21,6 @@ for target in "${targets[@]}"; do
         storage|files) max_len=256 ;;
     esac
     cargo +nightly fuzz run "$target" -- \
-        -max_total_time=60 -max_len="$max_len" 2>&1 | tee "build/check-fuzz/$target.log"
+        -max_total_time="${FUZZ_SECONDS:-60}" ${FUZZ_FORK:+-fork="$FUZZ_FORK"} \
+        -max_len="$max_len" 2>&1 | tee "build/check-fuzz/$target.log"
 done

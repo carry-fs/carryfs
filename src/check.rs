@@ -214,9 +214,6 @@ const LOOKUP_PAGES: usize = 1024;
 // Keep up to 4 MiB of page data. The walk rereads pages evicted before it
 // reaches them.
 const AHEAD_PAGES: usize = 1024;
-// Blocks apart at which two pages still share one read-ahead request, as in the
-// Linux driver.
-const PREFETCH_GAP: u64 = 16;
 // Bound the ancestor memo. Once full, uncached parent chains are still checked,
 // but repeated walks can be quadratic.
 const ROOTED_DIRECTORIES: usize = 1 << 20;
@@ -288,10 +285,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
     }
 
     /// Hint the device about an internal page's children, which the walk
-    /// reads next, in disk order and with short gaps included. A disk that
-    /// limits requests per second then gets a few large ones: a cold writable
-    /// mount of a million files on a cloud disk took 2.9 s instead of 11.7 s.
-    /// Out-of-range children are left for `read` to report.
+    /// reads next. Out-of-range children are left for `read` to report.
     fn prefetch_children(&mut self, records: &[(&[u8], &[u8])]) -> Result<()> {
         let mut blocks = Vec::with_capacity(records.len());
         for (_, value) in records {
@@ -300,18 +294,7 @@ impl<'a, D: BlockDevice> Reader<'a, D> {
                 blocks.push(block);
             }
         }
-        blocks.sort_unstable();
-        for run in blocks.chunk_by(|before, after| after - before <= PREFETCH_GAP) {
-            let count = run[run.len() - 1] + 1 - run[0];
-            self.hint((run[0], count))?;
-        }
-        Ok(())
-    }
-
-    fn hint(&mut self, (first, count): (u64, u64)) -> Result<()> {
-        let bytes = BLOCK_BYTES as u64;
-        let len = usize::try_from(count * bytes).map_err(|_| Error::Corrupt("tree run length"))?;
-        self.device.prefetch_metadata(first * bytes, len)
+        crate::tree::hint_pages(self.device, blocks)
     }
 
     fn walk(
@@ -1896,7 +1879,7 @@ mod tests {
             .collect();
         assert!(unhinted.is_empty(), "read before a hint: {unhinted:?}");
         for block in device.hinted.difference(&device.reads) {
-            let gap = PREFETCH_GAP - 1;
+            let gap = crate::tree::PREFETCH_GAP - 1;
             assert!(
                 device.reads.range(block - gap..*block).next().is_some()
                     && device.reads.range(*block..=block + gap).next().is_some(),

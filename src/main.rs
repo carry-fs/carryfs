@@ -4,6 +4,29 @@ use std::{env, ffi::OsString, path::Path, process::ExitCode};
 
 use carryfs_core::{ImageDevice, Volume};
 
+const USAGE: &str = "\
+usage: carryfs COMMAND
+
+Read a volume:
+  dump SOURCE                       print its name, generation and free space
+  check SOURCE                      check the structure
+  scrub [--progress] SOURCE         check the structure and every file's data
+  get SOURCE /PATH HOST_DESTINATION copy a file or directory out
+  fsck [OPTIONS] SOURCE             diagnose, repair or recover (fsck --help)
+
+Work on an image:
+  mkfs NEW_IMAGE BYTE_COUNT         create an empty volume
+  put IMAGE HOST_SOURCE /PATH       copy a file or directory in
+  attr IMAGE /PATH [mode=OCTAL] [hidden=yes|no]
+                                    show or change attributes
+  upgrade IMAGE                     move to the current disk format
+
+SOURCE is an image, or an unmounted device. Linux reports a device's size.
+Elsewhere put --bytes N before SOURCE, where N is the size in bytes.
+The platform's adapter, such as carryfs-fuse, formats and mounts devices.
+
+  --version, --help";
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
     // `scrub --progress` reports verified bytes on stderr for a front end.
@@ -37,7 +60,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let info = volume.info()?;
             println!(
                 "Format revision: {}\nVolume name: {}\nGeneration: {}\nImage bytes: {}\nRecorded free blocks: {}",
-                info.revision, info.name(), info.generation, info.byte_len, info.free_blocks
+                info.revision,
+                info.name(),
+                info.generation,
+                info.byte_len,
+                info.free_blocks
             );
             println!(
                 "Root records and tree-root pages validated; run check for full structural validation."
@@ -66,12 +93,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cli::put(Path::new(image), Path::new(source), destination)?;
         }
         [command, image, source, destination] if command == "get" => {
-            cli::get(Path::new(image), device_bytes, source, Path::new(destination))?;
+            cli::get(
+                Path::new(image),
+                device_bytes,
+                source,
+                Path::new(destination),
+            )?;
         }
-        _ => return Err(
-            "usage: carryfs fsck [OPTIONS] IMAGE | carryfs mkfs NEW_IMAGE BYTE_COUNT | carryfs dump IMAGE | carryfs check IMAGE | carryfs scrub [--progress] IMAGE | carryfs upgrade IMAGE | carryfs attr IMAGE /PATH [mode=OCTAL] [hidden=yes|no] | carryfs put IMAGE HOST_SOURCE /DESTINATION | carryfs get IMAGE /SOURCE HOST_DESTINATION; dump, check, scrub and get accept --bytes N before IMAGE to read a raw device of N bytes"
-                .into(),
-        ),
+        _ => return Err(USAGE.into()),
     }
     Ok(())
 }
@@ -110,6 +139,10 @@ fn main() -> ExitCode {
     }
     if args.first().is_some_and(|arg| arg == "--version") {
         println!("{}", carryfs_core::version_line("carryfs"));
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h" || flag == "help") {
+        println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
     if args.first().is_some_and(|arg| arg == "fsck") {

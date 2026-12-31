@@ -10,7 +10,7 @@ use carryfs_core::{BlockDevice, ImageDevice, MountMode, Repair};
 
 use super::Result;
 
-const USAGE: &str = "usage: fsck.carryfs [--plan|-n | --repair [-y] [--output NEW_IMAGE [--verify-data]] [--accept-data-loss] | --recover NEW_DIRECTORY] [--report NEW_FILE] [--bytes N] IMAGE_OR_DEVICE\nDiagnosis is read-only by default. --repair --output rebuilds a new image with an embedded JSON manifest and JSON sidecar. Unmount first.";
+const USAGE: &str = "usage: fsck.carryfs [--plan|-n | --repair [-y] [--output NEW_IMAGE [--verify-data]] [--accept-data-loss] | --recover NEW_DIRECTORY] [--report NEW_FILE] [--bytes N] IMAGE_OR_DEVICE\nLinux reports a device's size; elsewhere pass it with --bytes. Diagnosis is read-only by default. --repair --output rebuilds a new image with an embedded JSON manifest and JSON sidecar. Unmount first.";
 
 #[derive(Default)]
 struct Options {
@@ -73,7 +73,7 @@ impl Options {
             }
         }
         options.source = source.ok_or(USAGE)?.into();
-        if options.bytes.is_some()
+        if (options.bytes.is_some() || super::is_sized_device(&options.source))
             && options.repair
             && options.output.is_none()
             && options.report.is_none()
@@ -128,7 +128,7 @@ fn run(options: Options) -> Result<u8> {
     } else {
         MountMode::ReadOnly
     };
-    let mut device = if let Some(bytes) = options.bytes {
+    let mut device = if let Some(bytes) = super::device_bytes(&options.source, options.bytes)? {
         ImageDevice::from_exclusive_device_file(
             super::open_exclusive(&options.source, mode)?,
             bytes,

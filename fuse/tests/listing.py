@@ -80,6 +80,8 @@ def main():
                 if os.path.ismount(point):
                     subprocess.run(["umount", point], check=True, timeout=60)
                     daemon.wait(timeout=60)
+                    # The CLI finds the size of a Linux block device itself.
+                    subprocess.run([Path(adapter).with_name("carryfs"), "check", loop], check=True, timeout=60)
                 else:
                     daemon.kill()
         finally:

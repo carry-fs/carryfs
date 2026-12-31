@@ -209,11 +209,8 @@ pub fn geometry(file: &File) -> Result<Geometry> {
             io::Error::last_os_error(),
         ));
     }
-    Ok(Geometry {
-        byte_len: bytes.try_into().map_err(|_| Error::InvalidGeometry)?,
-        logical_sector_bytes: sector,
-        physical_sector_bytes: sector,
-    })
+    let bytes = bytes.try_into().map_err(|_| Error::InvalidGeometry)?;
+    Ok(Geometry::new(bytes, sector, sector))
 }
 
 /// Ask the disk driver to flush its cache; unsupported barriers fail closed.

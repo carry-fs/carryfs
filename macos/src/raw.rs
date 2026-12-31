@@ -67,11 +67,7 @@ impl RawDevice {
             .ok_or(Error::InvalidGeometry)?;
         Ok(Self {
             file,
-            geometry: Geometry {
-                byte_len,
-                logical_sector_bytes: logical,
-                physical_sector_bytes: physical,
-            },
+            geometry: Geometry::new(byte_len, logical, physical),
             mode,
         })
     }

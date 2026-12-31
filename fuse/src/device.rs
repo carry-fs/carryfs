@@ -833,11 +833,8 @@ fn geometry(file: &File) -> Result<Geometry> {
             source: io::Error::last_os_error(),
         });
     }
-    Ok(Geometry {
-        byte_len,
-        logical_sector_bytes: u32::try_from(logical).map_err(|_| Error::InvalidGeometry)?,
-        physical_sector_bytes: physical,
-    })
+    let logical = u32::try_from(logical).map_err(|_| Error::InvalidGeometry)?;
+    Ok(Geometry::new(byte_len, logical, physical))
 }
 
 // xnu bsd/sys/disk.h, as in macos/src/raw.rs.
@@ -872,13 +869,10 @@ fn geometry(file: &File) -> Result<Geometry> {
             source: io::Error::last_os_error(),
         });
     }
-    Ok(Geometry {
-        byte_len: blocks
-            .checked_mul(u64::from(logical))
-            .ok_or(Error::InvalidGeometry)?,
-        logical_sector_bytes: logical,
-        physical_sector_bytes: physical,
-    })
+    let byte_len = blocks
+        .checked_mul(u64::from(logical))
+        .ok_or(Error::InvalidGeometry)?;
+    Ok(Geometry::new(byte_len, logical, physical))
 }
 
 /// Start writing a run's page-cache pages to the device without waiting.

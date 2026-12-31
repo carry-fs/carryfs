@@ -242,11 +242,8 @@ impl Disk {
         let logical = disk.Geometry.BytesPerSector;
         // Some USB bridges do not answer the alignment query; assume no 512e.
         let physical = physical_sector_bytes(&file).unwrap_or(logical);
-        let geometry = Geometry {
-            byte_len: u64::try_from(length.Length).map_err(|_| Error::InvalidGeometry)?,
-            logical_sector_bytes: logical,
-            physical_sector_bytes: physical,
-        };
+        let byte_len = u64::try_from(length.Length).map_err(|_| Error::InvalidGeometry)?;
+        let geometry = Geometry::new(byte_len, logical, physical);
         let file = Arc::new(Mutex::new(Some(Arc::new(file))));
         let writer = if mode == MountMode::ReadWrite {
             let shared = Arc::clone(&file);

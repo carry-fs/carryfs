@@ -51,7 +51,7 @@ pub enum MountMode {
 /// Geometry of a CarryFS block device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Geometry {
-    /// Length of the image in bytes.
+    /// Length CarryFS uses, in bytes: whole 4 KiB blocks.
     pub byte_len: u64,
     /// Smallest supported I/O alignment in bytes.
     pub logical_sector_bytes: u32,
@@ -60,6 +60,17 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    /// Geometry of a device or image of `byte_len` bytes. CarryFS leaves the
+    /// bytes after the last whole 4 KiB block unused: partitions need not end
+    /// on one.
+    pub fn new(byte_len: u64, logical_sector_bytes: u32, physical_sector_bytes: u32) -> Self {
+        Self {
+            byte_len: byte_len - byte_len % BLOCK_BYTES,
+            logical_sector_bytes,
+            physical_sector_bytes,
+        }
+    }
+
     /// Fails unless CarryFS supports a device of this size and sector sizes.
     /// Format helpers check it before they erase anything.
     pub fn validate(self) -> Result<()> {
@@ -257,11 +268,7 @@ impl ImageDevice {
                 "path is not a block or character device",
             ));
         }
-        let geometry = Geometry {
-            byte_len,
-            logical_sector_bytes: 4096,
-            physical_sector_bytes: 4096,
-        };
+        let geometry = Geometry::new(byte_len, 4096, 4096);
         geometry.validate()?;
         Ok(Self {
             file,
@@ -318,14 +325,11 @@ impl ImageDevice {
         }
         lock_file(&file)?;
 
-        let geometry = Geometry {
-            byte_len: file
-                .metadata()
-                .map_err(|source| Error::io("inspect image", source))?
-                .len(),
-            logical_sector_bytes: 4096,
-            physical_sector_bytes: 4096,
-        };
+        let bytes = file
+            .metadata()
+            .map_err(|source| Error::io("inspect image", source))?
+            .len();
+        let geometry = Geometry::new(bytes, 4096, 4096);
         geometry.validate()?;
         Ok(Self {
             file,
@@ -791,6 +795,25 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_partial_last_block_is_left_unused() {
+        let path = TempPath::new("partial-block");
+        let mut volume =
+            crate::Volume::format(ImageDevice::create_new(&path.path, TEST_BYTES).unwrap())
+                .unwrap();
+        volume.eject().unwrap();
+        // As when the volume is copied to or from a partition of odd length.
+        let file = OpenOptions::new().write(true).open(&path.path).unwrap();
+        for extra in [512, 3584, 1] {
+            file.set_len(TEST_BYTES + extra).unwrap();
+            let mut device = ImageDevice::open(&path.path, MountMode::ReadWrite).unwrap();
+            assert_eq!(device.geometry().unwrap().byte_len, TEST_BYTES);
+            crate::Volume::open(device).unwrap().eject().unwrap();
+        }
+        file.set_len(TEST_BYTES - 1).unwrap();
+        assert!(ImageDevice::open(&path.path, MountMode::ReadOnly).is_err());
     }
 
     #[test]

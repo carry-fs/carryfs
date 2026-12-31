@@ -577,10 +577,9 @@ fn geometry(sb: *mut bindings::super_block, silent: bool) -> Result<u64> {
         )
     };
     let sectors = matches!((logical, physical), (512, 512 | 4096) | (4096, 4096));
-    if !(MIN_DEVICE_BYTES..=MAX_DEVICE_BYTES).contains(&bytes)
-        || bytes % BLOCK_BYTES as u64 != 0
-        || !sectors
-    {
+    // Sectors after the last whole block stay unused.
+    let bytes = bytes - bytes % BLOCK_BYTES as u64;
+    if !(MIN_DEVICE_BYTES..=MAX_DEVICE_BYTES).contains(&bytes) || !sectors {
         if !silent {
             pr_err!("unsupported geometry: {bytes} bytes, {logical}/{physical}-byte sectors\n");
         }

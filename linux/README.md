@@ -293,6 +293,9 @@ When the last open of a file that was written to closes, the driver queues the
 file for a worker. The worker starts writeback for each batch of closed files
 under one plug, so a later fsync of their directory finds the data already
 written. NFS also writes back on close, but here the close doesn't wait. The
+worker waits for each batch to finish while the next one collects, so a slow
+disk gets larger batches. On a cloud disk limited to about 3,300 requests per
+second, that took 200,000 small creates from 46 to 11 s (FUSE: 12 s). The
 worker is the module's own thread, with the utilization clamp the FUSE adapter
 gives its daemon threads, so schedutil runs it at full clock. That matters
 because a writer waits for the worker while it holds the volume lock. On a

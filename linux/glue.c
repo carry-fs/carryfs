@@ -645,65 +645,37 @@ int carryfs_write_blocks(struct super_block *sb, const u64 *blocks, const u8 *co
 	return error;
 }
 
-/*
- * Write back and wait for every inode of @sb with dirty pages, walking the
- * inode list as drop_pagecache_sb() does; sync_inodes_sb() would need
- * s_umount. Returns the first error.
- */
-int carryfs_write_dirty_inodes(struct super_block *sb)
+/* The mapping's inode, referenced, if it has dirty pages; else NULL. */
+struct inode *carryfs_grab_dirty(struct address_space *mapping)
 {
-	struct inode *inode, **started = NULL, **grown;
-	unsigned int count = 0, capacity = 0, i;
+	return mapping_tagged(mapping, PAGECACHE_TAG_DIRTY) ? igrab(mapping->host) : NULL;
+}
+
+/*
+ * Write back @inodes, wait for them, and drop their references. Starting them
+ * all under one plug lets the block layer merge their writes. Returns the
+ * first error.
+ */
+int carryfs_write_inodes(struct inode *const *inodes, size_t count)
+{
 	struct blk_plug plug;
 	int error = 0, status;
+	size_t i;
 
-	/*
-	 * Start every dirty inode's writeback under one plug, so the block
-	 * layer merges their writes, then wait for them all: writeback
-	 * completes in the I/O workqueue.
-	 */
 	blk_start_plug(&plug);
-	spin_lock(&sb->s_inode_list_lock);
-	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
-		spin_lock(&inode->i_lock);
-		if ((inode_state_read(inode) & (I_FREEING | I_WILL_FREE | I_NEW)) ||
-		    !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY)) {
-			spin_unlock(&inode->i_lock);
-			continue;
-		}
-		__iget(inode);
-		spin_unlock(&inode->i_lock);
-		spin_unlock(&sb->s_inode_list_lock);
-
-		if (count == capacity) {
-			capacity = max(2 * capacity, 64U);
-			grown = krealloc_array(started, capacity, sizeof(*started), GFP_NOFS);
-			if (!grown) {
-				blk_finish_plug(&plug);
-				error = -ENOMEM;
-				iput(inode);
-				goto wait;
-			}
-			started = grown;
-		}
-		started[count++] = inode;
-		status = filemap_fdatawrite(inode->i_mapping);
-		if (!error)
-			error = status;
-
-		cond_resched();
-		spin_lock(&sb->s_inode_list_lock);
-	}
-	spin_unlock(&sb->s_inode_list_lock);
-	blk_finish_plug(&plug);
-wait:
 	for (i = 0; i < count; i++) {
-		status = filemap_fdatawait(started[i]->i_mapping);
+		status = filemap_fdatawrite(inodes[i]->i_mapping);
 		if (!error)
 			error = status;
-		iput(started[i]);
+		cond_resched();
 	}
-	kfree(started);
+	blk_finish_plug(&plug);
+	for (i = 0; i < count; i++) {
+		status = filemap_fdatawait(inodes[i]->i_mapping);
+		if (!error)
+			error = status;
+		iput(inodes[i]);
+	}
 	return error;
 }
 

@@ -12,6 +12,7 @@
 //! reservations before reporting ENOSPC, including those left by failed copies.
 
 use kernel::bindings;
+use kernel::error::to_result;
 use kernel::ffi::c_int;
 use kernel::prelude::*;
 
@@ -137,6 +138,29 @@ fn busy(mapping: usize, unit: u64, writeback: bool) -> bool {
     let (first, last) = (unit * UNIT_BLOCKS, (unit + 1) * UNIT_BLOCKS - 1);
     // SAFETY: An inode holding reservations is live, and so is its mapping.
     unsafe { glue::carryfs_range_busy(mapping, first, last, writeback) }
+}
+
+/// Write back every file with dirty data, and wait for it. Dirty data holds
+/// reservations, so this need not look at the other cached inodes, which may
+/// be a million. Call without the volume lock or a locked folio.
+pub(crate) fn write_dirty_files(sb: *mut bindings::super_block) -> Result {
+    let mut inodes = KVVec::new();
+    {
+        let state = crate::volume::of(sb).lock();
+        let entries = &state.reservations.entries;
+        // Up front, so that no push fails and leaks a reference.
+        inodes.reserve(entries.len(), GFP_KERNEL)?;
+        for entry in entries.iter() {
+            let mapping = core::ptr::with_exposed_provenance_mut::<bindings::address_space>(entry.mapping);
+            // SAFETY: An inode holding reservations is live, and so is its mapping.
+            let inode = unsafe { glue::carryfs_grab_dirty(mapping) };
+            if !inode.is_null() {
+                inodes.push(inode, GFP_KERNEL)?;
+            }
+        }
+    }
+    // SAFETY: The inodes are referenced; the call drops the references.
+    to_result(unsafe { glue::carryfs_write_inodes(inodes.as_ptr(), inodes.len()) })
 }
 
 /// Free blocks no reservation holds.

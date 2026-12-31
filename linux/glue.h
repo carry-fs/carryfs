@@ -59,7 +59,8 @@ void carryfs_bh_set_verified(struct buffer_head *bh);
 int carryfs_write_blocks(struct super_block *sb, const u64 *blocks, const u8 *const *pages,
 			 unsigned int count);
 int carryfs_flush(struct super_block *sb);
-int carryfs_write_dirty_inodes(struct super_block *sb);
+struct inode *carryfs_grab_dirty(struct address_space *mapping);
+int carryfs_write_inodes(struct inode *const *inodes, size_t count);
 int carryfs_file_release(struct inode *inode, struct file *file);
 long carryfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 bool carryfs_reserved_hint(struct inode *inode, u64 unit);

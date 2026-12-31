@@ -29,6 +29,7 @@ int carryfs_reserve_folio(struct inode *inode, u64 index);
 void carryfs_read_done(void *batch, int status);
 void carryfs_write_done(void *batch, int status);
 void carryfs_prefetch_catalog(struct super_block *sb);
+bool carryfs_background_check(struct super_block *sb);
 void *carryfs_volume_background(struct super_block *sb);
 
 /* Implemented in glue.c. */
@@ -39,6 +40,8 @@ int carryfs_submit_read(struct bio *bio, void *batch);
 int carryfs_submit_write(struct bio *bio, void *batch);
 void *carryfs_background_new(struct super_block *sb);
 void carryfs_prefetch_queue(void *background);
+void carryfs_check_queue(void *background);
+bool carryfs_background_ending(void *background);
 void carryfs_background_stop(void *background);
 u64 carryfs_bdev_bytes(struct super_block *sb);
 bool carryfs_bdev_nonrot(struct super_block *sb);

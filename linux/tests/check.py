@@ -473,6 +473,130 @@ def read_only_remount(volume):
     print(f"  writable again: {volume.check()}")
 
 
+def clean_record(image):
+    """The generation at which `image` was unmounted cleanly, or None.
+    FORMAT.md section 3 describes the record."""
+    with open(image, "rb") as source:
+        root = os.pread(source.fileno(), 4096, 256 * 4096)
+        page = os.pread(source.fileno(), 4096, 257 * 4096)
+    if page == bytes(4096):
+        return None
+    assert page[:24] == b"CFSXCLEN" + root[24:40] and page[32:] == bytes(4064), page[:40]
+    generation = struct.unpack_from("<Q", page, 24)[0]
+    assert generation == struct.unpack_from("<Q", root, 48)[0], "stale record after an unmount"
+    return generation
+
+
+def kernel_log(text):
+    """How often the driver logged `text`."""
+    return subprocess.check_output(["dmesg"], text=True).count(text)
+
+
+def await_kernel_log(text, before):
+    """Wait until the driver has logged `text` more than `before` times."""
+    deadline = time.monotonic() + 60
+    while kernel_log(text) == before:
+        assert time.monotonic() < deadline, f"the driver never logged: {text}"
+        time.sleep(0.1)
+
+
+CHECK_PASSED = "background check passed"
+CHECK_FAILED = "background check found damage"
+
+
+def clean_unmount(volume):
+    """A clean unmount lets the next writable mount skip the full check, once.
+    That mount checks beside its use, and leaves the next record only if the
+    check passed or nothing changed."""
+    from fuzz import reseal
+
+    volume.mount()
+    assert clean_record(volume.image) is None, "mounting kept mkfs's record"
+    volume.unmount()
+    assert clean_record(volume.image), "an unchanged volume lost its record"
+    passed = kernel_log(CHECK_PASSED)
+    root = volume.mount()
+    (root / "file").write_bytes(b"x" * 100_000)
+    assert remount(volume, "ro") == 0
+    assert clean_record(volume.image) is None, "recorded changes that no check covered"
+    assert remount(volume, "rw") == 0
+    await_kernel_log(CHECK_PASSED, passed)
+    assert remount(volume, "ro") == 0
+    assert clean_record(volume.image), "read-only remount left no record"
+    assert remount(volume, "rw") == 0
+    assert clean_record(volume.image) is None
+    volume.unmount()
+    assert clean_record(volume.image)
+    # A root that counts one free block too few, which only the check notices.
+    with volume.image.open("r+b") as image:
+        for block in (256, volume.image.stat().st_size // 4096 - 257):
+            page = bytearray(os.pread(image.fileno(), 4096, block * 4096))
+            struct.pack_into("<Q", page, 120, struct.unpack_from("<Q", page, 120)[0] - 1)
+            reseal(page)
+            os.pwrite(image.fileno(), page, block * 4096)
+    failed = kernel_log(CHECK_FAILED)
+    root = volume.mount()
+    killed = volume.image.with_suffix(".killed")
+    run("cp", "--sparse=always", volume.image, killed)
+    await_kernel_log(CHECK_FAILED, failed)
+    assert (root / "file").read_bytes() == b"x" * 100_000
+    try:
+        (root / "refused").touch()
+        os.sync()
+        raise AssertionError("wrote to a volume its background check refused")
+    except OSError as error:
+        assert error.errno in (errno.EIO, errno.EROFS), error
+    volume.unmount()
+    assert clean_record(volume.image) is None, "recorded a damaged volume as clean"
+    loop = subprocess.check_output(["losetup", "-f", "--show", killed], text=True).strip()
+    try:
+        status = subprocess.run(["mount", "-i", "-t", "carryfs", loop, volume.point], capture_output=True).returncode
+        if status == 0:
+            run("umount", volume.point)
+        assert status != 0, "a volume that was not unmounted skipped the check"
+    finally:
+        detach(loop)
+    print("  clean unmount: the next mount checks in the background, and only the next")
+
+
+def busy_background_check(volume):
+    """The background check starts over around commits, reports no damage while
+    pages are reused under it, and neither delays an unmount nor passes for a
+    volume it did not finish."""
+    root = volume.mount()
+    for directory in range(40):
+        (root / f"d{directory}").mkdir()
+        for index in range(500):
+            (root / f"d{directory}" / f"f{index}").touch()
+    volume.unmount()
+    # Changed after mkfs's record without a check: this mount checks first, and
+    # the one after it skips that.
+    volume.mount()
+    volume.unmount()
+    assert clean_record(volume.image)
+    passed, failed = kernel_log(CHECK_PASSED), kernel_log(CHECK_FAILED)
+    # Cold, so that the check has to read.
+    Path("/proc/sys/vm/drop_caches").write_text("3")
+    root = volume.mount()
+    slowest, commits, deadline = 0, 0, time.monotonic() + 12
+    while time.monotonic() < deadline:
+        for index in range(20):
+            (root / f"d{commits % 40}" / f"f{index}").rename(root / f"d{commits % 40}" / f"g{index}")
+        started = time.monotonic()
+        descriptor = os.open(root, os.O_RDONLY)
+        os.fsync(descriptor)
+        os.close(descriptor)
+        slowest = max(slowest, time.monotonic() - started)
+        for index in range(20):
+            (root / f"d{commits % 40}" / f"g{index}").rename(root / f"d{commits % 40}" / f"f{index}")
+        commits += 1
+    await_kernel_log(CHECK_PASSED, passed)
+    volume.unmount()
+    assert kernel_log(CHECK_FAILED) == failed, "a commit made the check see damage"
+    assert clean_record(volume.image)
+    print(f"  busy background check: passed beside {commits} commits, slowest {slowest * 1000:.0f} ms; {volume.check()}")
+
+
 def corrupt_records(volume):
     """Refuse cross-record corruption before repairing an invalid root mirror."""
     from fuzz import reseal
@@ -551,6 +675,9 @@ def corrupt_records(volume):
                 write(block, page)
                 struct.pack_into("<Q", root, 152, job + 1)
             write(256, root)
+            # Without the clean-unmount record the mount checks everything.
+            image.seek(257 * 4096)
+            image.write(bytes(4096))
             blocks = volume.image.stat().st_size // 4096
             image.seek((blocks - 257) * 4096 + 4092)
             crc = bytearray(image.read(4))
@@ -1154,6 +1281,9 @@ def checks(args, work):
     concurrent_operations(Volume(args.cli, work, "concurrent", 512))
     print("fragmented orphan")
     fragmented_orphan(Volume(args.cli, work, "fragmented-orphan", 512))
+    print("clean unmount")
+    clean_unmount(Volume(args.cli, work, "clean-unmount", 256))
+    busy_background_check(Volume(args.cli, work, "busy-check", 256))
     print("corrupt records")
     corrupt_records(Volume(args.cli, work, "corrupt-records", 256))
     print("unsupported mount options")

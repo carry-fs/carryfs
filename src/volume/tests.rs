@@ -5,6 +5,7 @@ use crate::format::{BLOCK_BYTES, UNIT_BYTES};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod attributes;
+mod clean;
 mod deferred;
 mod faults;
 mod file_state;

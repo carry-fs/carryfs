@@ -188,12 +188,17 @@ void carryfs_timer_stop(void *timer)
 /* Inodes closed after writing whose writeback starts in one batch. */
 #define CARRYFS_FLUSH_BATCH 64
 
+/* Wait after a mount before its background check, and between attempts. */
+#define CARRYFS_CHECK_DELAY HZ
+#define CARRYFS_CHECK_RETRY (5 * HZ)
+
 /*
- * Per-mount catalog prefetch and close-time writeback.
+ * Per-mount catalog prefetch, background check, and close-time writeback.
  */
 struct carryfs_background {
 	struct super_block *sb;
 	struct work_struct prefetch;
+	struct delayed_work check;
 	struct kthread_work flush;
 	spinlock_t lock;
 	bool stopped;
@@ -207,6 +212,15 @@ static void carryfs_prefetch_fn(struct work_struct *work)
 		container_of(work, struct carryfs_background, prefetch);
 
 	carryfs_prefetch_catalog(bg->sb);
+}
+
+static void carryfs_check_fn(struct work_struct *work)
+{
+	struct carryfs_background *bg =
+		container_of(to_delayed_work(work), struct carryfs_background, check);
+
+	if (carryfs_background_check(bg->sb))
+		queue_delayed_work(system_unbound_wq, &bg->check, CARRYFS_CHECK_RETRY);
 }
 
 /*
@@ -251,6 +265,7 @@ void *carryfs_background_new(struct super_block *sb)
 		return NULL;
 	bg->sb = sb;
 	INIT_WORK(&bg->prefetch, carryfs_prefetch_fn);
+	INIT_DELAYED_WORK(&bg->check, carryfs_check_fn);
 	kthread_init_work(&bg->flush, carryfs_flush_fn);
 	spin_lock_init(&bg->lock);
 	return bg;
@@ -263,6 +278,22 @@ void carryfs_prefetch_queue(void *background)
 	queue_work(system_unbound_wq, &bg->prefetch);
 }
 
+void carryfs_check_queue(void *background)
+{
+	struct carryfs_background *bg = background;
+
+	queue_delayed_work(system_unbound_wq, &bg->check, CARRYFS_CHECK_DELAY);
+}
+
+/* Asked throughout a long check, which must also let others run. */
+bool carryfs_background_ending(void *background)
+{
+	struct carryfs_background *bg = background;
+
+	cond_resched();
+	return READ_ONCE(bg->stopped);
+}
+
 /* Before unmounting evicts inodes: the queue holds references. */
 void carryfs_background_stop(void *background)
 {
@@ -271,9 +302,10 @@ void carryfs_background_stop(void *background)
 	if (!bg)
 		return;
 	spin_lock(&bg->lock);
-	bg->stopped = true;
+	WRITE_ONCE(bg->stopped, true);
 	spin_unlock(&bg->lock);
 	cancel_work_sync(&bg->prefetch);
+	disable_delayed_work_sync(&bg->check);
 	kthread_flush_work(&bg->flush);
 	/* Closes cannot queue more once stopped; drain what raced the stop. */
 	carryfs_flush_fn(&bg->flush);

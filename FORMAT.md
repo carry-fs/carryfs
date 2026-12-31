@@ -41,7 +41,8 @@ Let `N = floor(partition_bytes / 4096)`. Bytes after block `N-1` are unused. Car
 Root A occupies block 256; root B occupies block `N-257`. The two 2 MiB reserved
 bands contain no ordinary data or metadata. Workspace banks occupy `[32,96)`
 and `[N-96,N-32)` inside them. Each bank uses at most 51 pages; its root is its
-first page. Reserved bands must be zero before formatting. There is no separate superblock or third commit pointer.
+first page. Block 257 holds the clean-unmount record (section 3). Reserved bands
+must be zero before formatting. There is no separate superblock or third commit pointer.
 This document does not define partition-table discovery or type identifiers.
 
 Block I/O uses sector-aligned offsets, whole sectors, checked multiplication
@@ -149,10 +150,43 @@ nothing; it never falls back to the other root for that reason.
    and durably flush it. Mirroring is idempotent and does not advance generation.
    A repair write/flush error fails open. Read-only open never mirrors anything.
 
+### Clean-unmount record
+
+A writable open checks the complete selected forest before step 6, unless block
+257 holds this record for the selected root:
+
+| Offset | Bytes | Field |
+|---:|---:|---|
+| 0 | 8 | ASCII `CFSXCLEN` |
+| 8 | 16 | Volume UUID |
+| 24 | 8 | Generation of the root that both slots held at unmount |
+| 32 | 4,064 | Zero |
+
+Any other contents, or a block that cannot be read, mean only that the check
+runs. The record needs no CRC because every byte is compared.
+
+An unmount writes the record and flushes it after its last publication, when
+both roots are durable. A faulted instance never writes it. A writable open that
+relied on the record zeroes it before the first publication, so a mount that
+ends badly is checked next time. That write needs no flush: a publication
+advances the generation, which makes the record stale by itself.
+
+For the same reason the record needs no new revision. CarryFS 0.2.1 and older
+ignore block 257, and any change they publish makes the record stale. The
+record says nothing about media damage since the unmount: page and data
+checksums find that on use, and `carryfs check` still checks everything.
+
 Root CRC failure can permit use of the other root, as specified above. This is
 distinct from historical rollback after a selected tree or data checksum fails.
 A post-sync media-corruption event can defeat both root copies; CRCs do not
 promise redundancy for all data.
+
+A writable mount that relied on the record should run the same check beside its
+use, against one published root. Pages of that root can be reused once a later
+root is published, so a result counts only if no publication overtook the check.
+Damage faults the instance. Until a check passes, an unmount leaves the record
+out if the mount published anything, and the next writable open checks first. The
+Linux adapters do this; the others write the record without it.
 
 ### Publication and crash states
 

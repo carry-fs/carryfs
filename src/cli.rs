@@ -301,6 +301,28 @@ fn open_writable(image: &Path) -> Result<ImageDevice> {
     return Ok(ImageDevice::open(image, MountMode::ReadWrite)?);
 }
 
+/// End a command that fails with `error`. If it left nothing unpublished, the
+/// volume is closed as cleanly as it was opened, so the next mount need not
+/// check it.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd"
+))]
+fn refuse(
+    volume: &mut Volume<ImageDevice>,
+    error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    if !volume.is_faulted()
+        && !volume.has_unsynced_changes()
+        && let Err(error) = volume.mark_clean()
+    {
+        eprintln!("carryfs: {error}");
+    }
+    error
+}
+
 /// Let an image CarryFS 0.1.0 formatted take writes.
 pub(super) fn upgrade(image: &Path) -> Result<()> {
     let changed = Volume::upgrade(open_writable(image)?)?;
@@ -412,7 +434,7 @@ pub(super) fn attr(image: &Path, path: &OsStr, changes: &[OsString]) -> Result<(
         open_writable(image)?
     };
     let mut volume = Volume::open(device)?;
-    let object = resolve(&mut volume, &path)?;
+    let object = resolve(&mut volume, &path).map_err(|error| refuse(&mut volume, error))?;
     if change != AttributeChange::default() {
         let handle = volume.retain_object(object)?;
         let result = volume.set_attributes(&handle, change);
@@ -532,11 +554,14 @@ pub(super) fn put(image: &Path, source: &Path, destination: &OsStr) -> Result<()
         .ok_or("put requires a new destination name")?;
     let image_metadata = fs::metadata(image)?;
     let mut volume = Volume::open(open_writable(image)?)?;
-    let parent = resolve(&mut volume, parents)?;
+    let parent = resolve(&mut volume, parents).map_err(|error| refuse(&mut volume, error))?;
     match volume.lookup(parent, name) {
-        Ok(_) => return Err("import destination already exists".into()),
+        Ok(_) => {
+            let error = "import destination already exists".into();
+            return Err(refuse(&mut volume, error));
+        }
         Err(carryfs_core::Error::NotFound) => {}
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(refuse(&mut volume, error.into())),
     }
     volume.set_deferred_checkpoints(true)?;
     let mut pending = Some((source.to_path_buf(), parent, name.clone()));
@@ -605,7 +630,10 @@ pub(super) fn put(image: &Path, source: &Path, destination: &OsStr) -> Result<()
         volume.eject()?;
         Ok(())
     })();
-    result.map_err(|error| format!("import failed; partial destination may remain: {error}").into())
+    result.map_err(|error| {
+        let error = refuse(&mut volume, error);
+        format!("import failed; partial destination may remain: {error}").into()
+    })
 }
 
 #[cfg(not(any(

@@ -25,6 +25,9 @@ const ALLOCATION_BYTES: u32 = 4096;
 pub const RESERVED_BLOCKS: u64 = 512;
 /// Blocks in both reserved bands.
 pub const RESERVED_TOTAL_BLOCKS: u64 = RESERVED_BLOCKS * 2;
+/// The reserved block, after root A, that records a clean unmount.
+pub const CLEAN_BLOCK: u64 = 257;
+const CLEAN_MAGIC: &[u8; 8] = b"CFSXCLEN";
 /// Exhaustion sentinel for object and job IDs.
 pub const MAX_ID: u64 = i64::MAX as u64;
 const MAX_FILE_BYTES: u64 = i64::MAX as u64;
@@ -837,6 +840,24 @@ impl Root {
 
 fn tree_kind_value(kind: TreeKind) -> u8 {
     kind as u8
+}
+
+/// Fill `page` for [`CLEAN_BLOCK`]: the volume was unmounted cleanly at `generation`.
+pub fn encode_clean_page(uuid: &[u8; 16], generation: u64, page: &mut [u8; BLOCK_BYTES]) {
+    page.fill(0);
+    page[0..8].copy_from_slice(CLEAN_MAGIC);
+    page[8..24].copy_from_slice(uuid);
+    put_u64_le(page, 24, generation);
+}
+
+/// Whether `page`, from [`CLEAN_BLOCK`], records a clean unmount of exactly
+/// this generation. Any later publication, by any version, makes it stale.
+pub fn is_clean_page(page: &[u8], uuid: &[u8; 16], generation: u64) -> bool {
+    page.len() == BLOCK_BYTES
+        && page[0..8] == *CLEAN_MAGIC
+        && page[8..24] == *uuid
+        && page[24..32] == generation.to_le_bytes()
+        && all_zero(&page[32..])
 }
 
 /// Check an object or job ID.

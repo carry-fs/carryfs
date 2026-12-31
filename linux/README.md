@@ -206,7 +206,7 @@ driver wrote.
 | `edit.rs` | Copy-on-write B+tree edits in the open transaction |
 | `space.rs` | Allocation groups, data allocation, workspace refill, retirement, reclamation |
 | `commit.rs` | Sealing, workspace bank, two-root publication, mount-time mirroring |
-| `check.rs` | Structural, ownership, namespace, and checksum-coverage validation before writable mounts |
+| `check.rs` | Structural, ownership, namespace, and checksum-coverage validation before writable mounts, or in the background if the last one ended cleanly |
 | `inode.rs` | Inode loading, lookup, attributes, eviction |
 | `namei.rs` | Create, mkdir, symlink, unlink, rmdir, rename |
 | `dir.rs` | Directory listing and dentry priming |
@@ -329,8 +329,9 @@ files/s (FUSE: 13,300). At a fixed full clock both reach about 20,000.
   the dcache as NFS and CIFS do. Priming reads the batch's inode records in
   one catalog walk in object order, as XFS bulkstat walks inode clusters,
   instead of a search per entry.
-- **Cold catalog.** The FUSE adapter reads the catalog at mount, because a
-  writable open checks the whole forest first. On a non-rotational device a
+- **Cold catalog.** After a clean unmount, a writable mount skips the check and
+  warms the catalog as a read-only mount does. Otherwise the FUSE adapter reads
+  the catalog at mount, because the check covers the whole forest. On a non-rotational device a
   writable mount of the driver does the same. It reads and verifies the
   catalog before it returns, a level at a time in block order, filling short
   gaps so that pages from the same commits merge into a few large reads.
@@ -378,9 +379,14 @@ files/s (FUSE: 13,300). At a fixed full clock both reach about 20,000.
 
 ## Differences from the userspace core
 
-Writable mounts validate structure and block ownership before any root repair,
-allocation, or orphan cleanup. The check also reconciles directory links,
-inode counts, and checksum coverage. Bitmap windows bound memory use on large
+Unless the last writable mount ended cleanly, a writable mount validates
+structure and block ownership before any root repair, allocation, or orphan
+cleanup. The check also reconciles directory links,
+inode counts, and checksum coverage. A mount that skipped the check runs it in the
+background, a second after mounting and again every five seconds until it passes
+without a commit overtaking it. Damage makes the volume read-only. A volume that
+changed but was never idle long enough to pass gets the full check at its next
+mount. Bitmap windows bound memory use on large
 volumes. The userspace checker accepts the images that these remaining
 differences produce.
 

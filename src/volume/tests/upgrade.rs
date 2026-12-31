@@ -9,8 +9,8 @@ fn root_writes(media: &std::rc::Rc<std::cell::RefCell<super::super::model::Media
         .events
         .iter()
         .filter_map(|event| match event {
-            Event::Write(block) => Some(*block),
-            Event::Flush => None,
+            Event::Write(block) if *block != CLEAN_BLOCK => Some(*block),
+            _ => None,
         })
         .collect()
 }

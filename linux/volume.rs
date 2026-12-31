@@ -21,7 +21,7 @@ use crate::ondisk::format::{
 };
 use crate::tree::{Block, Tree};
 use crate::vfs::SuperBlock;
-use crate::{commit, corrupt, errno, inode, names};
+use crate::{code, commit, corrupt, errno, inode, names};
 
 /// `f_type` reported by statfs: ASCII "CFSX".
 pub(crate) const MAGIC: u64 = 0x4346_5358;
@@ -69,6 +69,9 @@ pub(crate) struct State {
     /// for `CLAIMS` is reserved at mount. On the heap: inline, the table
     /// overflowed the kernel stack while `fill_super` built the state.
     flights: KVec<Flight>,
+    /// The generation a mount accepted on its clean-unmount record alone,
+    /// until a full check passes.
+    unchecked: Option<u64>,
 }
 
 /// Objects written at once; more writers wait, which bounds the data
@@ -99,6 +102,25 @@ struct Flight {
 }
 
 impl State {
+    /// The state of a volume at `root`, with no workspace list read yet.
+    fn new(root: Root, flights: KVec<Flight>) -> Self {
+        Self {
+            root,
+            txn: None,
+            slots: KVVec::new(),
+            faulted: false,
+            hint: 0,
+            timer: 0,
+            reclaim_pending: true,
+            reservations: Default::default(),
+            writing: 0,
+            reading: 0,
+            committing: 0,
+            flights,
+            unchecked: None,
+        }
+    }
+
     pub(crate) fn tree_root(&self, kind: TreeKind) -> TreeRef {
         match kind {
             TreeKind::Catalog => self.root.catalog,
@@ -141,8 +163,9 @@ pub(crate) struct Volume {
     /// Held through each `writepages` call; see there.
     #[pin]
     pub(crate) writeback: Mutex<()>,
-    /// The mount's background work, from glue.c: catalog prefetch, and
-    /// writeback started at close. Stopped by `kill_sb`.
+    /// The mount's background work, from glue.c: catalog prefetch, the check a
+    /// clean unmount let the mount skip, and writeback started at close.
+    /// Stopped by `kill_sb`.
     background: usize,
     /// Set with `State::faulted`, for writes that skip the lock.
     fault_seen: Atomic<u32>,
@@ -151,6 +174,9 @@ pub(crate) struct Volume {
     /// ahead only for a run of them.
     pub(crate) next_small: Atomic<u64>,
     pub(crate) small_run: Atomic<u32>,
+    /// Set by a commit, which waits for the background check like for any
+    /// other read: the check ends early and starts over later.
+    check_stop: Atomic<u32>,
     /// Signalled when `State::writing`, `reading`, or `committing` drops.
     #[pin]
     written: CondVar,
@@ -213,6 +239,7 @@ impl Locked<'_> {
     /// new reads back meanwhile; `end_quiesce` lets them go.
     pub(crate) fn quiesce(&mut self) {
         self.state.committing += 1;
+        self.volume.check_stop.store(1, Release);
         while self.state.writing > 0 || self.state.reading > 0 {
             self.volume.written.wait(&mut self.state);
         }
@@ -501,7 +528,102 @@ unsafe extern "C" fn carryfs_stop_commits(sb: *mut bindings::super_block) -> c_i
     // SAFETY: `take` made this the only stop; the lock is not held, since
     // the timer's work takes it.
     unsafe { glue::carryfs_timer_stop(timer as *mut c_void) };
+    {
+        // End a background check, which could find damage after the record
+        // says there is none. Without the timer no other starts.
+        let mut state = of(sb).lock();
+        state.quiesce();
+        state.end_quiesce();
+    }
+    mark_clean(sb);
     0
+}
+
+/// Record a clean unmount, unless a fault left the volume in doubt, or it
+/// changed and was too busy to be checked since a mount that skipped the check.
+/// A failure was logged and only costs the next mount its full check.
+fn mark_clean(sb: *mut bindings::super_block) {
+    let volume = of(sb);
+    if !volume.writable || volume.faulted() {
+        return;
+    }
+    let (root, unchecked) = {
+        let state = volume.lock();
+        (state.root, state.unchecked)
+    };
+    if unchecked.is_none_or(|opened| opened == root.generation) {
+        let _ = commit::mark_clean(sb, &root);
+    }
+}
+
+/// Run the full check that a clean unmount let this mount skip, beside its use;
+/// glue.c's background work calls it. Returns whether to try again later.
+///
+/// The check counts as a data read in flight. Commits wait for those, so no
+/// page of the root it reads is reused under it, and what it finds is real.
+#[no_mangle]
+unsafe extern "C" fn carryfs_background_check(sb: *mut bindings::super_block) -> bool {
+    let volume = of(sb);
+    // Reclaim during the check must not wait for a commit, which waits for it.
+    let _nofs = NoFs::new();
+    let root = {
+        let mut state = volume.lock();
+        if state.faulted || state.unchecked.is_none() {
+            return false;
+        }
+        // In use, or remounted read-only for now.
+        if state.txn.is_some() || state.timer == 0 {
+            return true;
+        }
+        state.start_read();
+        volume.check_stop.store(0, Release);
+        state.root
+    };
+    let result = check_root(sb, root);
+    let mut state = volume.lock();
+    state.end_read();
+    match result {
+        Ok(()) => {
+            state.unchecked = None;
+            pr_info!("background check passed\n");
+            false
+        }
+        Err(error) if error == EINTR => true,
+        Err(error) if error == code(bindings::EUCLEAN) => {
+            pr_err!("the background check found damage; the volume is read-only until remounted\n");
+            fault(sb, &mut state);
+            false
+        }
+        Err(error) => {
+            pr_err!("the background check failed: {}\n", error.to_errno());
+            false
+        }
+    }
+}
+
+/// Check the volume at `root`, without the lock; `EINTR` when asked to stop.
+fn check_root(sb: *mut bindings::super_block, root: Root) -> Result {
+    let volume = of(sb);
+    let mut state = KBox::new(State::new(root, KVec::new()), GFP_KERNEL)?;
+    state.slots = commit::read_slots(sb, &root)?;
+    crate::check::validate(sb, &state, &|| {
+        // SAFETY: The mount's background work outlives the check it runs.
+        let ending = unsafe { glue::carryfs_background_ending(volume.background as *mut c_void) };
+        if ending || volume.check_stop.load(Acquire) != 0 {
+            return Err(EINTR);
+        }
+        Ok(())
+    })
+}
+
+/// The last step of an unmount, after the final sync. Changes since then,
+/// such as removed orphans, are not committed and leave the root as it was.
+unsafe extern "C" fn put_super(sb: *mut bindings::super_block) {
+    // SAFETY: The VFS passes a super block that finished mounting. After a
+    // read-only remount, `carryfs_stop_commits` has already written the record.
+    if unsafe { (*sb).s_flags } & SB_RDONLY == 0 {
+        mark_clean(sb);
+    }
 }
 
 #[no_mangle]
@@ -510,6 +632,9 @@ unsafe extern "C" fn carryfs_resume_commits(sb: *mut bindings::super_block) -> c
     let needs_new_mount = !volume.writable || volume.faulted();
     if needs_new_mount {
         return EBUSY.to_errno();
+    }
+    if let Err(error) = commit::clear_clean(sb) {
+        return error.to_errno();
     }
     // SAFETY: `kill_sb` stops the timer before the volume goes away.
     let timer = unsafe { glue::carryfs_timer_start(sb) };
@@ -639,20 +764,8 @@ unsafe fn fill_super(sb: *mut bindings::super_block, uid: u32, gid: u32, silent:
             fault_seen: Atomic::new(0),
             next_small: Atomic::new(0),
             small_run: Atomic::new(0),
-            state <- new_mutex!(State {
-                root,
-                txn: None,
-                slots: KVVec::new(),
-                faulted: false,
-                hint: 0,
-                timer: 0,
-                reclaim_pending: true,
-                reservations: Default::default(),
-                writing: 0,
-                reading: 0,
-                committing: 0,
-                flights,
-            }),
+            check_stop: Atomic::new(0),
+            state <- new_mutex!(State::new(root, flights)),
         }),
         GFP_KERNEL,
     )
@@ -681,17 +794,20 @@ unsafe fn fill_super(sb: *mut bindings::super_block, uid: u32, gid: u32, silent:
         }
     }
     // SSD mounts prefetch synchronously to avoid competing with first listings.
-    // Writable mounts warm the catalog; read-only mounts warm its first leaves.
+    // Mounts that check the volume warm the catalog; others warm its first leaves.
     // Rotating disks use background prefetch to keep mount latency bounded.
     // SAFETY: `sb` holds its block device.
     let ssd = unsafe { glue::carryfs_bdev_nonrot(sb) };
-    if ssd && writable {
+    let clean = writable && commit::is_clean(sb, &root);
+    let checks = writable && !clean;
+    if ssd && checks {
         // Before validation, which walks the whole catalog: cold, it would
         // wait for each page in turn.
         let _ = committed_catalog(sb).prefetch(PREFETCH_PAGES, true);
     }
     if writable {
-        commit::open(sb, &mut of(sb).lock(), [a, b])?;
+        commit::open(sb, &mut of(sb).lock(), [a, b], clean)?;
+        of(sb).lock().unchecked = clean.then_some(root.generation);
         let orphans = commit::orphans(sb, &of(sb).lock())?;
         for object in orphans.iter() {
             crate::namei::remove_object(sb, *object)?;
@@ -704,7 +820,7 @@ unsafe fn fill_super(sb: *mut bindings::super_block, uid: u32, gid: u32, silent:
         of(sb).lock().timer = timer as usize;
     }
 
-    if ssd && !writable {
+    if ssd && !checks {
         let _ = committed_catalog(sb).read_first_leaves(MOUNT_READ_ONLY_LEAVES);
     } else if !ssd && of(sb).background != 0 {
         // SAFETY: `kill_sb` stops the work before the volume goes away.
@@ -728,6 +844,10 @@ unsafe fn fill_super(sb: *mut bindings::super_block, uid: u32, gid: u32, silent:
     }
     // SAFETY: `sb` is still private to this mount.
     unsafe { (*sb).s_root = dentry };
+    if clean && of(sb).background != 0 {
+        // SAFETY: `kill_sb` stops the work before the volume goes away.
+        unsafe { glue::carryfs_check_queue(of(sb).background as *mut c_void) };
+    }
     Ok(())
 }
 
@@ -799,6 +919,7 @@ static SUPER_OPERATIONS: inode::Ops<bindings::super_operations> =
         statfs: Some(statfs),
         show_options: Some(show_options),
         sync_fs: Some(sync_fs),
+        put_super: Some(put_super),
         // SAFETY: All-zero entries are absent operations.
         ..unsafe { core::mem::zeroed() }
     });

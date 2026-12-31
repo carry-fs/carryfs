@@ -60,8 +60,12 @@ def kernel_problems(mark):
 
 
 def populate(cli, image, point):
+    # Not at the top: the NetBSD tests import this file beside their own `check`.
+    from check import CHECK_PASSED, await_kernel_log, kernel_log
+
     run(cli, "mkfs", image, 256 << 20, check=True, stdout=subprocess.DEVNULL)
     loop = subprocess.check_output(["losetup", "-f", "--show", image], text=True).strip()
+    passed = kernel_log(CHECK_PASSED)
     run("mount", "-i", "-t", "carryfs", loop, point, check=True)
     for directory in range(6):
         base = point / f"dir{directory}"
@@ -69,6 +73,9 @@ def populate(cli, image, point):
         for index in range(60):
             (base / f"File-{index}-{'é' * (index % 3)}").write_bytes(os.urandom(random.choice((0, 100, 5000, 70000))))
         os.symlink("File-1-é", base / "link")
+    # Leaves the clean-unmount record, so that the cases mount without the full
+    # check that would refuse most of them.
+    await_kernel_log(CHECK_PASSED, passed)
     run("umount", point, check=True)
     run("losetup", "-d", loop, check=True)
 
@@ -152,6 +159,9 @@ def main():
             if status == 0:
                 mounted += 1
                 exercise(point, writable)
+                if writable and case % 5 == 0:
+                    # Long enough for the background check to meet the damage.
+                    time.sleep(1.5)
                 run("umount", point, check=True)
             else:
                 rejected += 1

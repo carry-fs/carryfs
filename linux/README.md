@@ -157,6 +157,10 @@ and a write of the last sector alone. Each resulting image must pass the
 userspace checker and return the expected file bytes through a read-only
 native mount.
 
+The driver implements the shutdown ioctl that ext4 and XFS share. Root can stop
+a mounted volume as if the machine had crashed, until the next mount. fstests
+uses it to check what survives.
+
 `tests/fstests/run.sh FSTESTS_DIR [tests]` runs
 [fstests](https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git) against
 the driver on two loop images, with `mkfs`, `fsck`, and `mount` helpers in

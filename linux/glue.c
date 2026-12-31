@@ -307,6 +307,40 @@ int carryfs_file_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+/* ext4, XFS, btrfs, f2fs, and exfat share this number and these flags. */
+#define CARRYFS_IOC_SHUTDOWN		_IOR('X', 125, __u32)
+#define CARRYFS_SHUTDOWN_DEFAULT	0	/* write everything first */
+#define CARRYFS_SHUTDOWN_LOGFLUSH	1	/* commit, without dirty file data */
+#define CARRYFS_SHUTDOWN_NOLOGFLUSH	2	/* drop what is not committed */
+
+/*
+ * Stop the volume until it is remounted, as if the machine had crashed.
+ * fstests uses this to check what survives.
+ */
+long carryfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	__u32 mode;
+	int err;
+
+	if (cmd != CARRYFS_IOC_SHUTDOWN)
+		return -ENOTTY;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (get_user(mode, (__u32 __user *)arg))
+		return -EFAULT;
+	if (mode > CARRYFS_SHUTDOWN_NOLOGFLUSH)
+		return -EINVAL;
+	if (mode == CARRYFS_SHUTDOWN_DEFAULT) {
+		down_read(&sb->s_umount);
+		err = sync_filesystem(sb);
+		up_read(&sb->s_umount);
+		if (err)
+			return err;
+	}
+	return carryfs_shutdown(sb, mode == CARRYFS_SHUTDOWN_LOGFLUSH);
+}
+
 static struct file_system_type carryfs_fs_type = {
 	.owner		= THIS_MODULE,
 	.name		= "carryfs",

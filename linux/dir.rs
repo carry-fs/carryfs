@@ -543,6 +543,7 @@ pub(crate) static FILE_OPERATIONS: Ops<bindings::file_operations> =
         iterate_shared: Some(iterate),
         release: Some(release),
         fsync: Some(crate::write::fsync),
+        unlocked_ioctl: Some(glue::carryfs_ioctl),
         // SAFETY: All-zero entries are absent operations.
         ..unsafe { core::mem::zeroed() }
     });

@@ -20,6 +20,7 @@ void carryfs_owner(struct super_block *sb, kuid_t *uid, kgid_t *gid);
 void carryfs_free_volume(void *volume);
 void carryfs_stop_timer(struct super_block *sb);
 int carryfs_stop_commits(struct super_block *sb);
+int carryfs_shutdown(struct super_block *sb, bool commit);
 int carryfs_resume_commits(struct super_block *sb);
 void carryfs_periodic_commit(struct super_block *sb);
 bool carryfs_respelled(struct inode *dir, const struct qstr *name);
@@ -57,6 +58,7 @@ int carryfs_write_blocks(struct super_block *sb, const u64 *blocks, const u8 *co
 int carryfs_flush(struct super_block *sb);
 int carryfs_write_dirty_inodes(struct super_block *sb);
 int carryfs_file_release(struct inode *inode, struct file *file);
+long carryfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 bool carryfs_reserved_hint(struct inode *inode, u64 unit);
 void carryfs_set_reserved_hint(struct inode *inode, u64 unit);
 void carryfs_clear_reserved_hint(struct address_space *mapping);

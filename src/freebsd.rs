@@ -195,12 +195,9 @@ pub fn geometry(file: &File) -> Result<Geometry> {
     if !ok {
         return Err(Error::io("read GEOM geometry", io::Error::last_os_error()));
     }
-    Ok(Geometry {
-        byte_len: u64::try_from(bytes).map_err(|_| Error::InvalidGeometry)?,
-        logical_sector_bytes: sector,
-        // GEOM exposes no separate physical size; all CarryFS writes are 4 KiB aligned.
-        physical_sector_bytes: sector,
-    })
+    let bytes = u64::try_from(bytes).map_err(|_| Error::InvalidGeometry)?;
+    // GEOM exposes no separate physical size; all CarryFS writes are 4 KiB aligned.
+    Ok(Geometry::new(bytes, sector, sector))
 }
 
 /// Flush earlier raw-device writes through GEOM to the drive's write cache.

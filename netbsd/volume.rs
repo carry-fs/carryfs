@@ -198,10 +198,9 @@ fn glue_volume(sb: *mut super_block) -> *mut Volume {
 }
 
 fn mount(sb: *mut super_block, bytes: u64, sector: u32, writable: bool) -> Result<[u8; 16]> {
-    if !(MIN_DEVICE_BYTES..=MAX_DEVICE_BYTES).contains(&bytes)
-        || bytes % BLOCK_BYTES as u64 != 0
-        || !matches!(sector, 512 | 4096)
-    {
+    // Sectors after the last whole block stay unused.
+    let bytes = bytes - bytes % BLOCK_BYTES as u64;
+    if !(MIN_DEVICE_BYTES..=MAX_DEVICE_BYTES).contains(&bytes) || !matches!(sector, 512 | 4096) {
         pr_err!("unsupported geometry: {bytes} bytes, {sector}-byte sectors\n");
         return Err(EINVAL);
     }

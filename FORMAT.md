@@ -24,7 +24,7 @@ layout, pointers, host endianness, or implicit alignment is persistent.
 | Logical data checksum unit | 65,536 bytes, 16 allocation units |
 | Logical sector size | 512 or 4,096 bytes |
 | Physical sector size | 512 or 4,096 bytes, not smaller than logical size |
-| Partition/image length | Multiple of 4,096; 256 MiB through 32 TiB inclusive |
+| Partition/image length | 256 MiB through 32 TiB inclusive, after rounding down to a multiple of 4,096 |
 | Maximum logical file size | `2^63 - 1` bytes, including sparse holes |
 | Object and cleanup-job identifiers | 1 through `2^63 - 1`; never reused |
 | Root object identifier | 1; identifier 0 is invalid |
@@ -36,7 +36,8 @@ layout, pointers, host endianness, or implicit alignment is persistent.
 | Folded name | At most 765 UTF-8 bytes |
 | Record | At most 3,072 bytes including lengths, key, and value |
 
-Let `N = partition_bytes / 4096`. Reserve blocks `[0, 512)` and `[N-512, N)`.
+Let `N = floor(partition_bytes / 4096)`. Bytes after block `N-1` are unused. CarryFS
+0.2.1 and older refuse a partition that has any. Reserve blocks `[0, 512)` and `[N-512, N)`.
 Root A occupies block 256; root B occupies block `N-257`. The two 2 MiB reserved
 bands contain no ordinary data or metadata. Workspace banks occupy `[32,96)`
 and `[N-96,N-32)` inside them. Each bank uses at most 51 pages; its root is its

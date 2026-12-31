@@ -185,11 +185,7 @@ impl Partition {
         Self {
             disk: disk.clone(),
             start,
-            geometry: Geometry {
-                byte_len,
-                logical_sector_bytes: block_bytes,
-                physical_sector_bytes: 4096,
-            },
+            geometry: Geometry::new(byte_len, block_bytes, 4096),
             mode: if read_only {
                 MountMode::ReadOnly
             } else {

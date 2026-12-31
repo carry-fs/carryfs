@@ -4,7 +4,6 @@
 
 use core::ffi::c_void;
 use core::pin::Pin;
-use core::ptr;
 
 use core::ops::{Deref, DerefMut};
 use kernel::bindings;
@@ -773,13 +772,11 @@ unsafe extern "C" fn show_options(
 ) -> c_int {
     // SAFETY: The VFS passes the mount's root dentry.
     let volume = of(unsafe { (*root).d_sb });
-    // SAFETY: Translating IDs into the initial namespace is always valid, and
-    // the format string takes two unsigned ints.
-    unsafe {
-        let uid = bindings::from_kuid_munged(ptr::addr_of_mut!(bindings::init_user_ns), volume.uid);
-        let gid = bindings::from_kgid_munged(ptr::addr_of_mut!(bindings::init_user_ns), volume.gid);
-        bindings::seq_printf(seq, c",uid=%u,gid=%u".as_ptr().cast(), uid, gid);
-    }
+    // The initial namespace maps every ID to itself. The kernel's helpers for it
+    // are inline, out of Rust's reach, without CONFIG_USER_NS.
+    let (uid, gid) = (volume.uid.val, volume.gid.val);
+    // SAFETY: The format string takes two unsigned ints.
+    unsafe { bindings::seq_printf(seq, c",uid=%u,gid=%u".as_ptr().cast(), uid, gid) };
     0
 }
 

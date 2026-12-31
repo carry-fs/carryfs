@@ -418,6 +418,25 @@ pub(crate) fn fault(sb: *mut bindings::super_block, state: &mut State) {
     of(sb).fault_seen.store(1, Release);
 }
 
+/// Fault the volume on request, after a commit if `commit`; glue.c's ioctl
+/// calls it. What the open transaction holds is lost, as in a crash.
+#[no_mangle]
+unsafe extern "C" fn carryfs_shutdown(sb: *mut bindings::super_block, commit: bool) -> c_int {
+    let volume = of(sb);
+    if !volume.writable {
+        return EROFS.to_errno();
+    }
+    let mut state = volume.lock();
+    if commit {
+        if let Err(error) = commit::commit(sb, &mut state) {
+            return error.to_errno();
+        }
+    }
+    pr_info!("shut down on request; the volume is read-only until remounted\n");
+    fault(sb, &mut state);
+    0
+}
+
 /// The volume of a mounted super block.
 pub(crate) fn of<'a>(sb: *mut bindings::super_block) -> &'a Volume {
     // SAFETY: `fill_super` sets `s_fs_info` before the super block is

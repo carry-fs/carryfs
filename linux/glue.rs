@@ -5,7 +5,7 @@
 use core::ffi::c_void;
 use kernel::bindings::super_block;
 use kernel::bindings::{dentry, dir_context, file, folio, inode, page, qstr, readahead_control};
-use kernel::ffi::c_int;
+use kernel::ffi::{c_int, c_long, c_uint, c_ulong};
 
 /// The calling task's utilization clamp raised to full while this lives,
 /// for driver work FUSE's daemon would do at full clock
@@ -86,6 +86,7 @@ unsafe extern "C" {
     pub(crate) fn carryfs_timer_start(sb: *mut super_block) -> *mut c_void;
     pub(crate) fn carryfs_timer_stop(timer: *mut c_void);
     pub(crate) fn carryfs_file_release(inode: *mut inode, file: *mut file) -> c_int;
+    pub(crate) fn carryfs_ioctl(file: *mut file, cmd: c_uint, arg: c_ulong) -> c_long;
     pub(crate) fn carryfs_reserved_hint(inode: *mut inode, unit: u64) -> bool;
     pub(crate) fn carryfs_set_reserved_hint(inode: *mut inode, unit: u64);
     pub(crate) fn carryfs_clear_reserved_hint(mapping: *mut kernel::bindings::address_space);

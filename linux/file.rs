@@ -725,6 +725,7 @@ pub(crate) static FILE_OPERATIONS: Ops<bindings::file_operations> =
         read_iter: Some(read_iter),
         write_iter: Some(write_iter),
         fsync: Some(crate::write::fsync),
+        unlocked_ioctl: Some(glue::carryfs_ioctl),
         fallocate: Some(glue::carryfs_fallocate),
         mmap_prepare: Some(glue::carryfs_file_mmap_prepare),
         splice_read: Some(bindings::filemap_splice_read),

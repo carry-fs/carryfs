@@ -83,6 +83,8 @@ jobs:
         run: |
           mkdir -p build
           sudo python3 fuse/tests/fsyncdir.py 2>&1 | tee build/check-fsyncdir.log
+      - name: Attributes during a listing
+        run: sudo python3 fuse/tests/listing.py
       - uses: actions/upload-artifact@v7
         if: always()
         with:

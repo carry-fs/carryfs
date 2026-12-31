@@ -1795,7 +1795,7 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
         mode: i32,
         reply: ReplyEmpty,
     ) {
-        let result = self.reading(|s| {
+        let result = self.with(|s| {
             let handle = match s.open.get(&u64::from(fh)) {
                 Some(Open::File(_, handle)) => handle,
                 _ => return Err(Errno::EBADF),

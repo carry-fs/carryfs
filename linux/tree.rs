@@ -272,6 +272,14 @@ impl<'a> Tree<'a> {
         let page = self.load(at, None)?;
         let view = self.view(&page, at)?;
         visitor(at, &view)?;
+        if view.level > 0 {
+            // Cold, the walk would wait for each child in turn.
+            let mut children = KVec::with_capacity(view.len(), GFP_KERNEL)?;
+            for (_, value) in view.records() {
+                children.push(self.child(at, view.level, value), GFP_KERNEL)?;
+            }
+            self.read_ahead_merged(&children)?;
+        }
         let mut first = KVec::new();
         let mut last = KVec::new();
         let mut total = 0u64;

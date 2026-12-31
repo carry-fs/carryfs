@@ -3,6 +3,7 @@
  * VFS and block-device helpers missing from the kernel's Rust bindings.
  */
 
+#include <linux/backing-dev.h>
 #include <linux/blkdev.h>
 #include <linux/buffer_head.h>
 #include <linux/crc32.h>
@@ -146,8 +147,38 @@ static void carryfs_kill_sb(struct super_block *sb)
 		carryfs_unboost_caller();
 }
 
-/* Commit open transactions every few seconds, as ext4's default commit=5. */
-#define CARRYFS_COMMIT_INTERVAL (5 * HZ)
+/* Unwritten data one mount may hold, in pages. */
+#define CARRYFS_DIRTY_PAGES ((32UL << 20) >> PAGE_SHIFT)
+
+/*
+ * Give the mount a backing_dev_info of its own with a strict dirty limit, as
+ * fuse_bdi_init() does. A writer then runs at the disk's speed, so little is
+ * left unwritten when a copy ends or a user pulls the drive. Limiting the
+ * disk's own would affect its other partitions.
+ */
+int carryfs_limit_dirty(struct super_block *sb)
+{
+	unsigned long ra_pages = sb->s_bdi->ra_pages, io_pages = sb->s_bdi->io_pages;
+	/* Modules can set only whole percents of the dirty limit, itself 20% of memory. */
+	unsigned long percent = DIV_ROUND_UP(CARRYFS_DIRTY_PAGES * 100, totalram_pages() / 5);
+	int error;
+
+	bdi_put(sb->s_bdi);
+	sb->s_bdi = &noop_backing_dev_info;
+	error = super_setup_bdi(sb);
+	if (error)
+		return error;
+	sb->s_bdi->ra_pages = ra_pages;
+	sb->s_bdi->io_pages = io_pages;
+	sb->s_bdi->capabilities |= BDI_CAP_STRICTLIMIT;
+	return bdi_set_max_ratio(sb->s_bdi, min(percent, 100UL));
+}
+
+/*
+ * Commit open transactions this often, as the FUSE adapter does, to limit what
+ * pulling the disk soon after a copy can lose.
+ */
+#define CARRYFS_COMMIT_INTERVAL HZ
 
 struct carryfs_timer {
 	struct delayed_work work;
@@ -316,6 +347,18 @@ void carryfs_background_stop(void *background)
 	/* Closes cannot queue more once stopped; drain what raced the stop. */
 	carryfs_flush_fn(&bg->flush);
 	kfree(bg);
+}
+
+/*
+ * Wait for close-time writeback queued so far. It holds references to its
+ * files, so one removed meanwhile frees its space only then.
+ */
+void carryfs_background_settle(struct super_block *sb)
+{
+	struct carryfs_background *bg = carryfs_volume_background(sb);
+
+	if (bg)
+		kthread_flush_work(&bg->flush);
 }
 
 /*
@@ -1264,6 +1307,11 @@ long carryfs_fallocate(struct file *file, int mode, loff_t offset, loff_t length
 		goto out;
 	if (!(mode & FALLOC_FL_PUNCH_HOLE)) {
 		error = carryfs_preallocate(inode, offset, length, mode & FALLOC_FL_KEEP_SIZE);
+		if (error == -ENOSPC) {
+			carryfs_background_settle(inode->i_sb);
+			error = carryfs_preallocate(inode, offset, length,
+						    mode & FALLOC_FL_KEEP_SIZE);
+		}
 		goto out;
 	}
 	last = min_t(loff_t, last, i_size_read(inode));

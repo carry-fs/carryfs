@@ -1179,6 +1179,11 @@ pub(crate) unsafe extern "C" fn write_begin(
         retried = true;
         // The files keep their errors; the retry reports a lack of space.
         let _ = reserve::write_dirty_files(sb);
+        // A file removed while close-time writeback held it has now freed
+        // its space (fstests generic/102).
+        // SAFETY: `sb` is the super block of a file being written; no folio
+        // is held.
+        unsafe { glue::carryfs_background_settle(sb) };
     };
     // Partial writes need the old contents of the whole folio. If allocation
     // falls back to a smaller folio, the write may cover it without a read.

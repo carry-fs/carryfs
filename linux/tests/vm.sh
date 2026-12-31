@@ -28,5 +28,11 @@ if [[ ${CARRYFS_VM_TCG:-0} == 1 ]]; then
 fi
 args+=(--qemu-opts -drive "file=$work/store.img,if=none,format=raw,id=store"
        -device virtio-blk-pci,drive=store,serial=carryfs-test-store)
-timeout --foreground "${CARRYFS_VM_TIMEOUT:-1800}" virtme-run "${args[@]}" \
-    2>&1 | tee "$work.log"
+{
+    timeout --foreground "${CARRYFS_VM_TIMEOUT:-1800}" virtme-run "${args[@]}" || {
+        status=$?
+        # A timeout stops only virtme-run; QEMU would keep running and hold the pipe.
+        pkill -f -- "file=$work/store.img" || :
+        exit "$status"
+    }
+} 2>&1 | tee "$work.log"

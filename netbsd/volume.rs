@@ -13,7 +13,7 @@ use kernel::sync::{Mutex, MutexGuard};
 
 use crate::edit::Txn;
 use crate::ondisk::format::{
-    self, Root, TreeKind, TreeRef, BLOCK_BYTES, LEGACY_REVISION, MAINTENANCE_RESERVE,
+    self, Root, TreeKind, TreeRef, BLOCK_BYTES, LEGACY_REVISION,
     RESERVED_TOTAL_BLOCKS,
 };
 use crate::tree::{Block, Tree};
@@ -322,7 +322,7 @@ unsafe extern "C" fn carryfs_rust_statvfs(sb: *mut super_block, space: *mut Spac
         *space = Space {
             total: state.root.blocks.saturating_sub(RESERVED_TOTAL_BLOCKS),
             free,
-            available: free.saturating_sub(MAINTENANCE_RESERVE),
+            available: free.saturating_sub(crate::namei::HEADROOM),
         };
     }
 }

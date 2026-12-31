@@ -17,7 +17,7 @@ pub(crate) const RESERVE: u64 = 16_384;
 // Balancing publishes alone and keeps the workspace within TARGET ± BATCH
 // before any cleanup plan. One plan returns at most MAX_PAGES superseded
 // pages, so a successor never exceeds the bank capacity.
-const TARGET: usize = 8192;
+pub(crate) const TARGET: usize = 8192;
 const BATCH: usize = 128;
 const _: () = assert!(TARGET + BATCH + MAX_PAGES <= workspace::CAPACITY);
 // Net metadata growth allowed for one maintenance step in the backlog tests.

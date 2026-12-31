@@ -3708,7 +3708,7 @@ fn space_tracks_data_allocation_and_excludes_the_reserve() {
     assert_eq!(before.total_blocks, GEOMETRY.blocks());
     assert_eq!(
         before.available_blocks,
-        before.free_blocks - crate::allocation::RESERVE
+        before.free_blocks - crate::allocation::RESERVE - crate::allocation::TARGET as u64
     );
     let file = volume.create_file(ROOT, name("data")).unwrap();
     assert_eq!(volume.write(&file, 0, &[7; 1 << 20]).unwrap(), 1 << 20);

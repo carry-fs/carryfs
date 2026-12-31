@@ -1491,7 +1491,8 @@ impl<D: BlockDevice> Volume<D> {
         // Metadata grows by about one page per allocation group, and
         // workspace slots count as free but hold no file data.
         let metadata = wanted.div_ceil(GROUP) * 2 + crate::workspace::CAPACITY as u64;
-        if wanted.saturating_add(metadata) > self.space()?.available_blocks {
+        let free = self.space()?.free_blocks;
+        if wanted.saturating_add(metadata) > free.saturating_sub(crate::allocation::RESERVE) {
             return Err(Error::NoSpace);
         }
         Ok(())

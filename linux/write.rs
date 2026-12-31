@@ -1500,8 +1500,9 @@ unsafe extern "C" fn carryfs_preallocate(raw: *mut bindings::inode, offset: u64,
         let end = offset.checked_add(length).filter(|end| *end <= i64::MAX as u64).ok_or(EFBIG)?;
         let sb = inode.super_block().as_ptr();
         make_space_for_range(inode, offset, end)?;
-        for index in offset / UNIT_BYTES as u64..=(end - 1) / UNIT_BYTES as u64 {
-            mutate(sb, |state, disk| {
+        let mut index = offset / UNIT_BYTES as u64;
+        while index <= (end - 1) / UNIT_BYTES as u64 {
+            let mapped = mutate(sb, |state, disk| {
                 let first = index * UNIT_BLOCKS;
                 let mut present = [false; UNIT_BLOCKS as usize];
                 let prefix = tree::prefix(inode.object(), tree::EXTENT);
@@ -1521,7 +1522,7 @@ unsafe extern "C" fn carryfs_preallocate(raw: *mut bindings::inode, offset: u64,
                     Ok(true)
                 })?;
                 let wanted = present.iter().filter(|present| !**present).count() as u64;
-                if reserve::available(state) < wanted + WRITE_HEADROOM { return Err(ENOSPC); }
+                if reserve::available(state) < wanted + WRITE_HEADROOM { return Ok(false); }
                 let mut record = read_record(sb, state, inode.object())?;
                 let allocated = le_u64(&record, ALLOCATED) + wanted;
                 let mut index = 0;
@@ -1536,8 +1537,16 @@ unsafe extern "C" fn carryfs_preallocate(raw: *mut bindings::inode, offset: u64,
                 set_time(&mut record, 72, now());
                 write_record(state, disk, inode.object(), &record)?;
                 inode.set_blocks(allocated);
-                crate::inode::refresh_times(inode, state)
+                crate::inode::refresh_times(inode, state)?;
+                Ok(true)
             })?;
+            if mapped {
+                index += 1;
+            } else {
+                // Another file took the space meanwhile. Reclaiming deleted
+                // data may still make enough (fstests generic/371).
+                make_space_for_range(inode, index * UNIT_BYTES as u64, end)?;
+            }
         }
         // EOF moves only once the whole range is reserved.
         if !keep_size && end > inode.size() { set_size(inode, end)?; }

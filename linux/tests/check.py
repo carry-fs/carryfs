@@ -907,6 +907,28 @@ def full_metadata(volume):
     print(f"  full metadata: {links} links, then removals; {volume.check()}")
 
 
+def shared_space(volume):
+    """Files written, preallocated, and removed in parallel never fail while
+    their total size fits, even if removed files' space is not free yet."""
+    root = volume.mount()
+    size = os.statvfs(root).f_bavail * 4096 // 6 & ~0xFFFF
+
+    def cycle(name, allocate):
+        for _ in range(100):
+            with open(root / name, "wb") as f:
+                if allocate:
+                    os.posix_fallocate(f.fileno(), 0, size)
+                else:
+                    f.write(bytes(size))
+            os.unlink(root / name)
+
+    with ThreadPoolExecutor() as pool:
+        for cycles in [pool.submit(cycle, f"file-{index}", index > 0) for index in range(5)]:
+            cycles.result()
+    volume.unmount()
+    print(f"  shared space: 5 files of {size >> 20} MiB, 100 times each; {volume.check()}")
+
+
 def full_write(volume):
     """Writes to a full volume fail with ENOSPC instead of being accepted
     and lost at writeback; dirtied units' space reservations all return."""
@@ -1154,6 +1176,7 @@ def checks(args, work):
     reclaim(Volume(args.cli, work, "reclaim", 512))
     print("full write")
     full_write(Volume(args.cli, work, "full-write", 512))
+    shared_space(Volume(args.cli, work, "shared-space", 330))
     print("full metadata")
     full_metadata(Volume(args.cli, work, "full-metadata", 256))
     print("punch race")

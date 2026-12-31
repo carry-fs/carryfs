@@ -268,8 +268,9 @@ first change under a committed page copies it into a draft; later changes
 edit the draft. A commit seals the drafts onto workspace slots, writes the
 next workspace bank, and publishes with FORMAT.md's sequence of flush, root A,
 flush, root B, flush before it reports success. Sync, fsync, unmount, a
-five-second timer, and a transaction reaching 3,072 drafts each start a
-commit.
+one-second timer, and a transaction reaching 3,072 drafts each start a commit.
+The timer limits what pulling the disk after a copy can lose; FUSE commits at
+least as often.
 
 Writeback copies each dirty unit whole, fills its clean pages from the page
 cache or the verified old unit, writes it to new blocks, and replaces the
@@ -280,7 +281,8 @@ wait for writes in flight, so no publication sees blocks that are allocated
 but not yet owned. Each file has one writer or size change at a time, so its
 writes are recorded in order. A write that finds no space writes back dirty
 data and retries once, as btrfs flushes delalloc and ext4 retries allocation
-before returning ENOSPC.
+before returning ENOSPC. It also waits for the close-time worker below, which
+may still hold a removed file and its space.
 
 Namespace and explicit timestamp changes update the cached inode times under
 the same volume lock as their catalog records. A data completion therefore
@@ -288,6 +290,16 @@ cannot copy stale cached times over a newer metadata change.
 
 fsync starts writeback of every dirty file under one plug, so their data
 merges into large writes, then waits for all of it.
+
+Each mount may hold about 32 MiB of unwritten file data, through a
+`backing_dev_info` of its own with a strict limit, as FUSE mounts have. A
+longer write then runs at the disk's speed, so a copy's progress is real and
+ejecting the disk after it is quick. On a local SSD, a 512 MiB copy left 40
+instead of 480 MiB unwritten, and the unmount after it took 0.13 instead of
+1.44 s, with the same throughput including the fsync. Only fsync, sync, or a
+finished unmount guarantees that data is on the disk. The limit is a whole
+percent of the system's dirty limit, so it is higher on machines with more than
+16 GiB of memory; `/sys/class/bdi/carryfs-*/max_bytes` changes it.
 
 When the last open of a file that was written to closes, the driver queues the
 file for a worker. The worker starts writeback for each batch of closed files

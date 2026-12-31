@@ -559,6 +559,23 @@ def clean_unmount(volume):
     print("  clean unmount: the next mount checks in the background, and only the next")
 
 
+def refill_after_remove(volume):
+    """Space of a file removed while its data is still being written must serve
+    the next file (fstests generic/102), and the mount limits such data."""
+    root = volume.mount()
+    limits = list(Path("/sys/class/bdi").glob("carryfs-*"))
+    assert limits, "the mount has no dirty limit of its own"
+    assert all((limit / "strict_limit").read_text().strip() == "1" for limit in limits)
+    chunk = bytes(1 << 20)
+    for _ in range(10):
+        with (root / "refill").open("wb", buffering=0) as file:
+            for _ in range(300):
+                assert file.write(chunk) == len(chunk)
+        (root / "refill").unlink()
+    volume.unmount()
+    print(f"  refill after remove: {volume.check()}")
+
+
 def busy_background_check(volume):
     """The background check starts over around commits, reports no damage while
     pages are reused under it, and neither delays an unmount nor passes for a
@@ -1281,6 +1298,8 @@ def checks(args, work):
     concurrent_operations(Volume(args.cli, work, "concurrent", 512))
     print("fragmented orphan")
     fragmented_orphan(Volume(args.cli, work, "fragmented-orphan", 512))
+    print("refill after remove")
+    refill_after_remove(Volume(args.cli, work, "refill", 512))
     print("clean unmount")
     clean_unmount(Volume(args.cli, work, "clean-unmount", 256))
     busy_background_check(Volume(args.cli, work, "busy-check", 256))

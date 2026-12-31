@@ -7,6 +7,7 @@ use core::pin::Pin;
 
 use core::ops::{Deref, DerefMut};
 use kernel::bindings;
+use kernel::error::to_result;
 use kernel::ffi::c_int;
 use kernel::prelude::*;
 
@@ -731,6 +732,8 @@ unsafe fn fill_super(sb: *mut bindings::super_block, uid: u32, gid: u32, silent:
         }
         return Err(EINVAL);
     }
+    // SAFETY: As above; no inode uses its `s_bdi` yet.
+    to_result(unsafe { glue::carryfs_limit_dirty(sb) })?;
     // SAFETY: As above.
     let writable = unsafe { (*sb).s_flags } & SB_RDONLY == 0;
     let blocks = geometry(sb, silent)?;

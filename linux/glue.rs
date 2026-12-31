@@ -86,6 +86,8 @@ unsafe extern "C" {
     pub(crate) fn carryfs_write_inodes(inodes: *const *mut inode, count: usize) -> c_int;
     pub(crate) fn carryfs_timer_start(sb: *mut super_block) -> *mut c_void;
     pub(crate) fn carryfs_timer_stop(timer: *mut c_void);
+    pub(crate) fn carryfs_limit_dirty(sb: *mut super_block) -> c_int;
+    pub(crate) fn carryfs_background_settle(sb: *mut super_block);
     pub(crate) fn carryfs_file_release(inode: *mut inode, file: *mut file) -> c_int;
     pub(crate) fn carryfs_ioctl(file: *mut file, cmd: c_uint, arg: c_ulong) -> c_long;
     pub(crate) fn carryfs_reserved_hint(inode: *mut inode, unit: u64) -> bool;

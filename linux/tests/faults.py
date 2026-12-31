@@ -178,6 +178,35 @@ def truncate_error(cli, work):
     print(f"  truncate error: later writeback kept the stored size; {volume.check()}", flush=True)
 
 
+def unplugged_device(work):
+    """A write after the drive is pulled out fails, not the next commit."""
+    run("modprobe", "scsi_debug", "dev_size_mb=300", "delay=0")
+    (block,) = Path("/sys/bus/pseudo/drivers/scsi_debug").glob("adapter*/host*/target*/*/block/*")
+    device = Path("/dev") / block.name
+    point = work / "unplugged"
+    point.mkdir()
+    adapter = Path(__file__).resolve().parents[2] / "target/release/carryfs-fuse"
+    run("udevadm", "settle")
+    run(adapter, "mkfs", device)
+    run("mount", "-i", "-t", "carryfs", device, point)
+    try:
+        with open(point / "file", "wb", buffering=0) as f:
+            f.write(b"x" * 4096)
+            # Unsaved changes would fault the volume without its help: the
+            # kernel syncs a removed device.
+            os.sync()
+            Path("/sys/block", block.name, "device/delete").write_text("1")
+            try:
+                f.write(b"y" * 4096)
+            except OSError as error:
+                assert error.errno == errno.EIO, error
+            else:
+                raise AssertionError("a write to an unplugged drive succeeded")
+    finally:
+        run("umount", point)
+    print("  unplugged device: the next write failed", flush=True)
+
+
 def main():
     cli = Path(__file__).resolve().parents[2] / "target/release/carryfs"
     run("modprobe", "dm_mod")
@@ -187,6 +216,7 @@ def main():
             publication_error(cli, Path(directory), phase)
         direct_append_error(cli, Path(directory))
         truncate_error(cli, Path(directory))
+        unplugged_device(Path(directory))
 
 
 if __name__ == "__main__":

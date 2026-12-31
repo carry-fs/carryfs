@@ -230,7 +230,11 @@ static void carryfs_check_fn(struct work_struct *work)
  */
 static struct kthread_worker *carryfs_flush_worker;
 
-/* Start writeback of the queued inodes under one plug, so their writes merge. */
+/*
+ * Start writeback of the queued inodes under one plug, so their writes merge.
+ * Files closed during the wait form the next batch: the slower the disk, the
+ * larger the batches.
+ */
 static void carryfs_flush_fn(struct kthread_work *work)
 {
 	struct carryfs_background *bg =
@@ -252,8 +256,10 @@ static void carryfs_flush_fn(struct kthread_work *work)
 		for (i = 0; i < count; i++)
 			filemap_flush(inodes[i]->i_mapping);
 		blk_finish_plug(&plug);
-		for (i = 0; i < count; i++)
+		for (i = 0; i < count; i++) {
+			filemap_fdatawait_keep_errors(inodes[i]->i_mapping);
 			iput(inodes[i]);
+		}
 	}
 }
 

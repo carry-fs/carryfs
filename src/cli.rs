@@ -100,13 +100,39 @@ fn resolve(volume: &mut Volume<ImageDevice>, path: &[Name]) -> Result<ObjectId> 
     Ok(object)
 }
 
-/// Open an image read-only, or a raw device of `device_bytes` bytes.
+/// Whether `path` is a device whose size this platform reports.
+pub(super) fn is_sized_device(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_block_device())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// The length to open `path` with as a raw device, or `None` for an image:
+/// the one from `--bytes`, or else the size a block device reports.
+pub(super) fn device_bytes(path: &Path, given: Option<u64>) -> Result<Option<u64>> {
+    use std::io::Seek;
+    if given.is_some() || !is_sized_device(path) {
+        return Ok(given);
+    }
+    Ok(Some(
+        std::fs::File::open(path)?.seek(std::io::SeekFrom::End(0))?,
+    ))
+}
+
+/// Open an image read-only, or a raw device, of `bytes` bytes if given.
 ///
 /// A device is held exclusively for as long as it is open, so a mount can
 /// neither be in place nor start while it is read. That also keeps `get` from
 /// writing into the volume it reads.
-pub(super) fn open_read_only(path: &Path, device_bytes: Option<u64>) -> Result<ImageDevice> {
-    let Some(bytes) = device_bytes else {
+pub(super) fn open_read_only(path: &Path, bytes: Option<u64>) -> Result<ImageDevice> {
+    let Some(bytes) = device_bytes(path, bytes)? else {
         #[cfg(target_os = "linux")]
         return image_linux::open(path, MountMode::ReadOnly);
         #[cfg(not(target_os = "linux"))]

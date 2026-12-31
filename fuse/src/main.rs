@@ -45,6 +45,21 @@ mod signals;
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
+const USAGE: &str = "\
+usage: carryfs-fuse COMMAND
+
+  mkfs [-f] [-L LABEL] DEVICE           format; -f erases a device with old data
+  mkfs --wipe DEVICE                    erase CarryFS, to use another filesystem
+  mount DEVICE DIRECTORY [-o OPTIONS]   mount
+  upgrade DEVICE                        move to the current disk format
+  probe DEVICE                          print what udev needs to know
+  serve DEVICE DIRECTORY OPTIONS        run the adapter in the foreground
+
+To check or repair an unmounted device, use carryfs check or carryfs fsck.
+
+  --version, --help";
+
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     use std::path::Path;
 
@@ -71,11 +86,13 @@ fn main() -> ExitCode {
             [command, device, directory, options] if command == "serve" => options
                 .to_str()
                 .ok_or_else(|| "mount options must be UTF-8".into())
-                .and_then(|options| {
-                    mount::serve(Path::new(device), Path::new(directory), options)
-                }),
+                .and_then(|options| mount::serve(Path::new(device), Path::new(directory), options)),
             [command, rest @ ..] if command == "mount" => mount::helper(rest),
-            _ => Err("usage: carryfs-fuse probe DEVICE | carryfs-fuse mkfs [-f] [-L LABEL] DEVICE | carryfs-fuse mkfs --wipe DEVICE | carryfs-fuse upgrade DEVICE | carryfs-fuse mount DEVICE DIRECTORY [-o OPTIONS] | carryfs-fuse serve DEVICE DIRECTORY OPTIONS".into()),
+            [flag] if flag == "--help" || flag == "-h" => {
+                println!("{USAGE}");
+                Ok(())
+            }
+            _ => Err(USAGE.into()),
         }
     };
     match result {

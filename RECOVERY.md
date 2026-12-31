@@ -165,12 +165,15 @@ the volume again before you retry. Use a new report filename for the retry.
 
 ## Work with an offline raw device
 
-Pass the device's exact length in bytes with `--bytes`. On Linux, for example:
+On Linux, name the unmounted partition:
 
 ```sh
-fsck.carryfs --plan --bytes "$(blockdev --getsize64 /dev/sdb1)" /dev/sdb1
-fsck.carryfs --repair --report /safe-disk/repair.txt --bytes "$(blockdev --getsize64 /dev/sdb1)" /dev/sdb1
+fsck.carryfs --plan /dev/sdb1
+fsck.carryfs --repair --report /safe-disk/repair.txt /dev/sdb1
 ```
+
+Elsewhere, also pass the device's exact length with `--bytes N`. `carryfs
+check`, `scrub`, `dump`, and `get` take devices the same way.
 
 Repairing a raw device in place needs `--report` with a path on another
 filesystem. With `--repair --output NEW_IMAGE`, the report goes beside the new

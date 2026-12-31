@@ -75,6 +75,16 @@ fn compare(a: &Path, b: &Path) {
 }
 
 #[test]
+fn help_goes_to_stdout_and_a_mistake_to_stderr() {
+    let temp = Temp::new();
+    let help = temp.run(&["--help"]);
+    assert!(help.status.success() && help.stderr.is_empty());
+    assert!(help.stdout.starts_with(b"usage: carryfs"));
+    let mistake = temp.run(&["chekc", "image"]);
+    assert!(!mistake.status.success() && mistake.stdout.is_empty());
+}
+
+#[test]
 fn cli_round_trips_trees_and_refuses_collisions_and_aliases() {
     use std::io::{Seek, SeekFrom, Write};
     use std::os::unix::fs::symlink;

@@ -108,16 +108,51 @@ fn write_root(sb: *mut super_block, root: &Root, block: u64) -> Result {
     flush(sb)
 }
 
-/// Prepare a writable mount: read the committed workspace list and finish
-/// any interrupted mirroring, before any allocation.
-pub(crate) fn open(sb: *mut super_block, state: &mut State, decoded: [Option<Root>; 2]) -> Result {
+/// Whether the last writable mount ended cleanly at `root`. An unreadable
+/// record only costs the full check.
+pub(crate) fn is_clean(sb: *mut super_block, root: &Root) -> bool {
+    Block::read(sb, format::CLEAN_BLOCK)
+        .is_ok_and(|block| format::is_clean_page(block.data(), &root.uuid, root.generation))
+}
+
+/// Record that the volume is unmounted cleanly at `root`, which both root
+/// slots hold.
+pub(crate) fn mark_clean(sb: *mut super_block, root: &Root) -> Result {
+    let mut page = KBox::new([0; BLOCK_BYTES], GFP_KERNEL)?;
+    format::encode_clean_page(&root.uuid, root.generation, &mut page);
+    write(sb, &[format::CLEAN_BLOCK], &[page.as_ptr()])?;
+    flush(sb)
+}
+
+/// Remove the record, so that if this mount ends badly without publishing,
+/// the next one checks again. A publication makes the record stale by
+/// itself, so this write needs no flush.
+pub(crate) fn clear_clean(sb: *mut super_block) -> Result {
+    let page = KBox::new([0; BLOCK_BYTES], GFP_KERNEL)?;
+    write(sb, &[format::CLEAN_BLOCK], &[page.as_ptr()])
+}
+
+/// Prepare a writable mount: read the committed workspace list, check the
+/// whole volume unless it is `clean`, and finish any interrupted mirroring,
+/// before any allocation.
+pub(crate) fn open(
+    sb: *mut super_block,
+    state: &mut State,
+    decoded: [Option<Root>; 2],
+    clean: bool,
+) -> Result {
     state.slots = read_slots(sb, &state.root)?;
-    crate::check::validate(sb, state)?;
+    if !clean {
+        crate::check::validate(sb, state, &|| Ok(()))?;
+    }
     let root = state.root;
     for (block, existing) in [(256, decoded[0]), (root_b(&root), decoded[1])] {
         if existing != Some(root) {
             write_root(sb, &root, block)?;
         }
+    }
+    if clean {
+        clear_clean(sb)?;
     }
     Ok(())
 }
@@ -155,7 +190,7 @@ unsafe extern "C" fn carryfs_periodic_commit(sb: *mut super_block) {
 
 /// The workspace list of `root` (FORMAT.md section 6, "Protected metadata
 /// workspace").
-fn read_slots(sb: *mut super_block, root: &Root) -> Result<KVVec<u64>> {
+pub(crate) fn read_slots(sb: *mut super_block, root: &Root) -> Result<KVVec<u64>> {
     let mut slots = KVVec::with_capacity(CAPACITY, GFP_KERNEL)?;
     let bank = Block::read(sb, root.workspace.block)?;
     let view = format::decode_page(

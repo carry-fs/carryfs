@@ -6,6 +6,8 @@ use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use carryfs_ondisk::format::{CLEAN_BLOCK, encode_clean_page, is_clean_page};
+
 use crate::format::{
     BLOCK_BYTES, LEGACY_REVISION, Page, REVISION, ROOT_MAGIC, Root, TreeKind, TreeRef, decode_page,
     encode_leaf,
@@ -357,10 +359,31 @@ impl LeavesRead {
     }
 }
 
+/// The full check of a volume that opened without one, to run beside its use
+/// on a device handle of its own. See [`Volume::pending_check`].
+pub struct PendingCheck {
+    root: Root,
+}
+
+impl PendingCheck {
+    /// Check the volume's published state on `device`, a second handle to the
+    /// medium the volume holds. A publication meanwhile can reuse pages this
+    /// reads, so only [`Volume::finish_check`] can tell what an error means.
+    pub fn run(&self, device: &mut impl BlockDevice) -> Result<()> {
+        crate::check::validate(device, &self.root).map(drop)
+    }
+
+    /// The generation this checks; a volume past it needs another check.
+    pub fn generation(&self) -> u64 {
+        self.root.generation
+    }
+}
+
 /// An exclusively owned volume.
 ///
 /// Supports formatting, structural checking, synchronization, and eject.
-/// Writable open checks the entire selected forest before finishing mirroring.
+/// Writable open checks the entire selected forest before finishing mirroring,
+/// unless the volume was last ejected cleanly.
 /// Read-only open validates root pages; call `check` for a complete traversal.
 /// Scrub and extraction require read-only access and report unreadable ranges.
 pub struct Volume<D: BlockDevice> {
@@ -387,6 +410,9 @@ pub struct Volume<D: BlockDevice> {
     // with deferred checkpoints batches; `Transaction::fits_batch` holds while
     // this is present, so sealing it cannot fail for want of space or budget.
     batch: Option<crate::allocation::Pending>,
+    // The generation a writable open accepted on its clean-unmount record
+    // alone, until a full check passes.
+    unchecked: Option<u64>,
 }
 
 /// Plans published since the last checkpoint. Their pages are written but not
@@ -566,13 +592,15 @@ impl<D: BlockDevice> Volume<D> {
             inspection_metadata_cache: false,
             chain: None,
             batch: None,
+            unchecked: None,
         };
         volume.publish(root, writes, &[], None, Vec::new(), 0)?;
         Ok(volume)
     }
 
     /// Select the newest valid root and validate its three tree-root pages.
-    /// Writable open checks the complete forest, then finishes interrupted mirroring.
+    /// Writable open checks the complete forest unless the last writable mount
+    /// ended with [`Volume::mark_clean`], then finishes interrupted mirroring.
     /// Tree damage under the selected root never causes fallback to an older root.
     /// A volume CarryFS 0.1.0 formatted opens writable only through `upgrade`.
     pub fn open(device: D) -> Result<Self> {
@@ -598,14 +626,29 @@ impl<D: BlockDevice> Volume<D> {
         }
         validate_root_pages(&mut device, geometry, &selected)?;
         let mut cache = crate::tree::Cache::default();
+        let mut unchecked = None;
         if device.mode() == MountMode::ReadWrite {
-            crate::check::validate_keeping(&mut device, &selected, &mut cache)?;
+            let clean_at = geometry.block_offset(CLEAN_BLOCK)?;
+            let mut page = Page(Box::new([0; BLOCK_BYTES]));
+            // An unreadable record only costs the full check.
+            let clean = device.read_exact_at(clean_at, &mut page.0[..]).is_ok()
+                && is_clean_page(&page.0[..], &selected.uuid, selected.generation);
+            if !clean {
+                crate::check::validate_keeping(&mut device, &selected, &mut cache)?;
+            }
             for (block, existing) in [(ROOT_A, a.as_ref()), (root_b, b.as_ref())] {
                 if existing != Some(&selected) {
                     let page = selected.encode(block, geometry)?;
                     device.write_all_at(geometry.block_offset(block)?, &page.0[..])?;
                     device.flush_durable()?;
                 }
+            }
+            if clean {
+                // If this mount ends badly without publishing, the next one
+                // checks again. A publication makes the record stale by itself,
+                // so this write needs no flush.
+                device.write_all_at(clean_at, &[0; BLOCK_BYTES])?;
+                unchecked = Some(selected.generation);
             }
         }
         let mount = next_mount();
@@ -624,6 +667,7 @@ impl<D: BlockDevice> Volume<D> {
             inspection_metadata_cache: false,
             chain: None,
             batch: None,
+            unchecked,
         })
     }
 
@@ -949,7 +993,71 @@ impl<D: BlockDevice> Volume<D> {
         self.fault.is_some()
     }
 
-    /// Synchronize and release device ownership. Failed eject retains the lease.
+    /// Publish pending changes and record a clean unmount, so that the next
+    /// writable open skips the full check. Adapters call it as their last write;
+    /// a later publication makes the record stale. Does nothing when read-only.
+    pub fn mark_clean(&mut self) -> Result<()> {
+        self.sync_publication()?;
+        let device = self.device.as_mut().ok_or(Error::Ejected)?;
+        if device.mode() == MountMode::ReadOnly {
+            return Ok(());
+        }
+        let root = self
+            .root
+            .as_ref()
+            .ok_or(Error::InvalidInput("volume is not published"))?;
+        let mut page = [0; BLOCK_BYTES];
+        encode_clean_page(&root.uuid, root.generation, &mut page);
+        let result = device
+            .write_all_at(self.geometry.block_offset(CLEAN_BLOCK)?, &page)
+            .and_then(|()| device.flush_durable());
+        if result.is_err() {
+            self.set_fault(Fault::Publication);
+        }
+        result
+    }
+
+    /// Whether this volume opened without its full check and has published
+    /// changes, while no [`PendingCheck`] has passed. An adapter that runs
+    /// pending checks leaves out [`Volume::mark_clean`] then, so that the next
+    /// writable open checks what this one could not.
+    pub fn needs_check(&self) -> bool {
+        self.unchecked
+            .is_some_and(|opened| self.root.as_ref().map(|root| root.generation) != Some(opened))
+    }
+
+    /// The full check this volume opened without, of its published state.
+    /// `None` once one has passed, and while changes await `sync`.
+    pub fn pending_check(&self) -> Option<PendingCheck> {
+        if self.unchecked.is_none() || self.fault.is_some() || self.has_unsynced_changes() {
+            return None;
+        }
+        self.root.clone().map(|root| PendingCheck { root })
+    }
+
+    /// Take the result of running `check`. Returns whether it counts: after a
+    /// publication the volume needs another. Corruption stops writes, as it
+    /// would have refused the open.
+    pub fn finish_check(&mut self, check: &PendingCheck, result: Result<()>) -> Result<bool> {
+        self.writable()?;
+        if self.root.as_ref() != Some(&check.root) {
+            return Ok(false);
+        }
+        if result.is_ok() {
+            self.unchecked = None;
+            return Ok(true);
+        }
+        // Make the removal of the clean-unmount record durable, so that the
+        // next writable open checks and refuses. If this fails, that open
+        // finds the damage as this one did.
+        if let Some(device) = self.device.as_mut() {
+            let _ = device.flush_durable();
+        }
+        self.record_corruption(result).map(|()| true)
+    }
+
+    /// Synchronize, record a clean unmount, and release device ownership.
+    /// Failed eject retains the lease.
     /// Requires no outstanding handles.
     pub fn eject(&mut self) -> Result<()> {
         self.readable()?;
@@ -959,6 +1067,7 @@ impl<D: BlockDevice> Volume<D> {
             ));
         }
         self.sync()?;
+        self.mark_clean()?;
         self.device.take();
         Ok(())
     }

@@ -49,9 +49,9 @@ umount /mnt/carryfs
 group that every file reports, since volumes store none. Format volumes with
 `carryfs mkfs`.
 
-A writable mount checks the whole volume before it writes anything, as
-FORMAT.md section 6 requires, so its time grows with the volume's metadata:
-about 30 ms for 10,000 files in the test VM. A read-only mount reads only
+After an unclean unmount, a writable mount checks the whole volume before it
+writes anything, so its time grows with the volume's metadata: about 30 ms for
+10,000 files in the test VM. After a clean one it skips the check. A read-only mount reads only
 the roots and tree roots.
 
 ## Test
@@ -145,7 +145,8 @@ this VM is about as large.
 | `listdir` after changes | 538K/s | 1.24M/s | 127K/s |
 
 The largest gaps to FFS: cold reads, where every 64 KiB unit is verified
-before the reader may see it; writable mounts, which check the whole volume;
+before the reader may see it; writable mounts, measured when each checked the
+whole volume;
 and the first listing of a large or just-changed directory, which reads the
 catalog.
 

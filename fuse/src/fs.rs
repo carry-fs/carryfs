@@ -31,12 +31,17 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+use std::sync::TryLockError;
+
 #[cfg(target_os = "macos")]
 use carryfs_core::ROOT;
 use carryfs_core::{
     Access, AttributeChange, Attributes, BlockDevice, DirectoryEntry, Error, Handle, Mode, Name,
     NewAttributes, ObjectId, ObjectKind, RemoveKind, Replace, Timestamp, Volume,
 };
+#[cfg(target_os = "linux")]
+use carryfs_core::{Geometry, MountMode};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     KernelConfig, LockOwner, OpenAccMode, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate,
@@ -136,6 +141,9 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 /// after a pause costs nothing measurable and shortens the window a crash
 /// loses; the cap above is unchanged.
 const IDLE_PAUSE: Duration = Duration::from_millis(100);
+/// A pause in operations this long lets the background check start.
+#[cfg(target_os = "linux")]
+const CHECK_PAUSE: Duration = Duration::from_secs(1);
 
 pub struct CarryFs<D: BlockDevice> {
     state: Arc<Mutex<State<D>>>,
@@ -203,6 +211,70 @@ pub(crate) fn run_at_full_speed() {
     // SAFETY: `attr` is a valid `sched_attr` of the size it states, and pid 0
     // names the calling thread. A refused hint leaves the thread as it was.
     unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw const attr, 0) };
+}
+
+/// Let everything else go first: the calling thread gets the CPU and, under I/O
+/// schedulers that know priorities, the disk only when nothing else wants them.
+#[cfg(target_os = "linux")]
+fn run_when_idle() {
+    const WHO_PROCESS: libc::c_int = 1;
+    const CLASS_IDLE: libc::c_int = 3 << 13;
+    // SAFETY: Neither call takes pointers, and ID 0 names the calling thread.
+    // These are hints: a refusal leaves the thread as it was.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        libc::syscall(libc::SYS_ioprio_set, WHO_PROCESS, 0, CLASS_IDLE);
+    }
+}
+
+/// The background check's read-only device. Reads fail once the mount has ended
+/// or published past `generation`, since the check can no longer count.
+#[cfg(target_os = "linux")]
+struct CheckReader<R, D: BlockDevice> {
+    device: R,
+    state: std::sync::Weak<Mutex<State<D>>>,
+    generation: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl<R: BlockDevice, D: BlockDevice> BlockDevice for CheckReader<R, D> {
+    fn mode(&self) -> MountMode {
+        MountMode::ReadOnly
+    }
+
+    fn geometry(&mut self) -> Result<Geometry, Error> {
+        self.device.geometry()
+    }
+
+    fn read_exact_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+        let state = self.state.upgrade();
+        // A request holding the lock is not worth waiting for: the next read
+        // asks again.
+        let current = state.as_ref().is_some_and(|state| match state.try_lock() {
+            Ok(state) => {
+                !state.ended
+                    && (state.volume.info()).is_ok_and(|info| info.generation == self.generation)
+            }
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Poisoned(_)) => false,
+        });
+        if !current {
+            return Err(Error::InvalidInput("the volume changed during its check"));
+        }
+        self.device.read_exact_at(offset, out)
+    }
+
+    fn prefetch_metadata(&mut self, offset: u64, len: usize) -> Result<(), Error> {
+        self.device.prefetch_metadata(offset, len)
+    }
+
+    fn write_all_at(&mut self, _offset: u64, _data: &[u8]) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+
+    fn flush_durable(&mut self) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
 }
 
 /// A name's cache lifetime: only its stored spelling may be cached.
@@ -367,7 +439,7 @@ impl<D: BlockDevice> Finisher<D> {
         if state.ended {
             return Ok(());
         }
-        let result = state.volume.sync();
+        let result = state.volume.sync().and_then(|()| state.volume.mark_clean());
         if let Err(error) = &result {
             state.failed(error);
         }
@@ -432,6 +504,46 @@ impl<D: BlockDevice> Finisher<D> {
         Ok(())
     }
 
+    /// Run the full check that a clean unmount let this writable mount skip, on
+    /// `device`, a second read-only handle to the mounted device. It starts once
+    /// operations pause, and starts over when a publication overtakes it.
+    /// Damage stops writes, as it would have refused the mount.
+    #[cfg(target_os = "linux")]
+    pub fn check_in_background<R: BlockDevice + Send + 'static>(&self, device: R) -> io::Result<()>
+    where
+        D: Send + 'static,
+    {
+        let mut reader = CheckReader {
+            device,
+            state: Arc::downgrade(&self.0),
+            generation: 0,
+        };
+        std::thread::Builder::new()
+            .name("carryfs-check".into())
+            .spawn(move || {
+                run_when_idle();
+                loop {
+                    std::thread::sleep(CHECK_PAUSE);
+                    match check_when_idle(&mut reader) {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(error @ (Error::Corrupt(_) | Error::Corruption { .. })) => {
+                            eprintln!(
+                                "carryfs: the background check found damage: {error}; the volume \
+                                 is read-only. Unmount it and run carryfs check"
+                            );
+                            return;
+                        }
+                        Err(error) => {
+                            eprintln!("carryfs: the background check failed: {error}");
+                            return;
+                        }
+                    }
+                }
+            })?;
+        Ok(())
+    }
+
     /// Publish pending changes now, as the timer would, unless the session
     /// has already ended. A failure is logged and kept for the end of the
     /// session, as the timer's is.
@@ -442,6 +554,40 @@ impl<D: BlockDevice> Finisher<D> {
             state.maintain();
         }
     }
+}
+
+/// One attempt at the background check. Returns whether nothing is left to do;
+/// an error is the check's result.
+#[cfg(target_os = "linux")]
+fn check_when_idle<R: BlockDevice, D: BlockDevice>(
+    reader: &mut CheckReader<R, D>,
+) -> Result<bool, Error> {
+    let check = {
+        let Some(state) = reader.state.upgrade() else {
+            return Ok(true);
+        };
+        let state = state.lock().map_err(|_| Error::Faulted)?;
+        if state.ended {
+            return Ok(true);
+        }
+        if state.last_operation.elapsed() < CHECK_PAUSE || state.volume.has_unsynced_changes() {
+            return Ok(false);
+        }
+        let Some(check) = state.volume.pending_check() else {
+            return Ok(true);
+        };
+        check
+    };
+    reader.generation = check.generation();
+    let result = check.run(reader);
+    let Some(state) = reader.state.upgrade() else {
+        return Ok(true);
+    };
+    let mut state = state.lock().map_err(|_| Error::Faulted)?;
+    if state.ended || state.volume.is_faulted() {
+        return Ok(true);
+    }
+    state.volume.finish_check(&check, result)
 }
 
 /// Pass the names `CarryFs::new` returned to the kernel on a thread of their
@@ -1267,7 +1413,13 @@ impl<D: BlockDevice + Send + 'static> Filesystem for CarryFs<D> {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
-            state.sync()
+            #[cfg(target_os = "linux")]
+            if state.volume.needs_check() {
+                // Leave the record out: the next mount checks what this one
+                // had no idle time for.
+                return state.volume.sync_publication().map_err(|e| errno(&e));
+            }
+            state.volume.mark_clean().map_err(|e| errno(&e))
         });
         if result.is_err() {
             eprintln!(
@@ -3054,6 +3206,73 @@ mod tests {
             rename_replace(RenameFlags::from_bits_retain(0x8)),
             Err(Errno::EINVAL)
         );
+    }
+
+    /// A check waits for a pause, and one that a publication overtakes stops
+    /// reading, says nothing about the volume, and is run again.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_background_check_waits_for_a_pause_and_starts_over_after_a_publication() {
+        use std::os::unix::fs::FileExt;
+        struct Reader {
+            image: std::fs::File,
+            geometry: Geometry,
+            reads: usize,
+            overtake: Option<Finisher<ImageDevice>>,
+        }
+        impl BlockDevice for Reader {
+            fn mode(&self) -> MountMode {
+                MountMode::ReadOnly
+            }
+            fn geometry(&mut self) -> Result<Geometry, Error> {
+                Ok(self.geometry)
+            }
+            fn read_exact_at(&mut self, at: u64, out: &mut [u8]) -> Result<(), Error> {
+                self.reads += 1;
+                if let Some(state) = self.overtake.take() {
+                    let mut state = state.0.lock().unwrap();
+                    let name = Name::parse("overtaking").unwrap();
+                    state.volume.create_directory(ROOT, name).unwrap();
+                    state.volume.sync().unwrap();
+                }
+                self.image.read_exact_at(out, at).unwrap();
+                Ok(())
+            }
+            fn write_all_at(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
+                unreachable!()
+            }
+            fn flush_durable(&mut self) -> Result<(), Error> {
+                unreachable!()
+            }
+        }
+        let (image, mut formatted) = volume("background-check");
+        formatted.eject().unwrap();
+        let mut device = ImageDevice::open(&image.0, MountMode::ReadWrite).unwrap();
+        let geometry = device.geometry().unwrap();
+        let volume = Volume::open(device).unwrap();
+        let (fs, _forgotten) = CarryFs::new(volume, Owner { uid: 0, gid: 0 }, false);
+        let mut reader = CheckReader {
+            device: Reader {
+                image: std::fs::File::open(&image.0).unwrap(),
+                geometry,
+                reads: 0,
+                overtake: Some(fs.finisher()),
+            },
+            state: Arc::downgrade(&fs.state),
+            generation: 0,
+        };
+        assert!(!check_when_idle(&mut reader).unwrap());
+        assert_eq!(reader.device.reads, 0, "checked during use");
+        let pause = || fs.state.lock().unwrap().last_operation = Instant::now() - CHECK_PAUSE;
+        pause();
+        assert!(!check_when_idle(&mut reader).unwrap());
+        assert_eq!(reader.device.reads, 1, "read on after the publication");
+        assert!(fs.state.lock().unwrap().volume.needs_check());
+        pause();
+        assert!(check_when_idle(&mut reader).unwrap());
+        assert!(!fs.state.lock().unwrap().volume.needs_check());
+        // Nothing is left to check, nor after the mount has ended.
+        assert!(check_when_idle(&mut reader).unwrap());
     }
 
     #[test]

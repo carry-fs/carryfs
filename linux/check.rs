@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR Apache-2.0
 
-//! Read-only mount validation, before root repair or allocation.
+//! Read-only validation of the whole volume, before root repair or allocation,
+//! or beside the use of a volume that mounted without it.
 
 use crate::ondisk::format::{
     self, checksum_slot, extra_links, link_hash, TreeKind, TreeRef,
@@ -150,13 +151,19 @@ fn record(sb: *mut super_block, state: &State, object: u64) -> Result<KVec<u8>> 
     })
 }
 
-pub(crate) fn validate(sb: *mut super_block, state: &State) -> Result {
-    ownership(sb, state)?;
-    catalog(sb, state)?;
-    links(sb, state)
+/// Check the whole volume at `state`'s root. `proceed` is asked throughout and
+/// ends the check with its error.
+pub(crate) fn validate(
+    sb: *mut super_block,
+    state: &State,
+    proceed: &dyn Fn() -> Result,
+) -> Result {
+    ownership(sb, state, proceed)?;
+    catalog(sb, state, proceed)?;
+    links(sb, state, proceed)
 }
 
-fn ownership(sb: *mut super_block, state: &State) -> Result {
+fn ownership(sb: *mut super_block, state: &State, proceed: &dyn Fn() -> Result) -> Result {
     let root = &state.root;
     let mut total = 0;
     let mut start = 0;
@@ -170,6 +177,7 @@ fn ownership(sb: *mut super_block, state: &State) -> Result {
         for kind in [TreeKind::Catalog, TreeKind::Allocation, TreeKind::Cleanup] {
             let tree = Tree::new(sb, state, kind);
             tree.walk(tree.root_position(), &mut visits, &mut |at, view| {
+                proceed()?;
                 let Link::Disk(me) = at.link else {
                     return Err(EIO);
                 };
@@ -199,6 +207,7 @@ fn ownership(sb: *mut super_block, state: &State) -> Result {
                                 let job = detached(sb, state, reference(&value[16..]));
                                 let mut last_end = 0;
                                 job.walk(job.root_position(), &mut 0, &mut |at, page| {
+                                    proceed()?;
                                     let Link::Disk(me) = at.link else {
                                         return Err(EIO);
                                     };
@@ -252,6 +261,7 @@ fn ownership(sb: *mut super_block, state: &State) -> Result {
         // Every owned block needs an explicit allocation bit; implicit groups
         // contain only reserved blocks, which ownership never marks.
         allocation.scan(&[], &mut |key, value| {
+            proceed()?;
             let first = be_u64(key, 0) * format::ALLOCATION_GROUP_BLOCKS;
             let from = first.max(start).max(512);
             let to = (first + format::ALLOCATION_GROUP_BLOCKS)
@@ -338,7 +348,7 @@ impl Object {
         Ok(())
     }
 }
-fn catalog(sb: *mut super_block, state: &State) -> Result {
+fn catalog(sb: *mut super_block, state: &State, proceed: &dyn Fn() -> Result) -> Result {
     let catalog = Tree::catalog(sb, state);
     let mut object: Option<Object> = None;
     // The last parent whose chain reached the root: its other children need
@@ -349,6 +359,7 @@ fn catalog(sb: *mut super_block, state: &State) -> Result {
     let mut targets = Finger::new();
     let mut nearby = Finger::new();
     catalog.scan(&[], &mut |key, value| {
+        proceed()?;
         let owner = be_u64(key, 0);
         if owner >= state.root.next_object {
             return Err(bad("object exceeds allocated IDs"));
@@ -531,7 +542,7 @@ fn catalog(sb: *mut super_block, state: &State) -> Result {
 // Distinct entry targets must equal linked inodes, one bit per ID. A
 // target's later entries and its inode's extra links meet in one wrapping sum
 // of `link_hash`, which a miscounted object cannot balance.
-fn links(sb: *mut super_block, state: &State) -> Result {
+fn links(sb: *mut super_block, state: &State, proceed: &dyn Fn() -> Result) -> Result {
     let mut start = 0;
     while start < state.root.next_object {
         let end = (start + WINDOW).min(state.root.next_object);
@@ -539,6 +550,7 @@ fn links(sb: *mut super_block, state: &State) -> Result {
         let (mut linked, mut repeated, mut extra) = (0, 0u128, 0u128);
         let mut next = state.root.next_object;
         Tree::catalog(sb, state).scan(&[], &mut |key, value| {
+            proceed()?;
             let owner = be_u64(key, 0);
             if key[8] == tree::INODE {
                 if owner >= end {

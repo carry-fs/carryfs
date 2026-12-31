@@ -245,19 +245,20 @@ fn mount(sb: *mut super_block, bytes: u64, sector: u32, writable: bool) -> Resul
         }
     }
     if writable {
+        let clean = commit::is_clean(sb, &root);
         // The check below walks every page: read them first, a level of
         // each tree at a time and all at once, rather than one wait each.
         // Only a cache warms or not, so a failure here is left to the check.
-        {
+        if !clean {
             let state = of(sb).lock();
             for kind in [TreeKind::Catalog, TreeKind::Allocation, TreeKind::Cleanup] {
                 let _ = Tree::new(sb, &state, kind).prefetch(PREFETCH_PAGES, false);
             }
         }
-        // The workspace list, a whole-volume check, and mirroring of the
+        // The workspace list, the whole-volume check, and mirroring of the
         // selected root, before any allocation; then objects a crash left
         // unlinked but not yet removed.
-        commit::open(sb, &mut of(sb).lock(), [a, b])?;
+        commit::open(sb, &mut of(sb).lock(), [a, b], clean)?;
         let orphans = commit::orphans(sb, &of(sb).lock())?;
         for object in orphans.iter() {
             namei::remove_object(sb, *object)?;
@@ -278,6 +279,11 @@ fn mount(sb: *mut super_block, bytes: u64, sector: u32, writable: bool) -> Resul
 #[no_mangle]
 unsafe extern "C" fn carryfs_rust_unmount(sb: *mut super_block) -> c_int {
     let result = sync(sb);
+    if result.is_ok() && of(sb).writable {
+        let root = of(sb).lock().root;
+        // A failure was logged and only costs the next mount its full check.
+        let _ = commit::mark_clean(sb, &root);
+    }
     let volume = glue_volume(sb);
     // SAFETY: `mount` made it with `KBox::into_raw`; every vnode is gone.
     drop(unsafe { KBox::from_raw(volume) });

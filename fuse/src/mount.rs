@@ -185,6 +185,8 @@ pub fn serve(device: &Path, directory: &Path, options: &str) -> Result<()> {
             if !reader.seeks() {
                 names.read_ahead(reader)?;
             }
+        } else {
+            names.check_in_background(Disk::open(device, MountMode::ReadOnly)?)?;
         }
         // The session then ends as after `umount`, once open files are
         // closed, and before_destroy publishes their remaining changes.

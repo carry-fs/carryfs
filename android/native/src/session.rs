@@ -183,7 +183,8 @@ impl Session {
             if discard_unsavable && mounted.volume.is_faulted() {
                 continue;
             }
-            if let Err(error) = mounted.volume.sync() {
+            let volume = &mut mounted.volume;
+            if let Err(error) = volume.sync().and_then(|()| volume.mark_clean()) {
                 return Err(if mounted.volume.is_faulted() {
                     EjectError::Unsavable(error)
                 } else {

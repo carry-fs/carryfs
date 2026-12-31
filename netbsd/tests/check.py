@@ -151,6 +151,8 @@ def main():
     saved = {block: device.read(block) for block in leaf_blocks}
     roots = (256, device.blocks - 257)
     saved_roots = {block: device.read(block) for block in roots}
+    # Without the clean-unmount record the mount checks everything.
+    device.write(257, bytes(BLOCK))
     for case, (corrupt, reason) in cases.items():
         corrupt()
         # A stale second root: a mount that passed the check would repair it.

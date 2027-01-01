@@ -422,65 +422,74 @@ differences produce.
 
 ## Benchmarks
 
-`benchmarks/run.py run --images --systems carryfs carryfs-kernel` runs the
-full suite on both adapters. The table shows medians of three rounds on 1 GiB
-loop images in a KVM guest on Linux 7.0. Loop-device timings vary by about 10%
-between runs.
+`benchmarks/run.py run --systems carryfs carryfs-kernel` runs the full suite on
+both adapters. The table shows medians of four rounds on 2027-01-01, on a
+partition of a local SSD in a Google Cloud c4-standard-4-lssd VM.
 
 | Metric | FUSE | Kernel |
 |---|---:|---:|
-| sequential_write (MiB/s) | 403 | 1,622 |
-| sequential_write_durable (MiB/s) | 293 | 361 |
-| small_file_create (files/s) | 5,015 | 30,622 |
-| small_file_create_durable (files/s) | 3,367 | 7,763 |
-| tree_create (files/s) | 5,418 | 29,190 |
-| create_10000_batch128_durable (ms) | 2,916 | 1,710 |
-| remove_10000_batch128_durable (ms) | 1,173 | 783 |
-| rw-cold sequential_read (MiB/s) | 489 | 791 |
-| rw-warm list_10000_names (ms) | 1.78 | 1.48 |
-| rw-stale list_10000_names (ms) | 22.6 | 2.2 |
-| ro-cold list_10000_interleaved (ms) | 94 | 118 |
+| sequential_write (MiB/s) | 535 | 363 |
+| fsync_after_write (ms) | 573 | 119 |
+| sequential_write_durable (MiB/s) | 335 | 335 |
+| small_file_create (files/s) | 42,280 | 46,450 |
+| small_file_create_durable (files/s) | 23,140 | 39,010 |
+| tree_create (files/s) | 41,250 | 41,390 |
+| create_10000_batch128_durable (ms) | 340 | 296 |
+| remove_10000_batch128_durable (ms) | 167 | 135 |
+| rw-cold sequential_read (MiB/s) | 654 | 655 |
+| rw-warm list_10000_names (ms) | 0.87 | 0.73 |
+| rw-stale list_10000_names (ms) | 10.5 | 0.86 |
+| ro-cold list_10000_interleaved (ms) | 24.9 | 23.8 |
 
-Of 55 workload metrics, the driver wins 32, ties 10, and loses 13. Most
-losses are cold listings, 5 to 20% slower. Priming each entry's dentry costs
-about as much as FUSE's readdirplus, and the driver reads the catalog from
-disk where the FUSE daemon read it ahead at mount. The other losses are fsync
-phases of workloads whose totals the driver wins, because `fsync_after_write`
-writes what FUSE already wrote during `write()`.
+Of 55 workload metrics, the driver wins 49, ties 4, and loses 2:
+
+- `sequential_write` stops at the limit on unwritten data, which is lower than
+  what the FUSE daemon queues. Writing and syncing together take the same time.
+  On a slower disk, limited to about 155 MiB/s, the driver wins this metric and
+  loses `fsync_after_write`, 0.30 against 0.02 s.
+- `stat_each` is 8% slower in the first pass after creating files, while the
+  driver still records their data. Later passes don't lose.
 
 ## fstests results
 
-On 2026-11-05, the `quick` group from fstests commit
-`22348afe338c0f6d540c0d7ef0db749eaa51b218` ran on Linux 7.2.8-9-omarchy in
-a disposable VM. Of 647 tests, 134 passed, 509 did not run, and four failed.
-The VM used two 2 GiB loop images on a dedicated 6 GiB ext4 disk. All six
-targeted regressions passed too: generic/006, 013, 014, 075, 112, and 127.
-
-This run predates the driver's support for stored modes, hard links,
-`fallocate`, and `O_TMPFILE`, added between 2026-11-12 and 2026-11-15, so
-rerun the group before you rely on these counts. At the time, tests did not
-run when they needed hard links, extended attributes, reflink, fallocate,
-freezing, quota, or owner and mode changes. Other skips came from the test
-environment, such as its missing `fsgqa` user. The failures came from these
-limits:
+On 2027-01-01, the `auto` group from fstests commit
+`22348afe338c0f6d540c0d7ef0db749eaa51b218` ran on Ubuntu's Linux
+7.0.0-56-generic, on Google Cloud VMs. Of 795 tests, 273 passed, 511 did not
+run, and 11 failed. No test crashed or hung the kernel. The failures come from
+these limits:
 
 | Tests | Cause |
 |---|---|
-| generic/003 | Access times are not stored, and a ctime change through `chmod` is refused |
-| generic/120, generic/452 | Programs run from the volume; `mkfs.carryfs` formats without the attributes feature, so no execute bit is stored |
+| generic/003, 192, 392, 622 | Access times are not stored |
+| generic/417 | No extended attributes |
 | generic/563 | Writeback does not preserve cgroup I/O ownership across writers |
+| generic/683, 684, 696 | The setuid and setgid bits are not stored |
+| generic/705 | No FIEMAP |
+| generic/730 | Cached data stays readable after the device is gone |
 
-Earlier VM runs filled the `/var/tmp` tmpfs while writing their loop images,
-and the resulting backing-store errors made those results worthless. With the
-dedicated disk, generic/129, 411, 451, 460, and 676 all passed. generic/131
-passed once the external `locktest` helper was built, which needed a
-declaration fix for the installed headers. generic/029, 030, 441, 634, and
-740 also passed in the final run.
+Most tests that did not run need a feature that CarryFS lacks: about 190 need
+reflink or deduplication, 38 need FIEMAP, and others need quotas, encryption,
+extended attributes, or owner changes. generic/482 and 757 did not run because
+they found no FUA write to replay; generic/455 replays crashes after each fsync
+and passes.
 
-fstests found five driver bugs, all fixed: incomplete kept listings
+To repeat the run on a Google Cloud project, which costs money:
+
+```sh
+CARRYFS_GCP_PROJECT=PROJECT scripts/gcp.sh fstests 1/1
+```
+
+`scripts/gcp.sh kasan` runs the same tests on a kernel that detects memory
+errors, wrong lock order, and leaks. On 2026-12-31, 280 of the tests that run on
+CarryFS completed there. It reported no memory or lock problem in the driver,
+and no leak in the 191 tests that it checked for leaks. Only the tests in the
+table failed, after a fix for generic/371.
+
+fstests found six driver bugs, all fixed: incomplete kept listings
 (generic/006), growth past a partial tail unit (generic/014), reads racing
 writeback (generic/013), the missing `splice_write` (generic/075 and 112),
-and the missing `migrate_folio`.
+the missing `migrate_folio`, and `fallocate` failing while deleted data still
+awaited reclamation (generic/371).
 
 ## Upstreaming
 
